@@ -1,0 +1,102 @@
+export type PlatformId =
+  | "douyin"
+  | "wecom_aibot"
+  | "wechat_kf"
+  | "xiaohongshu"
+  | "bilibili"
+  | "wechat_personal"
+  | "mock";
+
+export interface PlatformMeta {
+  id: PlatformId;
+  name: string;
+  short: string;
+  tileBg: string;
+  tileFg: string;
+  runtimeLabel: string;
+  runtimeKind: "WEB_HEADLESS" | "OFFICIAL_API" | "FOREGROUND_UIA" | "MOCK";
+}
+
+export const PLATFORM_META: Record<PlatformId, PlatformMeta> = {
+  douyin: {
+    id: "douyin",
+    name: "抖音",
+    short: "抖",
+    tileBg: "bg-[#1f2423] dark:bg-[#2b3331]",
+    tileFg: "text-[#faf9f5]",
+    runtimeLabel: "后台静音网页",
+    runtimeKind: "WEB_HEADLESS",
+  },
+  wecom_aibot: {
+    id: "wecom_aibot",
+    name: "企业微信",
+    short: "企",
+    tileBg: "bg-[#2563a8]/16 dark:bg-[#4b8fd9]/24",
+    tileFg: "text-[#1d4f8a] dark:text-[#8ec2f5]",
+    runtimeLabel: "官方接口直连",
+    runtimeKind: "OFFICIAL_API",
+  },
+  wechat_kf: {
+    id: "wechat_kf",
+    name: "微信客服",
+    short: "客",
+    tileBg: "bg-[#158059]/16 dark:bg-[#1ea674]/24",
+    tileFg: "text-[#0e6043] dark:text-[#68dca9]",
+    runtimeLabel: "官方接口直连",
+    runtimeKind: "OFFICIAL_API",
+  },
+  xiaohongshu: {
+    id: "xiaohongshu",
+    name: "小红书",
+    short: "红",
+    tileBg: "bg-[#c83e36]/15 dark:bg-[#e0564e]/24",
+    tileFg: "text-[#a82c25] dark:text-[#f29690]",
+    runtimeLabel: "后台网页轮巡",
+    runtimeKind: "WEB_HEADLESS",
+  },
+  bilibili: {
+    id: "bilibili",
+    name: "B 站",
+    short: "B",
+    tileBg: "bg-[#c2547d]/16 dark:bg-[#e0729b]/24",
+    tileFg: "text-[#9a355b] dark:text-[#f39ebe]",
+    runtimeLabel: "后台网页轮巡",
+    runtimeKind: "WEB_HEADLESS",
+  },
+  wechat_personal: {
+    id: "wechat_personal",
+    name: "个人微信",
+    short: "微",
+    tileBg: "bg-[#4f7a56]/17 dark:bg-[#6ca175]/24",
+    tileFg: "text-[#365a3c] dark:text-[#98cf9f]",
+    runtimeLabel: "前台受限通道",
+    runtimeKind: "FOREGROUND_UIA",
+  },
+  mock: {
+    id: "mock",
+    name: "合成验证",
+    short: "测",
+    tileBg: "bg-muted",
+    tileFg: "text-muted-foreground",
+    runtimeLabel: "合成验证通道",
+    runtimeKind: "MOCK",
+  },
+};
+
+const PLATFORM_ALIASES: Record<string, PlatformId> = {
+  douyin: "douyin",
+  wecom: "wecom_aibot",
+  wecom_aibot: "wecom_aibot",
+  wxkf: "wechat_kf",
+  wechat_kf: "wechat_kf",
+  xiaohongshu: "xiaohongshu",
+  xhs: "xiaohongshu",
+  bilibili: "bilibili",
+  wechat_personal: "wechat_personal",
+  mock: "mock",
+};
+
+export function normalizePlatformId(platform: string | null | undefined): PlatformId {
+  const key = (platform ?? "").trim().toLowerCase();
+  return PLATFORM_ALIASES[key] ?? "douyin";
+}

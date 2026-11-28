@@ -2,7 +2,6 @@ import { useState } from 'react';
 import type { PersonaVersion } from '../../src/contracts/knowledge.js';
 import { StyleRadarBars } from './components/DataWidgets';
 import { PersonaRadarSvg } from './components/RichVisuals';
-import { Badge } from './components/ui/badge';
 import { formatDate, type KnowledgePanelProps } from './knowledge-client';
 
 const personaNames: Record<PersonaVersion['state'], string> = {
@@ -312,9 +311,9 @@ export function KnowledgePersona({ overview, busy, perform }: KnowledgePanelProp
         <div className="flex flex-col gap-3 rounded-xl border border-border/80 bg-background p-4">
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-semibold text-foreground">人格特征与覆盖评估</span>
-            <Badge variant="outline" size="sm">
+            <span className="inline-flex h-5 items-center rounded-sm border border-input bg-background px-1.5 text-[11px] font-medium text-foreground">
               {hasPersonaStats ? '真实统计' : '待接入评估'}
-            </Badge>
+            </span>
           </div>
           <PersonaRadarSvg axes={radarAxes} />
           <StyleRadarBars

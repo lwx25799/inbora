@@ -1,6 +1,6 @@
 import * as React from "react";
-import { PLATFORM_META, normalizePlatformId } from "@/components/PlatformBadge";
-import { cn } from "@/lib/utils";
+import { PLATFORM_META, normalizePlatformId } from "./platform-meta";
+import { cn } from "../lib/utils";
 
 export function MiniSparkline({
   values,
