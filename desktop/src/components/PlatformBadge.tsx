@@ -3,9 +3,9 @@ import {
   CachedAvatar,
   avatarInitial,
   avatarTone,
-} from "@/components/CachedAvatar";
-import type { AvatarRole } from "@/useAvatarPreview";
-import { cn } from "@/lib/utils";
+} from "./CachedAvatar";
+import type { AvatarRole } from "../useAvatarPreview";
+import { cn } from "../lib/utils";
 
 export type PlatformId =
   | "douyin"

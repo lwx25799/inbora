@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { SearchIcon, XIcon } from 'lucide-react';
+import { ArrowUpDownIcon, SearchIcon, XIcon } from 'lucide-react';
 import type { Inbox } from './api';
 import { compactTime, time, replyStatusLabel } from './presentation';
 import { MessageAttachments, isMediaPlaceholder } from './MessageAttachments';
@@ -13,38 +13,42 @@ import {
 } from './components/CachedAvatar';
 import { cn } from './lib/utils';
 
-function statusBadgeClass(replyStatus: Inbox['items'][number]['replyStatus'], status: string): string {
-  const isWarn = replyStatus === 'WAITING' && ['UNCERTAIN', 'MANUAL_REVIEW'].includes(status);
+type InboxFilter = 'ALL' | 'UNREAD' | 'PENDING' | 'MANUAL_ONLY' | 'CONFIRMED';
+
+const STATUS_PILLS: { value: InboxFilter; label: string }[] = [
+  { value: 'PENDING', label: '待处理' },
+  { value: 'UNREAD', label: '未读' },
+  { value: 'MANUAL_ONLY', label: '需人工' },
+  { value: 'CONFIRMED', label: '已回复' },
+  { value: 'ALL', label: '全部' },
+];
+
+const PRIORITY_RANK: Record<string, number> = {
+  MANUAL_ONLY: 0,
+  WAITING: 1,
+  NOT_REQUIRED: 2,
+  REPLIED: 3,
+};
+
+function statusBadgeClass(
+  replyStatus: Inbox['items'][number]['replyStatus'],
+  status: string,
+): string {
+  const isWarn =
+    replyStatus === 'WAITING' && ['UNCERTAIN', 'MANUAL_REVIEW'].includes(status);
   if (isWarn) {
     return 'badge warn inline-flex h-5 shrink-0 items-center rounded-md bg-warning/14 px-1.5 text-[10.5px] font-medium whitespace-nowrap text-warning-foreground dark:bg-warning/20';
   }
-  if (replyStatus === 'REPLIED') {
-    return 'badge inline-flex h-5 shrink-0 items-center rounded-md bg-success/10 px-1.5 text-[10.5px] font-medium whitespace-nowrap text-success-foreground dark:bg-success/16';
+  switch (replyStatus) {
+    case 'REPLIED':
+      return 'badge inline-flex h-5 shrink-0 items-center rounded-md bg-success/12 px-1.5 text-[10.5px] font-medium whitespace-nowrap text-success-foreground dark:bg-success/20';
+    case 'MANUAL_ONLY':
+      return 'badge inline-flex h-5 shrink-0 items-center rounded-md bg-warning/14 px-1.5 text-[10.5px] font-medium whitespace-nowrap text-warning-foreground dark:bg-warning/20';
+    case 'WAITING':
+      return 'badge inline-flex h-5 shrink-0 items-center rounded-md bg-info/12 px-1.5 text-[10.5px] font-medium whitespace-nowrap text-info-foreground dark:bg-info/20';
+    default:
+      return 'badge inline-flex h-5 shrink-0 items-center rounded-md bg-secondary px-1.5 text-[10.5px] font-medium whitespace-nowrap text-secondary-foreground';
   }
-  if (replyStatus === 'MANUAL_ONLY') {
-    return 'badge inline-flex h-5 shrink-0 items-center rounded-md bg-warning/12 px-1.5 text-[10.5px] font-medium whitespace-nowrap text-warning-foreground dark:bg-warning/18';
-  }
-  if (replyStatus === 'NOT_REQUIRED') {
-    return 'badge inline-flex h-5 shrink-0 items-center rounded-md bg-secondary px-1.5 text-[10.5px] font-medium whitespace-nowrap text-secondary-foreground';
-  }
-  return 'badge inline-flex h-5 shrink-0 items-center rounded-md bg-primary/10 px-1.5 text-[10.5px] font-medium whitespace-nowrap text-primary dark:bg-primary/18';
-}
-
-interface InboxListProps {
-  inbox: Inbox;
-  accountRef?: string;
-  accountUnreadTotal?: number;
-  selected: string | null;
-  selectedGroup?: string;
-  channel: 'ALL' | 'COMMENT_NOTIFICATION' | 'DIRECT_MESSAGE';
-  setChannel: (channel: InboxListProps['channel']) => void;
-  filter: 'ALL' | 'UNREAD' | 'PENDING' | 'MANUAL_ONLY' | 'CONFIRMED';
-  setFilter: (filter: 'ALL' | 'UNREAD' | 'PENDING' | 'MANUAL_ONLY' | 'CONFIRMED') => void;
-  pageNumber: number;
-  setPageNumber: (page: number) => void;
-  choose: (id: string) => void;
-  markRead: () => void;
-  markingRead: boolean;
 }
 
 export function InboxList({
@@ -62,63 +66,118 @@ export function InboxList({
   choose,
   markRead,
   markingRead,
-}: InboxListProps) {
+}: {
+  inbox: Inbox;
+  accountRef?: string | null;
+  accountUnreadTotal?: number;
+  selected: string | null;
+  selectedGroup?: string;
+  channel: 'ALL' | 'COMMENT_NOTIFICATION' | 'DIRECT_MESSAGE';
+  setChannel: (channel: 'ALL' | 'COMMENT_NOTIFICATION' | 'DIRECT_MESSAGE') => void;
+  filter: InboxFilter;
+  setFilter: (filter: InboxFilter) => void;
+  pageNumber: number;
+  setPageNumber: (page: number) => void;
+  choose: (id: string) => void;
+  markRead: () => void;
+  markingRead: boolean;
+}) {
   const [confirmMarkRead, setConfirmMarkRead] = useState(false);
   const [query, setQuery] = useState('');
-  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const [sortMode, setSortMode] = useState<'latest' | 'priority'>('latest');
   const filterSelectRef = useRef<HTMLSelectElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
   const noAccountUnread = accountUnreadTotal === 0;
 
   useEffect(() => {
     setConfirmMarkRead(false);
   }, [channel, filter, pageNumber, inbox.total, inbox.unreadTotal, accountUnreadTotal, markingRead]);
 
-  const clearQueryAndFocus = () => {
-    setQuery('');
-    requestAnimationFrame(() => {
-      if (searchInputRef.current) searchInputRef.current.focus();
-      else filterSelectRef.current?.focus();
-    });
-  };
+  const trimmedQuery = query.trim().toLowerCase();
+  const filteredItems = !trimmedQuery
+    ? inbox.items
+    : inbox.items.filter(item => {
+        const share = validShare(item.share);
+        const haystack = [
+          item.author ?? '',
+          item.displayText ?? '',
+          item.preview,
+          share ? `分享${sharedWorkLabel(share)} ${share.url}` : '',
+          item.channel === 'DIRECT_MESSAGE' ? '私信' : '评论',
+        ]
+          .join(' ')
+          .toLowerCase();
+        return haystack.includes(trimmedQuery);
+      });
+
+  const visibleItems =
+    sortMode === 'latest'
+      ? filteredItems
+      : filteredItems
+          .map((item, idx) => ({ item, idx }))
+          .sort((a, b) => {
+            const rankA = PRIORITY_RANK[a.item.replyStatus] ?? 9;
+            const rankB = PRIORITY_RANK[b.item.replyStatus] ?? 9;
+            if (rankA !== rankB) return rankA - rankB;
+            return a.idx - b.idx;
+          })
+          .map(pair => pair.item);
 
   const focusFilter = () => {
-    requestAnimationFrame(() => filterSelectRef.current?.focus());
+    window.requestAnimationFrame(() => filterSelectRef.current?.focus());
   };
 
-  const trimmedQuery = query.trim().toLowerCase();
-  const visibleItems = trimmedQuery
-    ? inbox.items.filter(item => {
-        const hay = `${item.author ?? ''} ${item.displayText ?? ''} ${item.preview ?? ''}`.toLowerCase();
-        return hay.includes(trimmedQuery);
-      })
-    : inbox.items;
+  const clearQueryAndFocus = () => {
+    setQuery('');
+    window.requestAnimationFrame(() => searchInputRef.current?.focus());
+  };
 
-  const showQuickSearch = inbox.items.length > 3 || Boolean(query);
   const showPager = pageNumber > 0 || inbox.total > inbox.pageSize;
 
   return (
-    <section className="inbox-list flex h-full min-h-0 w-[304px] max-w-full shrink-0 flex-col border-r border-border bg-muted/30 max-[1050px]:w-[256px]">
-      <div className="filters space-y-2.5 border-b border-border/80 bg-card/65 px-3.5 py-3">
+    <section className="inbox-list flex h-full min-h-0 w-[312px] max-w-full shrink-0 flex-col border-r border-border bg-muted/28 max-[1050px]:w-[264px]">
+      <div className="filters space-y-2.5 border-b border-border/80 bg-card/75 px-3.5 py-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-1.5">
-            <h2 className="truncate font-heading text-[14px] font-semibold text-foreground">会话队列</h2>
+            <h2 className="truncate font-heading text-[14px] font-semibold text-foreground">
+              会话队列
+            </h2>
             <small className="shrink-0 rounded-md bg-secondary px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">
               {inbox.total} 个会话与评论
             </small>
           </div>
-          <span className="inline-flex shrink-0 [&>button]:inline-flex [&>button]:h-7 [&>button]:cursor-pointer [&>button]:items-center [&>button]:justify-center [&>button]:rounded-md [&>button]:border [&>button]:border-input [&>button]:bg-card [&>button]:px-2.5 [&>button]:text-xs [&>button]:font-medium [&>button]:text-foreground [&>button]:shadow-xs/5 [&>button]:transition-colors [&>button]:hover:bg-accent [&>button]:focus-visible:outline-none [&>button]:focus-visible:ring-2 [&>button]:focus-visible:ring-ring [&>button]:disabled:pointer-events-none [&>button]:disabled:opacity-50 dark:[&>button]:bg-input/32 dark:[&>button]:hover:bg-input/55">
+          <div className="flex shrink-0 items-center gap-1">
             <button
-              disabled={markingRead || noAccountUnread}
-              onClick={() => setConfirmMarkRead(open => !open)}
-              title={
-                noAccountUnread
-                  ? '当前账号已无未读消息'
-                  : '将当前账号已收取的私信和评论全部标为已读'
+              type="button"
+              onClick={() =>
+                setSortMode(prev => (prev === 'latest' ? 'priority' : 'latest'))
               }
+              title={sortMode === 'priority' ? '按急办优先排序' : '按最新收到排序'}
+              className={cn(
+                'inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors',
+                sortMode === 'priority'
+                  ? 'border-primary/40 bg-primary/10 text-primary'
+                  : 'border-input bg-card text-muted-foreground hover:bg-accent hover:text-foreground',
+              )}
             >
-              全部已读
+              <ArrowUpDownIcon className="size-3" />
+              <span>{sortMode === 'priority' ? '急办优先' : '按最新'}</span>
             </button>
-          </span>
+            <span className="inline-flex shrink-0 [&>button]:inline-flex [&>button]:h-7 [&>button]:cursor-pointer [&>button]:items-center [&>button]:justify-center [&>button]:rounded-md [&>button]:border [&>button]:border-input [&>button]:bg-card [&>button]:px-2 [&>button]:text-[11.5px] [&>button]:font-medium [&>button]:text-foreground [&>button]:shadow-xs/5 [&>button]:transition-colors [&>button]:hover:bg-accent [&>button]:focus-visible:outline-none [&>button]:focus-visible:ring-2 [&>button]:focus-visible:ring-ring [&>button]:disabled:pointer-events-none [&>button]:disabled:opacity-50 dark:[&>button]:bg-input/32 dark:[&>button]:hover:bg-input/55">
+              <button
+                disabled={markingRead || noAccountUnread}
+                onClick={() => setConfirmMarkRead(open => !open)}
+                title={
+                  noAccountUnread
+                    ? '当前账号已无未读消息'
+                    : '将当前账号已收取的私信和评论全部标为已读'
+                }
+              >
+                全部已读
+              </button>
+            </span>
+          </div>
         </div>
 
         {confirmMarkRead && !noAccountUnread && (
@@ -134,14 +193,14 @@ export function InboxList({
                   setConfirmMarkRead(false);
                   markRead();
                 }}
-                className="inline-flex h-6.5 cursor-pointer items-center justify-center rounded-md border border-primary bg-primary px-2.5 text-[11px] font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:pointer-events-none disabled:opacity-50"
+                className="inline-flex h-6.5 cursor-pointer items-center justify-center rounded-md bg-primary px-2.5 text-[11px] font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
               >
                 确认标为已读
               </button>
               <button
                 type="button"
                 onClick={() => setConfirmMarkRead(false)}
-                className="inline-flex h-6.5 cursor-pointer items-center justify-center rounded-md border border-input bg-card px-2.5 text-[11px] font-medium text-foreground transition-colors hover:bg-accent"
+                className="inline-flex h-6.5 cursor-pointer items-center justify-center rounded-md border border-input bg-card px-2.5 text-[11px] font-medium text-foreground hover:bg-accent"
               >
                 取消
               </button>
@@ -149,26 +208,77 @@ export function InboxList({
           </div>
         )}
 
-        <div className="segments flex items-center gap-0.5 rounded-lg bg-muted p-0.5" aria-label="通道筛选">
-          {(['ALL', 'COMMENT_NOTIFICATION', 'DIRECT_MESSAGE'] as const).map(value => (
+        <div className="relative">
+          <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+          <input
+            ref={searchInputRef}
+            type="search"
+            value={query}
+            onChange={e => setQuery(e.target.value)}
+            aria-label="筛选本页消息"
+            placeholder="搜索客户昵称、消息或评论…"
+            className="h-8 w-full rounded-lg border border-input bg-background pl-8 pr-7 text-xs text-foreground outline-none transition-colors focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30"
+          />
+          {query && (
             <button
-              key={value}
               type="button"
-              data-channel={value}
-              className={cn(
-                'flex-1 cursor-pointer rounded-md px-2 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                value === channel
-                  ? 'active bg-card text-foreground shadow-xs'
-                  : 'text-muted-foreground hover:text-foreground',
-              )}
-              onClick={() => {
-                setChannel(value);
-                setPageNumber(0);
-              }}
+              onClick={clearQueryAndFocus}
+              aria-label="清空搜索词"
+              className="absolute top-1/2 right-1.5 inline-flex size-5 -translate-y-1/2 cursor-pointer items-center justify-center rounded text-muted-foreground hover:text-foreground"
             >
-              {value === 'ALL' ? '全部' : value === 'DIRECT_MESSAGE' ? '私信' : '评论'}
+              <XIcon className="size-3.5" />
             </button>
-          ))}
+          )}
+        </div>
+
+        <div className="flex items-center justify-between gap-2">
+          <div className="inline-flex rounded-lg bg-muted p-0.5">
+            {(['ALL', 'DIRECT_MESSAGE', 'COMMENT_NOTIFICATION'] as const).map(value => {
+              const active = channel === value;
+              return (
+                <button
+                  key={value}
+                  type="button"
+                  onClick={() => {
+                    setChannel(value);
+                    setPageNumber(0);
+                  }}
+                  className={cn(
+                    'inline-flex h-6.5 cursor-pointer items-center justify-center rounded-md px-2 text-[11px] font-medium transition-colors',
+                    active
+                      ? 'bg-card text-foreground shadow-xs/5'
+                      : 'text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  {value === 'ALL' ? '全部' : value === 'DIRECT_MESSAGE' ? '私信' : '评论'}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-5 gap-1 rounded-lg bg-muted/85 p-0.5">
+          {STATUS_PILLS.map(pill => {
+            const active = filter === pill.value;
+            return (
+              <button
+                key={pill.value}
+                type="button"
+                onClick={() => {
+                  setFilter(pill.value);
+                  setPageNumber(0);
+                }}
+                className={cn(
+                  'inline-flex h-6.5 cursor-pointer items-center justify-center rounded-md px-1 text-[11px] font-medium transition-colors',
+                  active
+                    ? 'bg-card text-foreground shadow-xs/5'
+                    : 'text-muted-foreground hover:text-foreground',
+                )}
+              >
+                {pill.label}
+              </button>
+            );
+          })}
         </div>
 
         <select
@@ -176,10 +286,10 @@ export function InboxList({
           aria-label="任务状态"
           value={filter}
           onChange={event => {
-            setFilter(event.target.value as typeof filter);
+            setFilter(event.target.value as InboxFilter);
             setPageNumber(0);
           }}
-          className="h-8 w-full rounded-lg border border-input bg-card px-2.5 text-xs font-medium text-foreground shadow-xs/5 outline-none transition-colors focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30 dark:bg-input/32"
+          className="sr-only"
         >
           <option value="UNREAD">未读</option>
           <option value="PENDING">等待回复</option>
@@ -187,82 +297,51 @@ export function InboxList({
           <option value="CONFIRMED">已回复</option>
           <option value="ALL">全部消息</option>
         </select>
-
-        {showQuickSearch && (
-          <div className="relative flex items-center">
-            <SearchIcon
-              aria-hidden="true"
-              className="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground"
-            />
-            <input
-              ref={searchInputRef}
-              type="text"
-              value={query}
-              onChange={event => setQuery(event.target.value)}
-              aria-label="筛选本页联系人或内容"
-              placeholder="筛选本页联系人或内容…"
-              className="h-7.5 w-full rounded-lg border border-input bg-card pr-7 pl-7.5 text-xs text-foreground shadow-xs/5 outline-none placeholder:text-muted-foreground/70 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30 dark:bg-input/32"
-            />
-            {query && (
-              <button
-                type="button"
-                aria-label="清除筛选"
-                onClick={clearQueryAndFocus}
-                className="absolute right-1.5 inline-flex size-5 cursor-pointer items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
-              >
-                <XIcon aria-hidden="true" className="size-3" />
-              </button>
-            )}
-          </div>
-        )}
       </div>
 
-      <div className="task-list scroll flex-1 space-y-1.5 overflow-y-auto p-2.5 overscroll-contain">
+      <div className="list min-h-0 flex-1 space-y-1.5 overflow-y-auto px-2.5 py-2.5">
         {visibleItems.map(item => {
-          const active = selected === item.id || (!!selectedGroup && item.groupKey === selectedGroup);
-          const share = validShare(item.share);
-          const attachmentPreview = !share && item.previewEventId && item.attachments?.length;
-          const displayName = item.author || '当前联系人';
           const isDm = item.channel === 'DIRECT_MESSAGE';
+          const isSelected =
+            selected === item.id ||
+            (Boolean(selectedGroup) && item.groupKey === selectedGroup);
+          const displayName = item.author || (isDm ? '私信客户' : '评论用户');
+          const share = validShare(item.share);
+          const attachmentPreview =
+            Boolean(item.previewEventId && item.attachments?.length);
           return (
             <button
-              key={item.groupKey ?? item.id}
+              key={item.id}
               type="button"
-              data-channel={item.channel}
+              onClick={() => choose(item.id)}
               className={cn(
-                'task relative flex w-full cursor-pointer items-start gap-2.5 rounded-xl border px-3 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                active
-                  ? isDm
-                    ? 'selected border-primary/35 bg-info/[0.08] shadow-xs ring-1 ring-primary/15 before:absolute before:top-2.5 before:bottom-2.5 before:left-0 before:w-[3px] before:rounded-r-full before:bg-primary dark:bg-info/[0.14]'
-                    : 'selected border-primary/35 bg-warning/[0.08] shadow-xs ring-1 ring-primary/15 before:absolute before:top-2.5 before:bottom-2.5 before:left-0 before:w-[3px] before:rounded-r-full before:bg-primary dark:bg-warning/[0.14]'
-                  : isDm
-                    ? 'border-transparent bg-info/[0.035] hover:border-border/80 hover:bg-info/[0.065] dark:bg-info/[0.05] dark:hover:bg-info/[0.1]'
-                    : 'border-transparent bg-warning/[0.04] hover:border-border/80 hover:bg-warning/[0.07] dark:bg-warning/[0.055] dark:hover:bg-warning/[0.1]',
+                'row group relative flex w-full cursor-pointer items-start gap-2.5 rounded-xl border p-2.5 text-left transition-colors',
+                isSelected
+                  ? 'border-primary/45 bg-card shadow-xs ring-1 ring-primary/15'
+                  : 'border-transparent bg-card/70 hover:border-border/80 hover:bg-card',
               )}
-              aria-pressed={active}
-              onClick={() => {
-                const target = item.resumeEventId ?? item.id;
-                if (selected !== target) choose(target);
-              }}
             >
-              <CachedAvatar
-                role="CUSTOMER"
-                avatarKey={resolveCustomerAvatarKey(item)}
-                accountRef={accountRef}
-                fallbackText={avatarInitial(displayName)}
-                className="mt-0.5 size-9 rounded-xl text-xs font-semibold ring-1 ring-black/6 dark:ring-white/10"
-                fallbackClassName={avatarTone(displayName)}
-              />
+              <div className="relative inline-flex shrink-0">
+                <CachedAvatar
+                  role="CUSTOMER"
+                  avatarKey={resolveCustomerAvatarKey(item)}
+                  accountRef={accountRef}
+                  fallbackText={avatarInitial(displayName)}
+                  alt={displayName}
+                  className="size-9 rounded-xl text-[13px] font-semibold ring-1 ring-black/8 dark:ring-white/12"
+                  fallbackClassName={avatarTone(displayName)}
+                />
+                {item.unread && (
+                  <span
+                    aria-label="未读"
+                    className="unread-dot absolute -top-0.5 -left-0.5 size-2.5 rounded-full bg-primary ring-2 ring-card"
+                  />
+                )}
+              </div>
 
               <div className="min-w-0 flex-1 space-y-1">
-                <div className="flex items-start justify-between gap-1.5">
-                  <strong className="flex min-w-0 items-center gap-1.5 text-[13px] font-semibold text-foreground [overflow-wrap:anywhere]">
-                    {item.unread && (
-                      <span
-                        className="unread-dot inline-block size-2 shrink-0 rounded-full bg-primary"
-                        aria-label="未读"
-                      />
-                    )}
+                <div className="flex items-center justify-between gap-1.5">
+                  <strong className="flex min-w-0 items-center gap-1 text-[13px] font-semibold text-foreground">
                     <span className="truncate">{displayName}</span>
                   </strong>
                   <span className={statusBadgeClass(item.replyStatus, item.status)}>
@@ -270,19 +349,17 @@ export function InboxList({
                   </span>
                 </div>
 
-                {!isDm && (item.commentCount ?? 0) > 0 && (
-                  <small className="block text-[11px] text-muted-foreground tabular-nums">
-                    评论串 · {item.commentCount} 条留言
-                    {item.waitingCount ? ` · ${item.waitingCount} 条待回复` : ''}
-                  </small>
-                )}
-
-                {(!!item.displayText || !attachmentPreview || !isMediaPlaceholder(item.preview)) && (
+                {(!!item.displayText ||
+                  !attachmentPreview ||
+                  !isMediaPlaceholder(item.preview)) && (
                   <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">
                     <MessageText
                       text={
                         (item.previewDirection === 'OUTGOING' ? '我：' : '') +
-                        (item.displayText ?? (share ? `分享${sharedWorkLabel(share)} · ${share.url}` : item.preview))
+                        (item.displayText ??
+                          (share
+                            ? `分享${sharedWorkLabel(share)} · ${share.url}`
+                            : item.preview))
                       }
                     />
                   </p>
@@ -291,7 +368,10 @@ export function InboxList({
                 {attachmentPreview && item.previewEventId && item.attachments ? (
                   <MessageAttachments
                     allowRefresh={false}
-                    message={{ eventId: item.previewEventId, attachments: item.attachments.slice(0, 1) }}
+                    message={{
+                      eventId: item.previewEventId,
+                      attachments: item.attachments.slice(0, 1),
+                    }}
                   />
                 ) : null}
 
@@ -310,7 +390,9 @@ export function InboxList({
                     {isDm ? '私信' : '评论'}
                   </span>
                   <span>· {compactTime(item.time)}</span>
-                  {isDm && item.messageCount ? <span>· {item.messageCount} 条消息</span> : null}
+                  {isDm && item.messageCount ? (
+                    <span>· {item.messageCount} 条消息</span>
+                  ) : null}
                 </small>
               </div>
             </button>
