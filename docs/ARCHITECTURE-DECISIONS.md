@@ -136,7 +136,7 @@
 
 ### 裁决内容
 
-1. **品牌与视觉基准唯一化**：以 [BRAND-AND-UI-SPEC.md](../assets/brand/BRAND-AND-UI-SPEC.md)、`assets/brand/screenshots/`（7 张 2x 实渲染截图）及独立可运行前端基线 `ui-preview/` 作为阶段 5 唯一设计与组件基准。核心规格固定为：**Harbor Frame（归港方匣）** 标识套件、**暖白纸感 + 深松青**浅深双主题、**`cosscom/ui`（MIT）+ `@base-ui/react@1.9.0` + Tailwind CSS v4** 组件原语，以及全离线打包可变字体栈（`MiSans VF` + `Plus Jakarta Sans Variable` + `Inter Variable` + `JetBrains Mono Variable`，严禁外链 CDN）。
+1. **品牌与视觉基准唯一化**：以 [BRAND-AND-UI-SPEC.md](../assets/brand/BRAND-AND-UI-SPEC.md)、`assets/brand/screenshots/`（7 张 2x 实渲染截图）及独立可运行前端基线 `ui-preview/` 作为阶段 5 唯一设计与组件基准。核心规格固定为：**Inbox Aura（灵光归匣）** 标识套件、**暖白纸感 + 深松青**浅深双主题、**`cosscom/ui`（MIT）+ `@base-ui/react@1.9.0` + Tailwind CSS v4** 组件原语，以及全离线打包可变字体栈（`MiSans VF` + `Plus Jakarta Sans Variable` + `Inter Variable` + `JetBrains Mono Variable`，严禁外链 CDN）。
 2. **9 大主工作区 + 7 个核心抽屉/弹窗**：阶段 5 工作台按「日常运营（工作台总览 / 会话中心）」「资产与智能（账号与通道 / 自动化规则 / 知识库与人格 / 多模型配置）」「治理与系统（调度与审计 / 数据统计 / 系统设置）」9 页组织，会话中心内统一承载私信直发与评论回复弹窗，并保留 `900x640` 最小窗口自适应折叠。
 3. **用户体验第一准则（前台去工程术语、后台静默守底线）**：日常工作界面仅呈现客服团队关心的业务语言、清晰状态与动作，不把 `SendCoordinator`、`SQLite WAL`、`FTS5`、`DPAPI`、`leaseGen`、`sha256`、`maxRetries: 0` 等底层机制直接堆砌在日常视野；排障与审计细节收纳于折叠详情区、「调度与审计」与「系统设置 -> 故障处理」。所有安全红线由后端继续静默强制执行，绝不因界面简洁而弱化任何门禁。
 4. **账号与客户头像本地采集与隐私边界**：支持在接入账号时实时同步账号头像，并按账号开关「同步采集客户头像」用于侧栏值守托盘、会话列表、双侧聊天气泡与资料卡辨识。真实运行期头像仅缓存于本地私有目录并走本机鉴权读取，**禁止作为目标放行校验依据、禁止送入模型、禁止进入 Git**。

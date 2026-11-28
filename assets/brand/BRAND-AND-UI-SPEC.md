@@ -1,31 +1,33 @@
 # inbora 品牌标识与阶段 5 前端视觉规范
 
-本文档固化已通过验收的 **inbora Harbor Frame（归港方匣）** 品牌标识套件、暖白纸感与深松青视觉体系、全离线可变字体方案、用户优先交互准则、头像采集隐私边界、9 大主工作区与 7 个核心抽屉/弹窗逐页规格，以及阶段 5 迁入 `desktop/src/` 生产前端的落地清单（对应 [ARCHITECTURE-DECISIONS.md](../../docs/ARCHITECTURE-DECISIONS.md) ADR-006）。
+本文档固化已通过验收的 **inbora Inbox Aura（灵光归匣）** 品牌标识套件、暖白纸感与深松青视觉体系、全离线可变字体方案、用户优先交互准则、头像采集隐私边界、9 大主工作区与 7 个核心抽屉/弹窗逐页规格，以及阶段 5 迁入 `desktop/src/` 生产前端的落地清单（对应 [ARCHITECTURE-DECISIONS.md](../../docs/ARCHITECTURE-DECISIONS.md) ADR-006）。
 
 - 交互式可运行参考基线：`ui-preview/`（React 19 + TypeScript + Vite 7 + Tailwind CSS v4 + `@base-ui/react@1.9.0` + `cosscom/ui` 原语，完全独立于当前 `0.3.5` 生产代码 `src/` 与 `desktop/`）
 - 高清视觉参考图集：`assets/brand/screenshots/`（7 张 2x Retina 实渲染截图）
 
 ---
 
-## 一、品牌标识套件（Harbor Frame / 归港方匣）
+## 一、品牌标识套件（Inbox Aura / 灵光归匣）
 
 ### 1. 标识资产清单
 
 | 文件 | 用途 | 规格说明 |
 |---|---|---|
-| `assets/brand/inbora-symbol.svg` | 标准图形主标（玄墨 `#171717`） | `256x256`，纯闭合几何路径，无 `<text>` 与滤镜 |
-| `assets/brand/inbora-symbol-small.svg` | 小尺寸微调版（`16px-24px`） | 针对任务栏与标签页微调壁厚与内部留白，避免发糊 |
-| `assets/brand/inbora-symbol-reversed.svg` | 深色反白主标（`#FAFAFA`） | 笔画微收约 3%，抵消深底白字光渗效应 |
-| `assets/brand/inbora-lockup-horizontal.svg` | 横版标准组合标（图形 + 定制 `inbora` 字标） | `820x256`，纯矢量路径字形，零系统字体依赖 |
+| `assets/brand/inbora-app-icon.svg` | 旗舰多色立体应用图标 | `256x256`，翡翠深松青渐变底砖、湖玉青/薄荷纸叠层卡、暖象牙归港托盘与暖琥珀金 AI 灵光双星，零 `<text>` 与滤镜 |
+| `assets/brand/inbora-symbol.svg` | 标准单色扁平主标（玄墨 `#18201E`） | `256x256`，精简 AI 灵光星 + 归港托盘双形轮廓，专用于单色印刷、盖章与单色槽位 |
+| `assets/brand/inbora-symbol-small.svg` | 小尺寸微调版（`16px-24px`） | 加宽星腰并拉开星托盘净空，避免单色极小尺寸发糊粘连 |
+| `assets/brand/inbora-symbol-reversed.svg` | 深色反白主标（`#FAFAFA`） | 外廓微收约 2–3%，抵消深底白字光渗效应 |
+| `assets/brand/inbora-lockup-horizontal.svg` | 横版标准组合标（多色立体图标 + 轻盈 `inbora` 字标） | `820x256`，纯矢量路径字形，零系统字体依赖 |
 | `assets/brand/inbora-lockup-stacked.svg` | 竖版组合标 | `440x360`，用于引导页、封面与关于弹窗 |
 | `assets/brand/inbora-wordmark.svg` | 纯字标 | `544x176`，用于窄顶栏或旁侧已有主标的场景 |
-| `assets/brand/variants/` | 完整导出变体包 | 含黑白与深松清单色 SVG/PNG、`favicon.ico`、圆角应用图标与 `site.webmanifest` |
+| `assets/brand/variants/` | 完整导出变体包 | 含全彩高分图标/横竖组合 PNG、黑白与深松青 `#0f5c52` 单色安全 SVG/PNG、`favicon.ico`、PWA 全尺寸图标与 `site.webmanifest` |
 
 ### 2. 使用边界
 
 - **安全留白**：四周至少保留主标总宽度 15% 的无干扰区域。
-- **最小尺寸**：标准主标不小于 `20px`；`16px-19px` 固定使用 `inbora-symbol-small.svg` 或 `favicon.ico`；横版组合标最小高度 `20px`。
-- **禁用行为**：禁止拉伸变形、叠加投影或霓虹渐变、封闭顶部开口、用任意系统字体替代定制路径字标。
+- **最小尺寸**：多色立体应用图标最小 `16px`；单色标准主标不小于 `20px`（`16px-19px` 固定使用 `inbora-symbol-small.svg`）；横版组合标最小高度 `20px`。
+- **色彩搭配**：图标底砖采用深松青 `#0f5c52`（辅以 `#1A8273`–`#083D36` 纵向光影），叠层卡片采用湖玉青（`#84EFE0`–`#35A694`）与薄荷纸感白（`#F2FBF8`–`#C8E3DC`），托盘采用暖象牙白（`#FFFFFF`–`#E5DCCB`），AI 灵光星采用暖琥珀金（`#FFECA8`–`#D47A18`）。
+- **禁用行为**：禁止拉伸变形、叠加非标准外滤镜投影或霓虹配色、拆分/错位主体结构、用任意系统字体替代定制路径字标。
 
 ---
 
@@ -93,7 +95,7 @@
 
 ### 1. 持久化桌面壳层
 
-- **左侧立体分层侧栏（`AppSidebar`，`248px` / 折叠 `64px`，`Ctrl+B`）**：顶部 Harbor Frame 标识、工作室在线状态卡、全局搜索触发框（`Ctrl+K`）、三组业务导航（日常运营 / 资产与智能 / 治理与系统）及实时计数徽标、「值守账号」头像快捷托盘（含 `+ 接入` 快速入口）、今日自动回复进度与**统一自动回复总开关**。
+- **左侧立体分层侧栏（`AppSidebar`，`248px` / 折叠 `64px`，`Ctrl+B`）**：顶部 Inbox Aura（灵光归匣）标识、工作室在线状态卡、全局搜索触发框（`Ctrl+K`）、三组业务导航（日常运营 / 资产与智能 / 治理与系统）及实时计数徽标、「值守账号」头像快捷托盘（含 `+ 接入` 快速入口）、今日自动回复进度与**统一自动回复总开关**。
 - **顶部工具条（`TopBar`）**：当前页面面包屑、在线账号快捷跳转、当前全局模型名快捷跳转、全局搜索框（`Ctrl+K`）、手动「同步消息」按钮、最新动态提醒铃铛、浅/深色主题切换与值守角色标识；全局急停或安全待核验激活时在其正下方固定展示全局横幅。
 - **最小窗口适配（`900x640`，匹配 `tauri.conf.json`）**：侧栏自动折叠为 `64px` 图标轨，会话中心右侧资料面板默认收起为顶角按钮按需抽屉打开，所有数据表格在其面板内横向滚动，整页零横向溢出。
 
