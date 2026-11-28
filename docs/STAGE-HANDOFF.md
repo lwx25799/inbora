@@ -77,24 +77,20 @@ pnpm check:privacy
 
 ## 五、后续硬件与运行成本优化候选计划（待评估 / 暂不实施）
 
-以下条目用于后续压降多账号场景的硬件门槛与常驻资源成本，当前均未进入实施阶段，不影响现行已验证基线与安全红线：
+完整技术诊断、现阶段可执行降本路线（Phase 1–3）、需修订 ADR 的进阶方案（Phase 4）与当前阻塞跟踪池已单独归档至 [硬件与运行成本优化执行方案](RESOURCE-OPTIMIZATION-PLAN.md)。本节仅保留核心候选摘要，所有条目均未进入施工阶段，不影响现行已验证基线与安全红线：
 
-1. **Lightpanda 轻量无头引擎替代评估（[lightpanda-io/browser](https://github.com/lightpanda-io/browser)）**
-   - **核查基线（2026-11-28）**：上游最新稳定版 `v1.0.6`，采用 `AGPL-3.0` 许可；默认开启遥测，接入时须配置 `LIGHTPANDA_DISABLE_TELEMETRY=true` 关闭。
-   - **潜在收益**：基于 Zig + V8 构建且无图形渲染管线，社区实测单页内存约 ~7 MB（Headless Chrome 约 ~280 MB），在 Linux / WSL2 / 廉价 VPS 上承载多账号时可大幅压降内存开销。
-   - **暂不实施原因**：
-     - 尚无原生 Windows 二进制（上游 `#2330`、`#4195` 仍处于开放状态），当前仅支持 Linux glibc 与 macOS；
-     - 无有头窗口与真实图形渲染管线，无法直接完成扫码登录及滑块/图形验证码（Turnstile `#1869`、Playwright 拖拽 `#4186`、容器滚动命中 `#4171` 等兼容问题尚未完备），仍需额外保留按需启动的 Chromium 兜底；
-     - 抖音、小红书、B 站等重型 SPA 依赖完整 Web API 与布局状态，存在页面静默失效与平台风控反噬风险；
-     - `Session` 仅存进程内存，缺少原生落盘 Profile，重启需自建 Cookie / `localStorage` / IndexedDB 导出与回灌链路；商用分发还须核验 `AGPL-3.0` 独立进程 CDP 调用边界。
-   - **重启评估触发条件与最小验证门槛（PoC）**：当上游发布原生 Windows 支持，或产品决定转为 Linux 服务端部署时，先在隔离环境开展半天最小验证（不改动主业务代码）：① 真实私信与评论页渲染无白屏且无致命 JS 报错；② 新消息实时或轮询可稳定收取；③ 真实回复可成功送达且不即刻触发验证；④ 72 小时连续挂机掉线与验证频率接近现役 Edge。四项全部通过后再评估「Lightpanda 常驻 + 按需 Chromium 登录/过验证」双引擎架构。
+1. **优先可落地的现役内核降本（Phase 1–3，待排期实施）**
+   - **无头瘦身与拦截**：精简无头 Edge 启动参数、拦截只读页非必要 `media`/`font`（以及经校准与安全隔离门控的 `image`）、`verifyPages` 即用即关与 `observePages` 空闲回收。
+   - **服务等级轮转（落地 ADR-003）**：`> 3` 网页账号引入 `RESIDENT` / `ROTATING` 冷热轮转休眠，休眠前强校验无在途意图、无未保存人稿、无安全恢复会话。
+   - **非浏览器内存防守**：锁定默认 `FTS5_ONLY` 防止本地 ONNX 内存回弹，优先推广企微/微信客服等无浏览器官方通道。
 
-2. **真 Chromium 瘦身与冷热账号池（优先可落地的降本路径）**
-   - 在保持真实浏览器内核 100% 兼容性的前提下，按多账号实测资源瓶颈依次推进：只读轮询页按域名拦截非必要图片、视频流与字体资源；落地 ADR-003 低频网页账号冷热轮转休眠（以 1–3 分钟发现延迟换取低内存常驻槽位上限）；在审清崩溃隔离边界后评估受控单进程多 `BrowserContext`。
+2. **需先修订 ADR 的进阶路线（Phase 4）**
+   - 评估无头切 Playwright `chrome-headless-shell`、受控分桶单进程多 `BrowserContext`（需修订单 `ProfileOwner` 与独立 Worker 约定），以及后台挂机卸载 Tauri WebView2 渲染器或提供受限本地 Web 控制台。
 
-3. **官方无浏览器通道与非浏览器常驻内存压降**
-   - 具备官方资质的账号优先接入零浏览器的官方 API / WebSocket 通道（企业微信长连接、微信客服官方 API 及后续平台开放接口）；
-   - 按主机规格评估关闭本地 ONNX 向量模型（仅保留增强版 SQLite FTS5，或按量调用云端 `embedding` 槽位），以及探索纯后台服务配按需浏览器控制台的无常驻桌面壳运行模式，进一步压降常驻内存与 CPU 开销。
+3. **下一代轻量浏览器内核跟踪（当前做不了，等待上游补齐）**
+   - **第一观察位 — [Obscura](https://github.com/h4ckf0r0day/obscura)（`v0.2.7` / `Apache-2.0`）**：Rust + V8（单实例 ~30 MB），具备原生 Windows x64 包、自带渲染截图与 `--storage-dir` 落盘；当前阻塞于页面内 `WebSocket` 发送静默丢弃（`#1038`）、同源 `fetch()` 缺默认 `Referer`（`#875`）及 iframe ES module 跳过（`#1528`），待修复后做半天 4 项真号 PoC。
+   - **Linux 服务端备选 — [Lightpanda](https://github.com/lightpanda-io/browser)（`v1.0.6` / `AGPL-3.0`）**：Zig + V8 无图形管线（单页 ~7 MB），当前阻塞于无原生 Windows 支持（`#2330`/`#4195`）、无有头窗口及 Turnstile（`#1869`）/拖拽（`#4186`）/滚动命中（`#4171`）缺口、`Session` 仅内存存储与 `AGPL-3.0` 独立进程边界（接入需配 `LIGHTPANDA_DISABLE_TELEMETRY=true`）。
+   - **明确排除**：`daijro/camoufox`（反检测路线不合规且仍耗 ~200 MB+）、`pinchtab/pinchtab` 与 `browserless/browserless`（底层仍为完整 Chrome）、`servo/servo` / `Ladybird`（非自动化生产定位）。
 
 ---
 
