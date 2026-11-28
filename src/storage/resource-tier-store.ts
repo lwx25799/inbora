@@ -56,9 +56,10 @@ export function readAccountCollectionConfig(db: Database.Database, accountId: Ac
   return raw === null ? null : collectionSchema.parse(raw);
 }
 
-/** 根据活跃网页账号数量与显式覆盖配置计算最终资源等级（<=3 全常驻，>3 优先主号与显式配置，默认常驻不超 3 个）。 */
+/** 根据活跃网页账号数量、显式覆盖配置与高频采集名单计算最终资源等级（<=3 全常驻，>3 优先主号、显式覆盖与高频账号，默认常驻不超 3 个）。 */
 export function resolveEffectiveResourceTiers(
   accounts: readonly AccountSummary[], overrides: ReadonlyMap<AccountId, ResourceTier>,
+  highFrequencyIds?: ReadonlySet<AccountId>,
 ): Map<AccountId, ResourceTier> {
   const activeWeb = accounts.filter(account => account.status === 'ACTIVE' && isWebBrowserAccount(account));
   const resolved = new Map<AccountId, ResourceTier>();
@@ -78,6 +79,13 @@ export function resolveEffectiveResourceTiers(
     if (!override) continue;
     resolved.set(account.id, override);
     if (override === 'RESIDENT') residentCount++;
+  }
+  if (highFrequencyIds?.size) {
+    for (const account of activeWeb) {
+      if (resolved.has(account.id) || !highFrequencyIds.has(account.id) || residentCount >= RESIDENT_AUTO_THRESHOLD) continue;
+      resolved.set(account.id, 'RESIDENT');
+      residentCount++;
+    }
   }
   for (const account of activeWeb) {
     if (resolved.has(account.id)) continue;

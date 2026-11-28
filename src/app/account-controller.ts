@@ -22,7 +22,7 @@ import {
 } from './isolated-douyin-connector.js';
 import { MockAccountRuntime, type SharedMockModels } from './mock-account-runtime.js';
 import { OfficialChannelManager, type OfficialChannelManagerOptions } from './official-channel-manager.js';
-import { BrowserSlotScheduler, mergeAccountSlotStatus, syncAccountControllerSlots } from './browser-slot-scheduler.js';
+import { type BrowserSlotScheduler, createAccountSlotScheduler, mergeAccountSlotStatus, startAccountSlotLifecycle, syncAccountControllerSlots } from './browser-slot-scheduler.js';
 import { attachFleetBrowserResources, detachFleetBrowserResources, type FleetBrowserResources } from '../observability/fleet-browser-resources.js';
 import { readAccountAvatarPreview, readAnalyticsSummary } from './service-guards.js';
 import { WebAccountRuntime } from './web-account-runtime.js';
@@ -108,9 +108,7 @@ export class AccountController {
   private globalRecover?: (parentToken: string) => Promise<void>;
   private officialManager: OfficialChannelManager | null = null;
   private officialOptions: OfficialChannelManagerOptions = {};
-  readonly slotScheduler = new BrowserSlotScheduler({
-    now: () => this.now(), onUpdated: id => this.updates.emit('update', id, { event: 'status_updated' }),
-  });
+  readonly slotScheduler: BrowserSlotScheduler;
   private fleet: FleetBrowserResources | null = null;
   private closing: Promise<void> | null = null;
 
@@ -118,6 +116,8 @@ export class AccountController {
     private readonly now: () => number, private readonly primaryAuthority: WorkbenchAuthority,
     private readonly sharedModels: () => SharedMockModels) {
     this.registry.register(primary);
+    this.slotScheduler = createAccountSlotScheduler(events, now,
+      id => this.updates.emit('update', id, { event: 'status_updated' }), () => this.abortWorkerSends());
   }
 
   configureOfficialOptions(options: OfficialChannelManagerOptions): void {
@@ -193,8 +193,7 @@ export class AccountController {
     if (disconnectedOfficial.length > 0) {
       void this.official.cleanupDisconnectedCredentials(disconnectedOfficial);
     }
-    syncAccountControllerSlots(this.slotScheduler, this.events.db, this.now, this.primary, this.webRuntimes);
-    this.slotScheduler.start();
+    startAccountSlotLifecycle(this.slotScheduler, this.events, this.now, this.primary, this.webRuntimes);
     this.fleet = attachFleetBrowserResources(this.events.db, runtimeRoot, this.now, this.slotScheduler, this.fleet);
   }
 

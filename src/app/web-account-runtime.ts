@@ -20,6 +20,7 @@ import { EventStore } from '../storage/store.js';
 import type { WorkerMode } from '../workers/worker-protocol.js';
 import { handleAiRuntimeCommand, prepareSendMediaAttachment } from './ai-runtime-commands.js';
 import { WorkbenchAuthority } from './authority.js';
+import { mergeRuntimeSlotStatus } from './browser-slot-scheduler.js';
 import type { ClientCommand, SendParams } from './contracts.js';
 import { HumanFollowups } from './human-followup.js';
 import { HumanReplyWorkflow } from './human-reply-workflow.js';
@@ -96,7 +97,7 @@ export class WebAccountRuntime {
   private stopAbort = new AbortController();
   private modelController?: { primary: ModelProviderController; scoped: ModelProviderController };
   private session?: { parentId: string; token: string; expiresAt: number };
-  private slotStatus: (() => { hibernating: boolean; nextPollAt: number | null } | null) | undefined;
+  private slotHooks: { status: () => { hibernating: boolean; nextPollAt: number | null } | null; onConfig?: (() => void) | undefined } | undefined;
   private closing = false;
   private inboxRevision = 0;
   private readonly runtimeRoot: string;
@@ -178,13 +179,12 @@ export class WebAccountRuntime {
     return this.pending.size === 0 && this.connector.isIdle();
   }
 
-  setSlotStatusProvider(fn: typeof this.slotStatus): void { this.slotStatus = fn; }
+  setSlotStatusProvider(status: () => { hibernating: boolean; nextPollAt: number | null } | null, onConfig?: () => void): void { this.slotHooks = { status, onConfig }; }
 
   slotContext() {
     return {
-      accountId: this.store.accountId, platformId: this.platformId, connector: this.connector,
-      store: this.store, automation: this.automation, isIdle: () => this.isIdle(),
-      hasOpenDialog: () => this.dialogs.size > 0, isClosing: () => this.closing,
+      accountId: this.store.accountId, platformId: this.platformId, connector: this.connector, store: this.store,
+      isIdle: () => this.isIdle(), hasOpenDialog: () => this.dialogs.size > 0, isClosing: () => this.closing,
       runObserve: (source: 'works' | 'dm', signal: AbortSignal) =>
         this.track(this.connector.observe(this.store, source, signal).then(() => { this.updated('inbox_updated'); })),
     };
@@ -314,20 +314,17 @@ export class WebAccountRuntime {
 
   private async status(token: string) {
     const state = this.modelState();
-    const base = this.queries.status(token, {
-      ...state,
-      modelUnavailable: state.modelUnavailable ?? null,
-      keyStored: false,
-      keyStorageError: null,
-      automation: this.automation,
-      collector: undefined,
-      inboxRevision: this.inboxRevision,
-      sync: this.sync.snapshot(),
-    });
-    const slot = this.slotStatus?.();
     return {
-      ...base,
-      ...(slot ? { browser: { ...base.browser, hibernating: slot.hibernating, nextPollAt: slot.nextPollAt } } : {}),
+      ...mergeRuntimeSlotStatus(this.queries.status(token, {
+        ...state,
+        modelUnavailable: state.modelUnavailable ?? null,
+        keyStored: false,
+        keyStorageError: null,
+        automation: this.automation,
+        collector: undefined,
+        inboxRevision: this.inboxRevision,
+        sync: this.sync.snapshot(),
+      }), this.slotHooks?.status()),
       schema: 4,
       calibrated: await this.isCalibrated(),
       manualRecovery: this.connector.manualRecoveryStatus(),
@@ -616,6 +613,13 @@ export class WebAccountRuntime {
           now: authority.now,
           onUpdated: () => this.emit('status_updated'),
         }, token, c);
+      case 'configureCollection':
+        authority.requireGuiControl(token);
+        checkControl?.();
+        this.automation.configureCollection(c.settings);
+        this.slotHooks?.onConfig?.();
+        this.emit('status_updated');
+        return this.status(token);
       default:
         throw new Blocked('ACCOUNT_COMMAND_NOT_SUPPORTED');
     }
