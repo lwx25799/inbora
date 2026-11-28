@@ -9,6 +9,7 @@ import {homedir} from 'node:os';
 import {dirname,isAbsolute,join,resolve} from 'node:path';
 import {Readable} from 'node:stream';
 import {isPublicModelAddress} from '../ai/model-transport.js';
+import type {RetrievalPolicy} from '../contracts/ai-runtime.js';
 import type {OnnxEmbeddingState,OnnxEmbeddingStatus,RetrievalEngineMode} from './contracts.js';
 
 export type OnnxDnsLookup=(hostname:string,options:{all:true})=>Promise<LookupAddress[]>;
@@ -39,12 +40,15 @@ export interface OnnxEmbeddingManagerOptions {
   transport?:typeof fetch;
   lookup?:OnnxDnsLookup;
   now?:()=>number;
+  getRetrievalPolicy?:(accountId?:string)=>RetrievalPolicy;
+  hasAnyActiveOnnxAccount?:()=>boolean;
 }
 
 export interface OnnxEnsureReadyOptions {
   allowDownload?:boolean;
   signal?:AbortSignal;
   timeoutMs?:number;
+  accountId?:string;
 }
 
 export interface FileVerificationResult {
@@ -327,6 +331,8 @@ export class OnnxEmbeddingManager {
   private readonly lookup:OnnxDnsLookup;
   private readonly hasCustomLookup:boolean;
   private readonly now:()=>number;
+  private readonly getRetrievalPolicy?:(accountId?:string)=>RetrievalPolicy;
+  private readonly hasAnyActiveOnnxAccount?:()=>boolean;
   private verifiedCache:VerifiedCacheEntry|null=null;
   private runtime:EmbeddingRuntime|null=null;
   private runtimeModelPath:string|null=null;
@@ -343,6 +349,32 @@ export class OnnxEmbeddingManager {
     this.hasCustomLookup=Boolean(options.lookup);
     this.lookup=options.lookup??dnsLookup;
     this.now=options.now??Date.now;
+    if(options.getRetrievalPolicy)this.getRetrievalPolicy=options.getRetrievalPolicy;
+    if(options.hasAnyActiveOnnxAccount)this.hasAnyActiveOnnxAccount=options.hasAnyActiveOnnxAccount;
+  }
+
+  /** 释放已加载的本地 ONNX 运行时与验证缓存，回收非浏览器内存。 */
+  releaseRuntime():void{
+    this.runtime=null;
+    this.runtimeModelPath=null;
+    this.verifiedCache=null;
+  }
+
+  private isLocalOnnxAllowed(accountId?:string):boolean{
+    if(!this.getRetrievalPolicy)return true;
+    return this.getRetrievalPolicy(accountId)==='LOCAL_ONNX';
+  }
+
+  private disabledByPolicyStatus():OnnxEmbeddingStatus{
+    return this.buildStatus({
+      state:'FALLBACK_FTS5',
+      engineMode:'FTS5_ENHANCED',
+      modelPath:null,
+      actualSha256:null,
+      sizeBytes:null,
+      checkedPaths:[],
+      reason:'RETRIEVAL_POLICY_LOCAL_ONNX_DISABLED',
+    });
   }
 
   candidateModelPaths():string[]{
@@ -420,7 +452,13 @@ export class OnnxEmbeddingManager {
    * Synchronously inspects configured and shared local paths with strict size + SHA-256 verification.
    * Never performs network I/O and never throws to callers.
    */
-  inspectStatus():OnnxEmbeddingStatus{
+  inspectStatus(accountId?:string):OnnxEmbeddingStatus{
+    if(!this.isLocalOnnxAllowed(accountId)){
+      if(!this.hasAnyActiveOnnxAccount?.()){
+        this.releaseRuntime();
+      }
+      return this.disabledByPolicyStatus();
+    }
     const checkedPaths=this.candidateModelPaths();
     if(this.verifiedCache&&this.checkCachedStillValid()){
       const runtimeState=this.activateRuntime(this.verifiedCache.path);
@@ -501,7 +539,8 @@ export class OnnxEmbeddingManager {
    * Any failure cleans up temporary files and degrades cleanly to FALLBACK_FTS5.
    */
   async ensureReady(options:OnnxEnsureReadyOptions={}):Promise<OnnxEmbeddingStatus>{
-    const current=this.inspectStatus();
+    const current=this.inspectStatus(options.accountId);
+    if(!this.isLocalOnnxAllowed(options.accountId))return current;
     if(current.state==='REUSED_LOCAL'||current.state==='DOWNLOAD_READY')return current;
     if(!options.allowDownload)return current;
 
@@ -604,6 +643,10 @@ export class OnnxEmbeddingManager {
         path:targetPath,sizeBytes:stat.size,mtimeMs:stat.mtimeMs,actualSha256,origin:'DOWNLOAD_READY',
       };
       this.lastFallbackReason=null;
+      if(!this.isLocalOnnxAllowed(options.accountId)){
+        if(!this.hasAnyActiveOnnxAccount?.())this.releaseRuntime();
+        return this.disabledByPolicyStatus();
+      }
       const runtimeState=this.activateRuntime(targetPath);
       return this.buildStatus({
         state:'DOWNLOAD_READY',
@@ -620,14 +663,14 @@ export class OnnxEmbeddingManager {
     }
   }
 
-  getRuntime():EmbeddingRuntime|null{
-    const status=this.inspectStatus();
+  getRuntime(accountId?:string):EmbeddingRuntime|null{
+    const status=this.inspectStatus(accountId);
     if(status.engineMode!=='HYBRID_ONNX')return null;
     return this.runtime;
   }
 
-  embedQuerySync(text:string):Float32Array|null{
-    const runtime=this.getRuntime();
+  embedQuerySync(text:string,accountId?:string):Float32Array|null{
+    const runtime=this.getRuntime(accountId);
     if(!runtime?.embedSync)return null;
     try{
       const vector=runtime.embedSync(text);
@@ -637,8 +680,8 @@ export class OnnxEmbeddingManager {
     }
   }
 
-  async embedText(text:string):Promise<Float32Array|null>{
-    const runtime=this.getRuntime();
+  async embedText(text:string,accountId?:string):Promise<Float32Array|null>{
+    const runtime=this.getRuntime(accountId);
     if(!runtime)return null;
     try{
       const vector=await runtime.embed(text);

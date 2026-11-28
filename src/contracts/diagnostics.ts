@@ -1,6 +1,6 @@
 import type { ModelPresetId } from './model-providers.js';
 import type { Channel } from './events.js';
-import type { BrowserResourcesSnapshot } from './browser-resources.js';
+import type { BrowserResourcesSnapshot, FleetBrowserResourcesSnapshot } from './browser-resources.js';
 
 export interface ModelUsageSummary {
   requests:number;knownUsageRequests:number;unknownUsageRequests:number;inputTokens:number;outputTokens:number;
@@ -11,6 +11,7 @@ export interface DiagnosticBlocker {source:string;code:string;count:number}
 export interface DiagnosticsSnapshot {
   version:1;timeRangeSupported:false;
   browserResources?:BrowserResourcesSnapshot;
+  fleetBrowserResources?:FleetBrowserResourcesSnapshot;
   model:{total:ModelUsageSummary;groups:ModelUsageGroup[]};
   modelBreakdownTruncated?:boolean;
   modelBreakdownTotal?:number;

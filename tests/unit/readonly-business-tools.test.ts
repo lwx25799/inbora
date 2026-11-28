@@ -12,6 +12,7 @@ function baseFeatures(overrides: Partial<AccountAiFeatures> = {}): AccountAiFeat
       query_logistics_trace: "https://erp.example.com/api/logistics",
     },
     syncCustomerAvatars: false,
+    retrievalPolicy: "FTS5_ONLY",
     ...overrides,
   };
 }

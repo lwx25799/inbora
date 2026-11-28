@@ -1,5 +1,6 @@
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
+import {AccountAiFeaturesStore,hasAnyLocalOnnxRetrievalPolicy} from '../storage/account-ai-features.js';
 import type {EventStore} from '../storage/store.js';
 import type {AutomationStore} from '../storage/automation-store.js';
 import type {WorkbenchAuthority} from '../app/authority.js';
@@ -26,7 +27,11 @@ export class ReplyKnowledgeService {
   private modelBusy=false;
   private lastCollected=0;
   constructor(private store:EventStore,private authority:WorkbenchAuthority,private root:string,private state:()=>State){
-    this.embeddings=new OnnxEmbeddingManager({cacheRoot:join(root,'models','onnx')});
+    this.embeddings=new OnnxEmbeddingManager({
+      cacheRoot:join(root,'models','onnx'),
+      getRetrievalPolicy:(accId)=>new AccountAiFeaturesStore(this.store.db,accId??this.authority.accountId).get().retrievalPolicy,
+      hasAnyActiveOnnxAccount:()=>hasAnyLocalOnnxRetrievalPolicy(this.store.db),
+    });
     this.data=new ReplyKnowledgeStore(store,{embeddingManager:this.embeddings});
     this.imports=new KnowledgeImports(root);
   }
@@ -65,18 +70,22 @@ export class ReplyKnowledgeService {
           ...(command.minScore!==undefined?{minScore:command.minScore}:{}),
         });
         const embeddingSlot=this.state().models?.slots?.getSlot('embedding')??null;
+        const retrievalPolicy=new AccountAiFeaturesStore(this.store.db,accountId).get().retrievalPolicy;
         return {
           ...debug,
           onnxStatus:sanitizeEmbeddingStatus(debug.onnxStatus),
           cloudEmbeddingConfigured:Boolean(embeddingSlot),
+          retrievalPolicy,
         };
       }
       case 'embeddingStatus':{
-        const status=this.data.embeddingStatus();
+        const status=this.data.embeddingStatus(accountId);
         const embeddingSlot=this.state().models?.slots?.getSlot('embedding')??null;
+        const retrievalPolicy=new AccountAiFeaturesStore(this.store.db,accountId).get().retrievalPolicy;
         return {
           ...sanitizeEmbeddingStatus(status),
           cloudEmbeddingConfigured:Boolean(embeddingSlot),
+          retrievalPolicy,
         };
       }
       case 'listFaqSuggestions':

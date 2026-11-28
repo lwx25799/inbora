@@ -409,6 +409,7 @@ test('AiRuntimeFeaturesPanel defaults vision OFF, saves features, manages mediaA
       enabledBusinessTools: ['query_order_status'],
       toolEndpoints: { query_order_status: 'https://erp.example.com/readonly/order' },
       syncCustomerAvatars: false,
+      retrievalPolicy: 'FTS5_ONLY',
     };
     requestMock.mockResolvedValueOnce(savedFeatures);
     (findButton(view.getTree(), '保存账号能力配置').props.onClick as () => void)();

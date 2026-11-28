@@ -187,6 +187,7 @@ export function AiRuntimeFeaturesPanel({
       enabledBusinessTools: [...features.enabledBusinessTools],
       toolEndpoints: nextEndpoints,
       syncCustomerAvatars: features.syncCustomerAvatars,
+      retrievalPolicy: features.retrievalPolicy ?? DEFAULT_ACCOUNT_AI_FEATURES.retrievalPolicy,
     };
 
     setSaving(true);
