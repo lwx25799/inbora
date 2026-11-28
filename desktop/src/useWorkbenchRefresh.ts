@@ -40,7 +40,9 @@ const allReads = ["status", "inbox", "thread", "audit"] as const;
 const inboxKey = (view: RefreshView) =>
   [view.activeAccountRef ?? "", view.channel, view.filter, view.pageNumber].join("|");
 const isAuditVisible = (view: RefreshView) =>
-  view.page === "audit" || (view.page === "runtime" && (view.runtimeTab ?? "audit") === "audit");
+  view.page === "overview" ||
+  view.page === "audit" ||
+  (view.page === "runtime" && (view.runtimeTab ?? "audit") === "audit");
 const unreadFrom = (data: Inbox) =>
   data.unreadTotal ?? data.items.filter((item) => item.unread).length;
 
@@ -49,6 +51,7 @@ export function useWorkbenchRefresh(view: RefreshView): void {
   const latest = useRef(view);
   latest.current = view;
   const queue = useRef<ReadRefresh | null>(null);
+  const lastSummaryAccountRef = useRef<string | null | undefined>(undefined);
 
   useEffect(() => {
     if (!view.connected) return;
@@ -84,7 +87,20 @@ export function useWorkbenchRefresh(view: RefreshView): void {
             if (currentView.channel === "ALL") {
               latest.current.setUnreadCount?.(unreadFrom(inbox));
               if (currentView.filter === "ALL" && currentView.pageNumber === 0) {
+                lastSummaryAccountRef.current = accountAtStart;
                 latest.current.setInboxSummary?.(inbox);
+              } else if (lastSummaryAccountRef.current !== accountAtStart) {
+                const summary = await request<Inbox>({
+                  command: "getInbox",
+                  channel: "ALL",
+                  status: "ALL",
+                  page: 0,
+                });
+                if (alive() && current() && sameAccount()) {
+                  lastSummaryAccountRef.current = accountAtStart;
+                  latest.current.setInboxSummary?.(summary);
+                  latest.current.setUnreadCount?.(unreadFrom(summary));
+                }
               }
             } else {
               const summary = await request<Inbox>({
@@ -94,6 +110,7 @@ export function useWorkbenchRefresh(view: RefreshView): void {
                 page: 0,
               });
               if (alive() && current() && sameAccount()) {
+                lastSummaryAccountRef.current = accountAtStart;
                 latest.current.setInboxSummary?.(summary);
                 latest.current.setUnreadCount?.(unreadFrom(summary));
               }
@@ -107,6 +124,7 @@ export function useWorkbenchRefresh(view: RefreshView): void {
             page: 0,
           });
           if (alive() && current() && sameAccount()) {
+            lastSummaryAccountRef.current = accountAtStart;
             latest.current.setInboxSummary?.(summary);
             latest.current.setUnreadCount?.(unreadFrom(summary));
           }
@@ -118,16 +136,17 @@ export function useWorkbenchRefresh(view: RefreshView): void {
           const currentView = latest.current;
           const accountAtStart = currentView.activeAccountRef ?? null;
           if (!isAuditVisible(currentView)) return;
+          const reqPage = currentView.page === "overview" ? 0 : currentView.auditPage;
           const result = await request<{ items: AuditRow[] }>({
             command: "getAudit",
-            page: currentView.auditPage,
+            page: reqPage,
           });
           if (
             alive() &&
             current() &&
             (latest.current.activeAccountRef ?? null) === accountAtStart &&
             isAuditVisible(latest.current) &&
-            latest.current.auditPage === currentView.auditPage
+            (latest.current.page === "overview" || latest.current.auditPage === reqPage)
           ) {
             latest.current.setAudit(result.items);
           }

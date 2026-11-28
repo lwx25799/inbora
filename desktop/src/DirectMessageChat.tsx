@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import { request, reasons, type ReplyStatus, type Thread, type TimelineItem } from './api';
 import { time, replyStatusLabel } from './presentation';
+import { canContinueReply } from './reply-editor-draft';
 import { ReplyComposer } from './ReplyComposer';
 import { MessageAttachments, isMediaPlaceholder } from './MessageAttachments';
 import { ShareLink, validShare } from './ShareLink';
@@ -72,7 +73,13 @@ function MessageView({ eventId, outgoing }: { eventId: string; outgoing: boolean
       if (result?.opened !== true || typeof result.located !== 'boolean') {
         throw Error('VISIBLE_MESSAGE_NOT_OPENED');
       }
-      if (alive.current) setFeedback('已在浏览器打开会话');
+      if (alive.current) {
+        setFeedback(
+          result.located
+            ? '已在受控窗口定位该条消息'
+            : '已在受控窗口打开会话，但未能自动定位到该条消息，请手动核对',
+        );
+      }
     } catch (error) {
       if (alive.current) setFeedback(reasons[String(error)] ?? '未能打开对应消息');
     } finally {
@@ -116,8 +123,9 @@ export function DirectMessageChat(props: ReplyViewProps & { thread: Thread }) {
   const {
     thread,
     detailElement,
+    busy,
     readOnly,
-    block,
+    text,
     setText,
     setNotice,
     accountLabel,
@@ -131,28 +139,54 @@ export function DirectMessageChat(props: ReplyViewProps & { thread: Thread }) {
     JSON.stringify([thread.event.payload.accountId, thread.event.payload.conversationId]);
   const revision = `${group}:${thread.timeline?.projectionRevision ?? ''}:${thread.frozen}:${thread.verification?.verified ?? ''}`;
   const seeded = useRef(revision);
+  const prevGroupRef = useRef(group);
+  const expandedOlderRef = useRef(false);
+  const stickToBottomRef = useRef(true);
   const [timeline, setTimeline] = useState<Timeline | null>(thread.timeline ?? null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState('');
   const [headerFeedback, setHeaderFeedback] = useState('');
   const [openingTarget, setOpeningTarget] = useState(false);
+  const [quoteUndo, setQuoteUndo] = useState<{
+    roundKey: string;
+    expectedText: string;
+    previousText: string;
+  } | null>(null);
   const stream = useRef<HTMLDivElement>(null);
   const current = useRef({ group, revision });
   current.current = { group, revision };
   const restoreScroll = useRef<number | null>(null);
   const loadedGroup = useRef(group);
-  const initialBottom = useRef(group);
 
   const liveTimeline = thread.timeline ?? null;
-  const visible = seeded.current === revision ? timeline ?? liveTimeline : liveTimeline;
+  const visible = prevGroupRef.current === group ? (timeline ?? liveTimeline) : liveTimeline;
   const visibleItems = visible?.items ?? [];
 
   useEffect(() => {
+    const groupChanged = prevGroupRef.current !== group;
+    prevGroupRef.current = group;
     seeded.current = revision;
-    setTimeline(liveTimeline);
-    setLoadError('');
-    setHeaderFeedback('');
-  }, [revision, liveTimeline]);
+    if (groupChanged) {
+      expandedOlderRef.current = false;
+      stickToBottomRef.current = true;
+      setTimeline(liveTimeline);
+      setLoadError('');
+      setHeaderFeedback('');
+      setQuoteUndo(null);
+      return;
+    }
+    setTimeline(prev => {
+      if (!liveTimeline) return expandedOlderRef.current ? prev : null;
+      if (!expandedOlderRef.current || !prev) return liveTimeline;
+      return {
+        items: merge(prev.items, liveTimeline.items),
+        pageSize: liveTimeline.pageSize,
+        hasMore: prev.hasMore,
+        before: prev.before,
+        projectionRevision: liveTimeline.projectionRevision,
+      };
+    });
+  }, [group, revision, liveTimeline]);
 
   useLayoutEffect(() => {
     const element = stream.current;
@@ -163,17 +197,18 @@ export function DirectMessageChat(props: ReplyViewProps & { thread: Thread }) {
       return;
     }
     const groupChanged = loadedGroup.current !== group;
-    const shouldStick = initialBottom.current === group || groupChanged;
     if (groupChanged) {
       loadedGroup.current = group;
-      initialBottom.current = group;
+      stickToBottomRef.current = true;
     }
-    if (shouldStick) element.scrollTop = element.scrollHeight;
+    if (groupChanged || stickToBottomRef.current) {
+      element.scrollTop = element.scrollHeight;
+    }
   }, [group, visibleItems.length]);
 
   async function loadOlder() {
     if (loading || !visible?.before) return;
-    const expected = { ...current.current };
+    const expectedGroup = current.current.group;
     const before = visible.before;
     const element = stream.current;
     const prevHeight = element ? element.scrollHeight - element.scrollTop : null;
@@ -185,14 +220,12 @@ export function DirectMessageChat(props: ReplyViewProps & { thread: Thread }) {
         eventId: thread.event.id,
         timelineBefore: before,
       });
-      if (
-        current.current.group !== expected.group ||
-        current.current.revision !== expected.revision
-      ) {
+      if (current.current.group !== expectedGroup) {
         return;
       }
       const nextTimeline = next.timeline;
       if (!nextTimeline) return;
+      expandedOlderRef.current = true;
       restoreScroll.current = prevHeight;
       setTimeline(prev => ({
         items: merge(nextTimeline.items, prev?.items ?? []),
@@ -218,8 +251,14 @@ export function DirectMessageChat(props: ReplyViewProps & { thread: Thread }) {
         eventId: thread.event.id,
         visible: true,
       });
-      if (res?.opened !== true) throw Error('VISIBLE_MESSAGE_NOT_OPENED');
-      setHeaderFeedback('已在受控窗口打开当前会话');
+      if (res?.opened !== true || typeof res.located !== 'boolean') {
+        throw Error('VISIBLE_MESSAGE_NOT_OPENED');
+      }
+      setHeaderFeedback(
+        res.located
+          ? '已在受控窗口定位当前会话'
+          : '已在受控窗口打开会话，但未能自动定位，请手动核对',
+      );
     } catch (error) {
       setHeaderFeedback(reasons[String(error)] ?? '未能打开原会话页');
     } finally {
@@ -234,7 +273,15 @@ export function DirectMessageChat(props: ReplyViewProps & { thread: Thread }) {
     targetKey: thread.targetKey,
     payload: thread.event.payload,
   });
-  const canQuoteToDraft = !readOnly && !block && !thread.intent;
+  const canQuoteToDraft = !readOnly && !busy && !(thread.intent && !canContinueReply(thread));
+  const activeQuoteUndo =
+    quoteUndo &&
+    !readOnly &&
+    !busy &&
+    quoteUndo.roundKey === group &&
+    quoteUndo.expectedText === text
+      ? quoteUndo
+      : null;
   const lastIsDifferentCurrent =
     visibleItems.length > 0 &&
     visibleItems[visibleItems.length - 1]?.eventId !== thread.event.id &&
@@ -332,6 +379,12 @@ export function DirectMessageChat(props: ReplyViewProps & { thread: Thread }) {
 
       <div
         ref={stream}
+        role="log"
+        aria-label="私信消息流"
+        onScroll={event => {
+          const el = event.currentTarget;
+          stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+        }}
         className="dm-history min-h-0 flex-1 space-y-3.5 overflow-y-auto px-5 py-4"
       >
         {visible?.hasMore && (
@@ -440,7 +493,18 @@ export function DirectMessageChat(props: ReplyViewProps & { thread: Thread }) {
                       <button
                         type="button"
                         disabled={!canQuoteToDraft}
-                        onClick={() => setText(`回复「${excerpt}」：`)}
+                        onClick={() => {
+                          if (!canQuoteToDraft) return;
+                          const quoted = `回复「${excerpt}」：`;
+                          const trimmed = text.trimEnd();
+                          const nextText = trimmed ? `${trimmed}\n${quoted}` : quoted;
+                          setQuoteUndo({
+                            roundKey: group,
+                            expectedText: nextText,
+                            previousText: text,
+                          });
+                          setText(nextText);
+                        }}
                         className="inline-flex cursor-pointer items-center gap-0.5 rounded px-1 py-0.5 text-[10.5px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-45"
                       >
                         <QuoteIcon className="size-2.5" />
@@ -473,6 +537,25 @@ export function DirectMessageChat(props: ReplyViewProps & { thread: Thread }) {
       )}
 
       <div className="shrink-0 border-t border-border bg-card/80 px-5 py-3.5">
+        {activeQuoteUndo && (
+          <div
+            role="status"
+            className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-muted/45 px-3 py-1.5 text-[11.5px] text-muted-foreground"
+          >
+            <span>已将对方消息引用追加至草稿末尾</span>
+            <button
+              type="button"
+              onClick={() => {
+                const saved = activeQuoteUndo;
+                setQuoteUndo(null);
+                setText(saved.previousText);
+              }}
+              className="cursor-pointer font-medium text-primary hover:underline"
+            >
+              撤销引用
+            </button>
+          </div>
+        )}
         <ReplyComposer {...props} thread={thread} />
       </div>
     </section>

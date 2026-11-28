@@ -34,4 +34,5 @@ export interface ReplyViewProps {
   onToggleInspector?:()=>void;
   onInsertKnowledge?:(snippet:string)=>void;
   onOpenKnowledgeTab?:()=>void;
+  inModalDialog?:boolean;
 }

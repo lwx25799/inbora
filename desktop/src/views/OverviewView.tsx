@@ -79,27 +79,74 @@ export function OverviewView({
 }: OverviewViewProps): React.ReactElement {
   const resolvedAccountRef = activeAccountRef?.trim() || DEFAULT_ACCOUNT_ID;
   const [range, setRange] = useState<AnalyticsRange>("7d");
-  const [analytics, setAnalytics] = useState<AnalyticsSummary | null>(null);
+  const [analyticsState, setAnalyticsState] = useState<{
+    accountRef: string;
+    range: AnalyticsRange;
+    status: "loading" | "ready" | "error";
+    data: AnalyticsSummary | null;
+  }>({
+    accountRef: resolvedAccountRef,
+    range: "7d",
+    status: "loading",
+    data: null,
+  });
   const loadSeq = useRef(0);
 
   useEffect(() => {
     let active = true;
     const seq = ++loadSeq.current;
+    setAnalyticsState((prev) => ({
+      accountRef: resolvedAccountRef,
+      range,
+      status:
+        prev.accountRef === resolvedAccountRef && prev.range === range && prev.data
+          ? "ready"
+          : "loading",
+      data: prev.accountRef === resolvedAccountRef && prev.range === range ? prev.data : null,
+    }));
     void requestForAccount<AnalyticsSummary>(resolvedAccountRef, {
       command: "getAnalytics",
       range,
     })
       .then((result) => {
         if (!active || loadSeq.current !== seq) return;
-        setAnalytics(isValidAnalyticsSummary(result) ? result : null);
+        if (isValidAnalyticsSummary(result)) {
+          setAnalyticsState({
+            accountRef: resolvedAccountRef,
+            range,
+            status: "ready",
+            data: result,
+          });
+        } else {
+          setAnalyticsState({
+            accountRef: resolvedAccountRef,
+            range,
+            status: "error",
+            data: null,
+          });
+        }
       })
       .catch(() => {
-        if (active && loadSeq.current === seq) setAnalytics(null);
+        if (active && loadSeq.current === seq) {
+          setAnalyticsState({
+            accountRef: resolvedAccountRef,
+            range,
+            status: "error",
+            data: null,
+          });
+        }
       });
     return () => {
       active = false;
     };
   }, [resolvedAccountRef, range, status.automation?.inboxRevision]);
+
+  const sameAnalyticsSlice =
+    analyticsState.accountRef === resolvedAccountRef && analyticsState.range === range;
+  const analytics = sameAnalyticsSlice ? analyticsState.data : null;
+  const analyticsStatus: "loading" | "ready" | "error" = sameAnalyticsSlice
+    ? analyticsState.status
+    : "loading";
 
   const emergencyStopped = Boolean(status.automation?.emergencyStopped || status.paused);
   const hasPolicy = Boolean(status.automation?.replyPolicy);
@@ -337,7 +384,7 @@ export function OverviewView({
           <div className="flex items-center justify-between text-xs text-muted-foreground">
             <span>累计发送额度</span>
             <Badge variant="outline" size="sm">
-              {sendBudget?.maximum === null ? "无上限" : "已设上限"}
+              {sendBudget ? (sendBudget.maximum === null ? "无上限" : "已设上限") : "未设定"}
             </Badge>
           </div>
           <div className="mt-2 flex items-end justify-between gap-2">
@@ -347,7 +394,7 @@ export function OverviewView({
                   {sendBudget ? sendBudget.used : 0}
                 </span>
                 <span className="text-[11.5px] text-muted-foreground tabular-nums">
-                  / {sendBudget ? (sendBudget.maximum === null ? "无上限" : sendBudget.maximum) : "未设"}
+                  / {sendBudget ? (sendBudget.maximum === null ? "无上限" : sendBudget.maximum) : "未设定"}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2">
@@ -366,6 +413,7 @@ export function OverviewView({
         status={status}
         inbox={inbox}
         analytics={analytics}
+        analyticsStatus={analyticsStatus}
         range={range}
         audit={audit}
         accountRef={resolvedAccountRef}
@@ -379,6 +427,7 @@ export function OverviewView({
         status={status}
         accounts={accounts}
         analytics={analytics}
+        activeAccountRef={resolvedAccountRef}
         busy={busy}
         pendingAutoReply={pendingAutoReply}
         onToggleAuto={onToggleAuto}

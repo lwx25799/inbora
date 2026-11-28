@@ -25,6 +25,7 @@ import {
 import { Tabs, TabsList, TabsPanel, TabsTab } from '@/components/ui/tabs';
 import { capabilityNames, reasons, type AccountSummary, type Status } from '@/api';
 import { browserState, time } from '@/presentation';
+import { sanitizeCsvCell } from '@/views/AnalyticsView';
 import type { AuditRow } from '@/useWorkbenchRefresh';
 
 export type RuntimeTabId = 'diagnostics' | 'security' | 'audit';
@@ -79,6 +80,38 @@ function auditBadgeVariant(eventType: string): 'error' | 'warning' | 'success' |
   return 'secondary';
 }
 
+const SENSITIVE_DETAIL_KEY_RE =
+  /"(operatorId|eventId|actorId|accountId|conversationId|commentId|commandId|intentId|proof_ref|clientId|sessionId|token)"\s*:\s*(?:"(?:[^"\\]|\\.)*"|[^,}\]]+)/gu;
+
+function redactCsvDetail(detail: string | null | undefined): string {
+  if (!detail) return '';
+  return detail.replace(SENSITIVE_DETAIL_KEY_RE, '"$1":"[已脱敏]"');
+}
+
+export function buildRedactedAuditCsv(audit: AuditRow[]): string {
+  const aliasMap = new Map<string, string>();
+  const rows = [
+    '时间,事件类型,关联对象,详情摘要',
+    ...audit.map(row => {
+      const key = row.entity_id || 'default';
+      let alias = aliasMap.get(key);
+      if (!alias) {
+        alias = `对象 #${aliasMap.size + 1}`;
+        aliasMap.set(key, alias);
+      }
+      return [
+        time(row.time),
+        auditEventLabel(row.event_type),
+        alias,
+        redactCsvDetail(row.detail_redacted),
+      ]
+        .map(sanitizeCsvCell)
+        .join(',');
+    }),
+  ];
+  return rows.join('\r\n');
+}
+
 export function RuntimeView({
   status,
   audit,
@@ -99,18 +132,7 @@ export function RuntimeView({
 
   function exportAuditCsv() {
     if (!audit.length || typeof URL === 'undefined' || typeof Blob === 'undefined') return;
-    const esc = (v: string) => `"${v.replace(/"/g, '""')}"`;
-    const rows = [
-      '时间,事件类型,关联对象,详情摘要',
-      ...audit.map(row =>
-        [
-          esc(time(row.time)),
-          esc(`${auditEventLabel(row.event_type)} (${row.event_type})`),
-          esc(row.entity_id),
-          esc(row.detail_redacted ?? ''),
-        ].join(','),
-      ),
-    ].join('\r\n');
+    const rows = buildRedactedAuditCsv(audit);
     const blob = new Blob([`\uFEFF${rows}`], { type: 'text/csv;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -248,8 +270,11 @@ export function RuntimeView({
                           {acc.profileRef}
                         </TableCell>
                         <TableCell className="text-right">
-                          <Badge variant={acc.status === 'ACTIVE' ? 'success' : 'secondary'} size="sm">
-                            {acc.status === 'ACTIVE' ? '运行中' : acc.status}
+                          <Badge
+                            variant={acc.status === 'ACTIVE' ? 'secondary' : acc.status === 'ERROR' ? 'error' : 'secondary'}
+                            size="sm"
+                          >
+                            {acc.status === 'ACTIVE' ? '已启用' : acc.status === 'ERROR' ? '异常' : '已暂停'}
                           </Badge>
                         </TableCell>
                       </TableRow>
@@ -261,7 +286,7 @@ export function RuntimeView({
                     </TableCell>
                     <TableCell>
                       <span className="inline-flex items-center gap-1.5 text-xs">
-                        <PlatformMedallion platform="wechat_personal" size="xs" />
+                        <PlatformMedallion platform="wechat-personal" size="xs" />
                         <span>个人微信</span>
                       </span>
                     </TableCell>

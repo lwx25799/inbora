@@ -1,6 +1,5 @@
-import { useState } from 'react';
-import { ExternalLinkIcon, PanelRightIcon } from 'lucide-react';
-import { request, reasons, sourceNames, type ReplyStatus } from './api';
+import { PanelRightIcon } from 'lucide-react';
+import { sourceNames, type ReplyStatus } from './api';
 import { time, replyStatusLabel } from './presentation';
 import { ReplyComposer } from './ReplyComposer';
 import { DirectMessageChat } from './DirectMessageChat';
@@ -46,8 +45,6 @@ export function ReplyDetail(props: ReplyViewProps) {
     inspectorOpen,
     onToggleInspector,
   } = props;
-  const [openingPage, setOpeningPage] = useState(false);
-  const [pageFeedback, setPageFeedback] = useState('');
 
   if (thread?.event.payload.channel === 'DIRECT_MESSAGE') {
     return <DirectMessageChat {...props} thread={thread} />;
@@ -59,25 +56,6 @@ export function ReplyDetail(props: ReplyViewProps) {
   const actorName = thread?.event.payload.actorName || '当前联系人';
   const submittedText = thread && hasAttempt ? submittedReplyText(thread) : null;
   const replyResult = thread ? replyResultPresentation(thread, send) : null;
-
-  async function openCommentTarget() {
-    if (!thread || openingPage) return;
-    setOpeningPage(true);
-    setPageFeedback('');
-    try {
-      const res = await request<{ opened: boolean; located: boolean }>({
-        command: 'openTarget',
-        eventId: thread.event.id,
-        visible: true,
-      });
-      if (res?.opened !== true) throw Error('VISIBLE_MESSAGE_NOT_OPENED');
-      setPageFeedback('已在受控窗口定位该条评论');
-    } catch (error) {
-      setPageFeedback(reasons[String(error)] ?? '未能定位原评论页');
-    } finally {
-      setOpeningPage(false);
-    }
-  }
 
   return (
     <section
@@ -134,15 +112,6 @@ export function ReplyDetail(props: ReplyViewProps) {
               </div>
 
               <div className="flex shrink-0 items-center gap-1.5">
-                <button
-                  type="button"
-                  disabled={openingPage}
-                  onClick={() => void openCommentTarget()}
-                  className="inline-flex h-7.5 cursor-pointer items-center gap-1 rounded-lg border border-input bg-background px-2.5 text-xs font-medium text-foreground shadow-xs/5 transition-colors hover:bg-accent disabled:opacity-55"
-                >
-                  <ExternalLinkIcon className="size-3.5 text-muted-foreground" />
-                  <span>{openingPage ? '定位中…' : '查看原页'}</span>
-                </button>
                 {onToggleInspector && (
                   <button
                     type="button"
@@ -161,11 +130,6 @@ export function ReplyDetail(props: ReplyViewProps) {
                 )}
               </div>
             </div>
-            {pageFeedback && (
-              <p role="status" className="mt-2 text-xs text-muted-foreground">
-                {pageFeedback}
-              </p>
-            )}
           </header>
 
           <details className="meta-details mx-auto mb-4 w-full max-w-[780px] rounded-xl border border-border/80 bg-card/70 px-4 py-2.5 text-xs">
@@ -339,7 +303,7 @@ export function ReplyDetail(props: ReplyViewProps) {
                 </details>
               )}
 
-              <ReplyComposer {...props} thread={thread} />
+              <ReplyComposer {...props} thread={thread} inModalDialog />
             </div>
           </dialog>
         </>

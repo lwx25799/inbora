@@ -298,8 +298,14 @@ export function AutomationView({
               )}
             </div>
             <AutomationRuleSimulator
-              enabled={status.mode === 'LIMITED_AUTO' || status.mode === 'AI_ASSISTED'}
-              mode={status.mode}
+              enabled={
+                status.configuredMode === 'LIMITED_AUTO' &&
+                Boolean(status.automation?.replyPolicy) &&
+                !status.paused &&
+                !status.automation?.emergencyStopped
+              }
+              mode={status.configuredMode}
+              paused={Boolean(status.paused)}
               emergencyStopped={Boolean(status.automation.emergencyStopped)}
               excludeWords={status.automation.replyPolicy?.scope.excludesAny ?? []}
               rulesText={promptsState.prompts.rules}

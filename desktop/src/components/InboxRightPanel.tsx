@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BookOpenIcon,
   CheckIcon,
@@ -21,7 +21,8 @@ import { compactTime, replyStatusLabel, time } from "../presentation";
 import { replyResultPresentation } from "../reply-result-presentation";
 import { resolveCustomerAvatarKey } from "./CachedAvatar";
 import { ContactAvatar, PlatformMedallion } from "./PlatformBadge";
-import type { Status, Thread } from "../api";
+import { reasons, type Status, type Thread } from "../api";
+import { canContinueReply } from "../reply-editor-draft";
 import { cn } from "../lib/utils";
 
 export type InboxInspectorTab = "customer" | "knowledge" | "delivery";
@@ -33,6 +34,8 @@ interface InboxRightPanelProps {
   onClose: () => void;
   thread: Thread | null;
   status: Status;
+  activeAccountRef?: string;
+  busy?: boolean;
   accountLabel?: string;
   accountPlatform?: string;
   readOnly: boolean;
@@ -40,6 +43,31 @@ interface InboxRightPanelProps {
   send: { commandId: string; status: string; reason: string | null } | null;
   onInsertKnowledge?: (snippet: string) => void;
 }
+
+const INTENT_STATUS_LABELS: Record<string, string> = {
+  PENDING: "等待提交",
+  SUBMITTING: "提交中",
+  CONFIRMED: "已确认送达",
+  UNCERTAIN: "待核对",
+  FAILED: "未送达",
+  CANCELLED: "已取消",
+};
+
+const VERIFICATION_STATE_LABELS: Record<string, string> = {
+  CONFIRMED: "已核实送达",
+  PENDING: "后台核对中",
+  WAITING: "等待核对",
+  UNCERTAIN: "需只读核对",
+  FAILED: "未通过核验",
+  MANUAL_FOLLOWUP: "需人工跟进",
+};
+
+const RECEIPT_RESULT_LABELS: Record<string, string> = {
+  DELIVERED: "已确认送达",
+  CONFIRMED: "已确认送达",
+  FAILED: "未送达",
+  UNCERTAIN: "待核对",
+};
 
 const TAB_ITEMS: { id: InboxInspectorTab; label: string; icon: typeof UserIcon }[] = [
   { id: "customer", label: "客户与订单", icon: UserIcon },
@@ -54,44 +82,79 @@ export function InboxRightPanel({
   onClose,
   thread,
   status,
+  activeAccountRef,
+  busy = false,
   accountLabel,
   accountPlatform,
   readOnly,
-  block,
   send,
   onInsertKnowledge,
 }: InboxRightPanelProps) {
+  const effectiveAccountRef =
+    activeAccountRef?.trim() ||
+    thread?.event.payload.accountId ||
+    status.account?.id ||
+    DEFAULT_ACCOUNT_ID;
   const [tagsByContact, setTagsByContact] = useState<Record<string, string[]>>({});
   const [tagInput, setTagInput] = useState("");
   const [knowledgeQuery, setKnowledgeQuery] = useState("");
-  const [overview, setOverview] = useState<KnowledgeOverview | null>(null);
+  const [kbState, setKbState] = useState<{
+    accountRef: string | null;
+    overview: KnowledgeOverview | null;
+    error: string;
+    attempted: boolean;
+  }>({ accountRef: null, overview: null, error: "", attempted: false });
   const [kbLoading, setKbLoading] = useState(false);
-  const [kbError, setKbError] = useState("");
+  const kbSeqRef = useRef(0);
   const [insertedId, setInsertedId] = useState<string | null>(null);
 
-  const loadKnowledge = useCallback(async () => {
+  useEffect(() => {
+    kbSeqRef.current += 1;
+    setKbLoading(false);
+    setKbState({ accountRef: null, overview: null, error: "", attempted: false });
+    setInsertedId(null);
+    setTagInput("");
+  }, [effectiveAccountRef]);
+
+  const loadKnowledge = useCallback(async (targetAccountRef: string) => {
+    const seq = ++kbSeqRef.current;
     setKbLoading(true);
-    setKbError("");
+    setKbState(prev => ({
+      accountRef: prev.accountRef === targetAccountRef ? prev.accountRef : null,
+      overview: prev.accountRef === targetAccountRef ? prev.overview : null,
+      error: "",
+      attempted: true,
+    }));
     try {
       const data = await knowledgeRequest<KnowledgeOverview>({ action: "overview" });
-      setOverview(data);
+      if (kbSeqRef.current !== seq) return;
+      setKbState({
+        accountRef: targetAccountRef,
+        overview: data,
+        error: "",
+        attempted: true,
+      });
     } catch (err) {
+      if (kbSeqRef.current !== seq) return;
       const msg = err instanceof Error ? err.message : String(err);
-      setKbError(
-        msg.includes("KNOWLEDGE_NATIVE_UPDATE_REQUIRED")
+      setKbState({
+        accountRef: null,
+        overview: null,
+        error: msg.includes("KNOWLEDGE_NATIVE_UPDATE_REQUIRED")
           ? "当前本地内核暂未开启知识库检索能力，请先更新后重试"
           : "知识库暂未就绪，稍后可点右上角刷新重试",
-      );
+        attempted: true,
+      });
     } finally {
-      setKbLoading(false);
+      if (kbSeqRef.current === seq) setKbLoading(false);
     }
   }, []);
 
   useEffect(() => {
     if (!open || activeTab !== "knowledge") return;
-    if (overview || kbLoading) return;
-    void loadKnowledge();
-  }, [open, activeTab, overview, kbLoading, loadKnowledge]);
+    if (kbLoading || kbState.attempted) return;
+    void loadKnowledge(effectiveAccountRef);
+  }, [open, activeTab, kbLoading, kbState.attempted, effectiveAccountRef, loadKnowledge]);
 
   useEffect(() => {
     if (!insertedId) return;
@@ -99,15 +162,16 @@ export function InboxRightPanel({
     return () => window.clearTimeout(timer);
   }, [insertedId]);
 
-  const contactKey = thread
+  const rawContactKey = thread
     ? thread.event.payload.actorId ||
       thread.event.payload.conversationId ||
       thread.event.id
     : "";
+  const contactKey = rawContactKey ? `${effectiveAccountRef}:${rawContactKey}` : "";
   const contactTags = contactKey ? tagsByContact[contactKey] ?? [] : [];
 
   const filteredKnowledge = useMemo(() => {
-    const entries = overview?.knowledge ?? [];
+    const entries = kbState.accountRef === effectiveAccountRef ? kbState.overview?.knowledge ?? [] : [];
     const active = entries.filter(item => item.state === "ACTIVE");
     const pool = active.length > 0 ? active : entries;
     const q = knowledgeQuery.trim().toLowerCase();
@@ -120,7 +184,7 @@ export function InboxRightPanel({
         return hay.includes(q);
       })
       .slice(0, 15);
-  }, [overview, knowledgeQuery]);
+  }, [kbState, effectiveAccountRef, knowledgeQuery]);
 
   if (!open) return null;
 
@@ -130,16 +194,27 @@ export function InboxRightPanel({
       thread.event.payload.commentId ||
       "客户会话"
     : "";
-  const accountRef = thread?.event.payload.accountId ?? status.account?.id ?? DEFAULT_ACCOUNT_ID;
+  const accountRef = effectiveAccountRef;
   const isDm = thread?.event.payload.channel === "DIRECT_MESSAGE";
-  const canInsert = Boolean(thread && !readOnly && !block && onInsertKnowledge);
+  const canInsert = Boolean(
+    thread &&
+      !readOnly &&
+      !busy &&
+      !(thread.intent && !canContinueReply(thread)) &&
+      onInsertKnowledge &&
+      kbState.accountRef === effectiveAccountRef,
+  );
   const insertDisabledReason = !thread
     ? "请先选择一条会话"
     : readOnly
       ? "只读状态下不可插入回复草稿"
-      : block
-        ? "当前受发送规则限制，暂不可写入"
-        : "当前视图未接入编辑器回调";
+      : busy
+        ? "正在处理当前操作，请稍候插入"
+        : thread.intent && !canContinueReply(thread)
+          ? "当前回复已进入发送流程，不能写入草稿"
+          : kbState.accountRef !== effectiveAccountRef
+            ? "当前账号知识库尚未就绪"
+            : "当前视图未接入编辑器回调";
 
   const presentation = thread ? replyResultPresentation(thread, send) : null;
 
@@ -425,7 +500,7 @@ export function InboxRightPanel({
                 </div>
                 <button
                   type="button"
-                  onClick={() => void loadKnowledge()}
+                  onClick={() => void loadKnowledge(effectiveAccountRef)}
                   disabled={kbLoading}
                   title="刷新知识库"
                   aria-label="刷新知识库"
@@ -435,9 +510,9 @@ export function InboxRightPanel({
                 </button>
               </div>
 
-              {kbError && (
+              {kbState.error && (
                 <div className="rounded-lg border border-warning/35 bg-warning/8 px-3 py-2 text-[11.5px] text-warning-foreground">
-                  {kbError}
+                  {kbState.error}
                 </div>
               )}
 
@@ -523,14 +598,14 @@ export function InboxRightPanel({
                     {thread.intent && (
                       <div className="border-t border-border/60 pt-2 text-[11px] font-mono text-muted-foreground space-y-0.5">
                         <div>意图编号：{thread.intent.id}</div>
-                        <div>当前状态：{thread.intent.status}</div>
+                        <div>当前状态：{INTENT_STATUS_LABELS[thread.intent.status] ?? thread.intent.status}</div>
                       </div>
                     )}
                     {send && (
                       <div className="border-t border-border/60 pt-2 text-[11px] font-mono text-muted-foreground space-y-0.5">
                         <div>提交指令：{send.commandId}</div>
-                        <div>执行状态：{send.status}</div>
-                        {send.reason && <div>原因码：{send.reason}</div>}
+                        <div>执行状态：{INTENT_STATUS_LABELS[send.status] ?? send.status}</div>
+                        {send.reason && <div>说明：{reasons[send.reason] ?? send.reason}</div>}
                       </div>
                     )}
                   </div>
@@ -547,7 +622,7 @@ export function InboxRightPanel({
                         <div className="flex justify-between gap-2">
                           <dt className="text-muted-foreground">核验结果</dt>
                           <dd className="font-medium text-foreground">
-                            {thread.receipt.result}
+                            {RECEIPT_RESULT_LABELS[thread.receipt.result] ?? thread.receipt.result}
                           </dd>
                         </div>
                         <div className="flex justify-between gap-2">
@@ -582,7 +657,7 @@ export function InboxRightPanel({
                         <div className="flex justify-between gap-2">
                           <dt className="text-muted-foreground">核对状态</dt>
                           <dd className="font-medium text-foreground">
-                            {thread.verification.state}
+                            {VERIFICATION_STATE_LABELS[thread.verification.state] ?? thread.verification.state}
                           </dd>
                         </div>
                         <div className="flex justify-between gap-2">
@@ -601,7 +676,7 @@ export function InboxRightPanel({
                         )}
                         {thread.verification.last_error && (
                           <div className="rounded bg-warning/10 px-2 py-1 text-[11px] text-warning-foreground">
-                            {thread.verification.last_error}
+                            {reasons[thread.verification.last_error] ?? thread.verification.last_error}
                           </div>
                         )}
                       </dl>
@@ -618,7 +693,7 @@ export function InboxRightPanel({
                           {thread.followup.latestTurn.text}
                         </p>
                         <div className="flex justify-between text-[11px] text-muted-foreground">
-                          <span>状态：{thread.followup.latestTurn.status}</span>
+                          <span>状态：{INTENT_STATUS_LABELS[thread.followup.latestTurn.status] ?? thread.followup.latestTurn.status}</span>
                           {thread.followup.latestTurn.verifiedAt && (
                             <span>{compactTime(thread.followup.latestTurn.verifiedAt)}</span>
                           )}

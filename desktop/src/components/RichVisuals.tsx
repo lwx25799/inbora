@@ -300,15 +300,26 @@ export interface TrendPoint {
 
 export function InteractiveTrendChart({
   data,
+  emptyText,
 }: {
   data: TrendPoint[];
+  emptyText?: string;
 }): React.ReactElement {
   const uid = React.useId().replace(/[^a-zA-Z0-9_-]/gu, "");
-  const safeData = data.length > 0 ? data : [{ label: "今日", auto: 0, human: 0 }];
-  const [hovered, setHovered] = React.useState<number>(safeData.length - 1);
+  const [hovered, setHovered] = React.useState<number>(Math.max(0, data.length - 1));
   React.useEffect(() => {
-    setHovered(safeData.length - 1);
-  }, [safeData.length]);
+    setHovered(Math.max(0, data.length - 1));
+  }, [data.length]);
+
+  if (data.length === 0) {
+    return (
+      <div className="flex h-[166px] items-center justify-center rounded-xl border border-dashed border-border/80 bg-muted/20 px-4 text-center text-xs text-muted-foreground">
+        {emptyText ?? "当前统计周期暂无已确认回复趋势数据。"}
+      </div>
+    );
+  }
+
+  const safeData = data;
 
   const W = 500;
   const H = 166;

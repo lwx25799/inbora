@@ -8,9 +8,11 @@ import { AddAccountSheet } from './components/AddAccountSheet';
 import { AutomationRuleSimulator } from './components/AutomationRuleSimulator';
 import { InboxRightPanel } from './components/InboxRightPanel';
 import { ModelEditorSheet } from './components/ModelEditorSheet';
+import { normalizePlatformId } from './components/platform-meta';
+import { DirectMessageChat } from './DirectMessageChat';
 import { AccountsOverviewHeader } from './views/AccountsOverviewHeader';
 import { OverviewView } from './views/OverviewView';
-import { RuntimeView } from './views/RuntimeView';
+import { RuntimeView, buildRedactedAuditCsv } from './views/RuntimeView';
 import { SystemSettingsView } from './views/SystemSettingsView';
 
 const JARGON_PATTERN = /无头|有头|schema3|schema4|DPAPI|协议\s*v2/iu;
@@ -261,7 +263,7 @@ test('AccountsOverviewHeader handles empty and populated accounts safely without
   expect(filledHtml).toContain('100%');
 });
 
-test('AutomationRuleSimulator distinguishes allowed, redline, and emergencyStopped states', () => {
+test('AutomationRuleSimulator distinguishes allowed, paused, AI_ASSISTED, and emergencyStopped states', () => {
   const normalHtml = renderToStaticMarkup(
     createElement(AutomationRuleSimulator, {
       enabled: true,
@@ -270,8 +272,27 @@ test('AutomationRuleSimulator distinguishes allowed, redline, and emergencyStopp
     }),
   );
   expect(normalHtml).toContain('规则命中预演台');
-  expect(normalHtml).toContain('本地离线预判');
+  expect(normalHtml).toContain('离线关键字示意');
   expect(normalHtml).toContain('放行');
+
+  const assistedHtml = renderToStaticMarkup(
+    createElement(AutomationRuleSimulator, {
+      enabled: false,
+      mode: 'AI_ASSISTED',
+      emergencyStopped: false,
+    }),
+  );
+  expect(assistedHtml).toContain('未开启规则自动回复');
+
+  const pausedHtml = renderToStaticMarkup(
+    createElement(AutomationRuleSimulator, {
+      enabled: false,
+      mode: 'LIMITED_AUTO',
+      paused: true,
+      emergencyStopped: false,
+    }),
+  );
+  expect(pausedHtml).toContain('已暂停：自动回复暂缓执行');
 
   const stopHtml = renderToStaticMarkup(
     createElement(AutomationRuleSimulator, {
@@ -281,6 +302,76 @@ test('AutomationRuleSimulator distinguishes allowed, redline, and emergencyStopp
     }),
   );
   expect(stopHtml).toContain('全局急停已冻结');
+});
+
+test('normalizePlatformId normalizes hyphen/underscore IDs and falls back unknown platforms safely', () => {
+  expect(normalizePlatformId('wecom_aibot')).toBe('wecom-aibot');
+  expect(normalizePlatformId('wecom-aibot')).toBe('wecom-aibot');
+  expect(normalizePlatformId('wechat_kf')).toBe('wechat-kf');
+  expect(normalizePlatformId('wechat-kf')).toBe('wechat-kf');
+  expect(normalizePlatformId('wechat_personal')).toBe('wechat-personal');
+  expect(normalizePlatformId('mock')).toBe('mock-platform');
+  expect(normalizePlatformId('future-commerce')).toBe('unknown');
+  expect(normalizePlatformId('')).toBe('unknown');
+});
+
+test('buildRedactedAuditCsv prevents CSV formula injection and masks raw IDs', () => {
+  const csv = buildRedactedAuditCsv([
+    {
+      time: '2026-11-28T06:00:00.000Z',
+      event_type: 'CONFIRMED',
+      entity_id: 'secret-event-123',
+      detail_redacted: '=cmd|calc {"operatorId":"op-secret-9","note":"+test"}',
+    },
+  ]);
+  expect(csv).toContain('回复确认送达');
+  expect(csv).toContain('对象 #1');
+  expect(csv).not.toContain('secret-event-123');
+  expect(csv).not.toContain('op-secret-9');
+  expect(csv).not.toContain('CONFIRMED');
+  expect(csv).toContain("'=cmd|calc");
+});
+
+test('DirectMessageChat exposes role=log and LIMITED_AUTO takeover button when unowned', () => {
+  const thread = {
+    ...makeThread(),
+    replyStatus: 'WAITING' as const,
+    intent: null,
+    receipt: null,
+    verification: undefined,
+  };
+  const status = makeStatus({ configuredMode: 'LIMITED_AUTO', mode: 'LIMITED_AUTO' });
+  const html = renderToStaticMarkup(
+    createElement(DirectMessageChat, {
+      detailElement: { current: null },
+      dialogElement: { current: null },
+      thread,
+      status,
+      setStatus: () => {},
+      selected: thread.event.id,
+      choose: () => {},
+      busy: '',
+      act: async (_l, fn) => fn(),
+      setNotice: () => {},
+      openDialog: async () => {},
+      closeDialog: async () => {},
+      readOnly: false,
+      localDraft: false,
+      saving: false,
+      dirty: false,
+      error: '',
+      notice: '',
+      text: '',
+      setText: () => {},
+      setSuggestionId: () => {},
+      refreshThread: async () => {},
+      block: '',
+      send: null,
+      sendCurrentText: async () => {},
+    }),
+  );
+  expect(html).toContain('role="log"');
+  expect(html).toContain('接管回复');
 });
 
 test('RuntimeView displays process topology, WeChat Personal notice, and CSV export button', () => {

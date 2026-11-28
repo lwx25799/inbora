@@ -59,6 +59,7 @@ export interface OverviewChartsSectionProps {
   status: Status;
   inbox: Inbox;
   analytics: AnalyticsSummary | null;
+  analyticsStatus?: "loading" | "ready" | "error";
   range: AnalyticsRange;
   audit: AuditRow[];
   accountRef: string;
@@ -71,6 +72,7 @@ export function OverviewChartsSection({
   status,
   inbox,
   analytics,
+  analyticsStatus = "ready",
   range,
   audit,
   accountRef,
@@ -166,7 +168,20 @@ export function OverviewChartsSection({
           </CardFrameAction>
         </CardFrameHeader>
         <Card className="space-y-3.5 px-4 py-4">
-          <InteractiveTrendChart data={trendData} />
+          {analyticsStatus === "loading" && !analytics ? (
+            <div className="flex h-[166px] items-center justify-center rounded-xl border border-dashed border-border/80 bg-muted/20 px-4 text-center text-xs text-muted-foreground">
+              正在读取该账号与周期的回复统计…
+            </div>
+          ) : analyticsStatus === "error" ? (
+            <div className="flex h-[166px] items-center justify-center rounded-xl border border-warning/35 bg-warning/8 px-4 text-center text-xs text-warning-foreground">
+              当前统计数据读取失败，请点击右上角「同步收件箱」或稍后重试。
+            </div>
+          ) : (
+            <InteractiveTrendChart
+              data={trendData}
+              emptyText={confirmedTotal === 0 ? "当前周期暂无已确认回复趋势数据。" : undefined}
+            />
+          )}
           <Separator />
           <div className="space-y-1.5">
             <div className="flex items-center justify-between gap-2 text-xs">

@@ -302,7 +302,9 @@ export function InboxList({
       <div className="list min-h-0 flex-1 space-y-1.5 overflow-y-auto px-2.5 py-2.5">
         {visibleItems.map(item => {
           const isDm = item.channel === 'DIRECT_MESSAGE';
+          const targetId = item.resumeEventId ?? item.id;
           const isSelected =
+            selected === targetId ||
             selected === item.id ||
             (Boolean(selectedGroup) && item.groupKey === selectedGroup);
           const displayName = item.author || (isDm ? '私信客户' : '评论用户');
@@ -313,9 +315,9 @@ export function InboxList({
             <button
               key={item.id}
               type="button"
-              onClick={() => choose(item.id)}
+              onClick={() => choose(targetId)}
               className={cn(
-                'row group relative flex w-full cursor-pointer items-start gap-2.5 rounded-xl border p-2.5 text-left transition-colors',
+                'row task group relative flex w-full cursor-pointer items-start gap-2.5 rounded-xl border p-2.5 text-left transition-colors',
                 isSelected
                   ? 'border-primary/45 bg-card shadow-xs ring-1 ring-primary/15'
                   : 'border-transparent bg-card/70 hover:border-border/80 hover:bg-card',

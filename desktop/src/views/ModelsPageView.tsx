@@ -183,12 +183,18 @@ export function ModelsPageView({
               </div>
               <ModelLatencyChart
                 items={connections.map(conn => {
-                  const testRes = conn.applied?.testResult ?? conn.draft?.testResult;
+                  const appliedRes = conn.applied?.testResult ?? null;
+                  const draftRes = conn.draft?.testResult ?? null;
+                  const draftNewer =
+                    Boolean(draftRes) &&
+                    (!conn.applied || conn.draft.routeRevision > conn.applied.routeRevision);
+                  const testRes = draftNewer ? draftRes : appliedRes ?? draftRes;
+                  const isDraftOnly = Boolean(testRes && testRes === draftRes && draftNewer);
                   const tested =
                     testRes?.status === 'SUCCEEDED' && typeof testRes.elapsedMs === 'number';
                   return {
                     id: conn.id,
-                    name: conn.name,
+                    name: isDraftOnly ? `${conn.name}（草稿）` : conn.name,
                     ms: tested ? testRes.elapsedMs ?? 0 : 0,
                     active: selection?.connectionId === conn.id,
                     tested,

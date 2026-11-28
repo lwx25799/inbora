@@ -4,7 +4,7 @@ import { DEFAULT_ACCOUNT_ID } from "../../../src/contracts/account.js";
 import type { AnalyticsSummary } from "../../../src/contracts/analytics.js";
 import type { AccountSummary, Status } from "@/api";
 import type { DesktopPageId } from "@/components/AppSidebar";
-import { QuotaProgress, UptimePulseBar } from "@/components/DataWidgets";
+import { QuotaProgress } from "@/components/DataWidgets";
 import { AccountAvatar, PLATFORM_META, normalizePlatformId } from "@/components/PlatformBadge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -24,6 +24,7 @@ export interface OverviewAccountMatrixProps {
   status: Status;
   accounts: AccountSummary[];
   analytics: AnalyticsSummary | null;
+  activeAccountRef?: string;
   busy: string;
   pendingAutoReply: boolean | null;
   onToggleAuto: (enabled: boolean) => void | Promise<void>;
@@ -36,6 +37,7 @@ export function OverviewAccountMatrix({
   status,
   accounts,
   analytics,
+  activeAccountRef,
   busy,
   pendingAutoReply,
   onToggleAuto,
@@ -45,6 +47,10 @@ export function OverviewAccountMatrix({
 }: OverviewAccountMatrixProps): React.ReactElement {
   const [accFilter, setAccFilter] = React.useState("");
 
+  const resolvedActiveRef = activeAccountRef?.trim() || DEFAULT_ACCOUNT_ID;
+  const primaryAccountId = status.account?.id ?? DEFAULT_ACCOUNT_ID;
+  const isViewingPrimary =
+    resolvedActiveRef === DEFAULT_ACCOUNT_ID || resolvedActiveRef === primaryAccountId;
   const sendBudget = status.budgets.find((b) => b.kind === "SEND");
   const hasPolicy = Boolean(status.automation?.replyPolicy);
   const emergencyStopped = Boolean(status.automation?.emergencyStopped || status.paused);
@@ -126,8 +132,8 @@ export function OverviewAccountMatrix({
         <div className="hidden grid-cols-[minmax(240px,1.3fr)_116px_150px_170px_144px] items-center gap-3 border-b border-border/80 bg-muted/35 px-5 py-2 text-[11px] font-medium text-muted-foreground lg:grid">
           <span>账号与渠道</span>
           <span>值守模式</span>
-          <span>近 16h 在线</span>
-          <span>周期送达（自动 / 额度）</span>
+          <span>通道状态</span>
+          <span>周期送达 / 额度</span>
           <span className="text-right">自动回复 / 操作</span>
         </div>
         <div className="divide-y divide-border/70">
@@ -139,19 +145,41 @@ export function OverviewAccountMatrix({
             filteredRows.map((acc) => {
               const pid = normalizePlatformId(acc.platform);
               const pf = PLATFORM_META[pid];
-              const isPrimary = acc.id === DEFAULT_ACCOUNT_ID;
+              const isPrimary =
+                acc.id === DEFAULT_ACCOUNT_ID || acc.accountRef === DEFAULT_ACCOUNT_ID;
+              const isLivePrimary = isPrimary && isViewingPrimary;
               const stat = breakdownMap.get(acc.accountRef) ?? breakdownMap.get(acc.id);
-              const totalSent = stat?.totalConfirmed ?? (isPrimary ? sendBudget?.used ?? 0 : 0);
+              const confirmedTotal = stat?.totalConfirmed ?? 0;
               const autoSent = stat ? stat.autoConfirmed + stat.faqDirectConfirmed : 0;
-              const limit = isPrimary ? (sendBudget?.maximum ?? null) : null;
+              const budgetUsed = sendBudget?.used ?? 0;
+              const budgetLimit = sendBudget?.maximum ?? null;
               const avatarKey =
                 isPrimary && status.account?.identity ? status.account.identity : acc.ownId || acc.accountRef;
 
-              const isOnline = acc.status === "ACTIVE";
-              const pulseSlots: Array<"ok" | "warn" | "idle"> = Array.from({ length: 16 }, (_, idx) => {
-                if (idx === 15) return isOnline ? "ok" : acc.status === "ERROR" ? "warn" : "idle";
-                return "idle";
-              });
+              const regActive = acc.status === "ACTIVE";
+              const runtimeOnline = isLivePrimary && status.browser.state.startsWith("OPEN");
+              const statusBadgeVariant = isLivePrimary
+                ? runtimeOnline
+                  ? "success"
+                  : acc.status === "ERROR"
+                    ? "error"
+                    : "secondary"
+                : regActive
+                  ? "secondary"
+                  : acc.status === "ERROR"
+                    ? "error"
+                    : "secondary";
+              const statusLabel = isLivePrimary
+                ? runtimeOnline
+                  ? "在线"
+                  : acc.status === "ERROR"
+                    ? "异常"
+                    : "待连接"
+                : regActive
+                  ? "已启用"
+                  : acc.status === "ERROR"
+                    ? "异常"
+                    : "已暂停";
 
               const tierLabel =
                 pf.runtimeKind === "OFFICIAL_API"
@@ -160,8 +188,9 @@ export function OverviewAccountMatrix({
                     ? "桌面协作"
                     : "持续在线";
 
-              const switchChecked = isPrimary ? effectivePrimaryAuto : acc.autoReplyEnabled;
-              const switchDisabled = isPrimary
+              const canToggleRow = isLivePrimary;
+              const switchChecked = isLivePrimary ? effectivePrimaryAuto : acc.autoReplyEnabled;
+              const switchDisabled = canToggleRow
                 ? pendingAutoReply !== null || Boolean(busy) || !hasPolicy || emergencyStopped
                 : true;
 
@@ -183,23 +212,14 @@ export function OverviewAccountMatrix({
                         <span className="truncate text-[13.5px] font-medium text-foreground">
                           {acc.displayLabel}
                         </span>
-                        <Badge
-                          variant={
-                            acc.status === "ACTIVE"
-                              ? "success"
-                              : acc.status === "ERROR"
-                                ? "error"
-                                : "secondary"
-                          }
-                          size="sm"
-                        >
-                          {acc.status === "ACTIVE" ? "在线" : acc.status === "ERROR" ? "异常" : "待命"}
+                        <Badge variant={statusBadgeVariant} size="sm">
+                          {statusLabel}
                         </Badge>
                       </div>
                       <p className="truncate text-[11.5px] text-muted-foreground">
                         {pf.name}
                         {acc.ownId ? ` · ${acc.ownId}` : ""}
-                        {isPrimary && latestSyncAt ? ` · 同步 ${compactTime(latestSyncAt)}` : ""}
+                        {isLivePrimary && latestSyncAt ? ` · 同步 ${compactTime(latestSyncAt)}` : ""}
                       </p>
                     </div>
                   </div>
@@ -211,27 +231,43 @@ export function OverviewAccountMatrix({
                     </Badge>
                   </div>
 
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1.5 text-[11.5px] text-muted-foreground">
                     <ActivityIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                    <UptimePulseBar slots={pulseSlots} />
+                    <span>{statusLabel}</span>
+                    <span>· 脉搏待接入</span>
                   </div>
 
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between text-[11px] text-muted-foreground tabular-nums">
-                      <span>{totalSent} / {limit ?? "不限"}</span>
-                      <span>自动 {autoSent}</span>
+                  {isLivePrimary ? (
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px] text-muted-foreground tabular-nums">
+                        <span>
+                          额度 {budgetUsed} / {sendBudget ? (budgetLimit === null ? "无上限" : budgetLimit) : "未设定"}
+                        </span>
+                        <span>自动 {autoSent}</span>
+                      </div>
+                      <QuotaProgress used={budgetUsed} limit={budgetLimit} />
                     </div>
-                    <QuotaProgress used={totalSent} limit={limit} />
-                  </div>
+                  ) : (
+                    <div className="space-y-0.5 text-[11px] text-muted-foreground tabular-nums">
+                      <div>周期送达 {confirmedTotal} 条（自动 {autoSent}）</div>
+                      <div className="text-[10.5px] text-muted-foreground/85">独立额度待接入</div>
+                    </div>
+                  )}
 
                   <div className="flex items-center justify-end gap-2">
                     <Switch
                       checked={switchChecked}
                       disabled={switchDisabled}
                       onCheckedChange={(checked) => {
-                        if (isPrimary) void onToggleAuto(checked);
+                        if (canToggleRow) void onToggleAuto(checked);
                       }}
-                      title={isPrimary ? "主账号自动回复总开关" : "单号独立开关待后端接入"}
+                      title={
+                        canToggleRow
+                          ? "主账号自动回复总开关"
+                          : isPrimary
+                            ? "请先切回主账号工作台后再调整主号开关"
+                            : "单号独立开关待后端接入"
+                      }
                       aria-label={`${acc.displayLabel} 自动回复开关`}
                     />
                     <Button

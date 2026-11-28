@@ -6,6 +6,7 @@ import { Card } from "./ui/card";
 export interface AutomationRuleSimulatorProps {
   enabled: boolean;
   mode: string;
+  paused?: boolean;
   emergencyStopped: boolean;
   excludeWords?: string[];
   rulesText?: string;
@@ -22,6 +23,7 @@ const PRESET_INPUTS = [
 export function AutomationRuleSimulator({
   enabled,
   mode,
+  paused = false,
   emergencyStopped,
   excludeWords = [],
   rulesText = "",
@@ -66,10 +68,14 @@ export function AutomationRuleSimulator({
     outcomeVariant = "warning";
     outcomeTitle = `规则提醒：关联业务约束「${hitRuleText}」`;
     outcomeDetail = "已标记对应业务约束，进入模型提示词强约束审校后才会生成建议。";
-  } else if (!enabled || mode === "OBSERVE") {
+  } else if (paused) {
     outcomeVariant = "secondary";
-    outcomeTitle = "只读 / 未启自动回复：仅生成人工待办";
-    outcomeDetail = "通过前置合规检查，因自动回复总开关关闭，只入库等待人工处理。";
+    outcomeTitle = "已暂停：自动回复暂缓执行";
+    outcomeDetail = "工作台当前处于暂停状态，仅保留收取与人工回复，恢复运行后按规则执行。";
+  } else if (!enabled || mode !== "LIMITED_AUTO") {
+    outcomeVariant = "secondary";
+    outcomeTitle = "未开启规则自动回复：仅生成人工待办";
+    outcomeDetail = "通过前置关键词检查，因当前未处于已授权规则自动回复状态，只入库等待人工处理。";
   }
 
   return (
@@ -82,12 +88,12 @@ export function AutomationRuleSimulator({
           </h3>
         </div>
         <Badge variant="outline" size="sm">
-          本地离线预判
+          离线关键字示意
         </Badge>
       </div>
 
       <p className="text-[11.5px] leading-relaxed text-muted-foreground">
-        在离线环境试测来信文本是否命中排除词或平台红线，不消耗模型额度、不触碰发送通道。
+        基于当前本地关键词与模式开关做离线简化示意（不含完整语义检索与节流状态），不消耗模型额度、不触碰发送通道。
       </p>
 
       <div className="flex flex-wrap gap-1.5">
