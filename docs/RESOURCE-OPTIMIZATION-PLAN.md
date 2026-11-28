@@ -1,189 +1,353 @@
-# Inbora 硬件与运行成本优化执行方案（0.3.5）
+# Inbora 硬件与运行成本优化施工手册（Phase 1–3 可直接开工版）
 
 - **编制日期**：`2026-11-28`
-- **适用基线**：`0.3.5`（`dev` 分支，当前单账号抖音实机 GO，阶段 3/4/5 离线回归已合入）
-- **文档状态**：待审批执行方案（未经批准不修改业务源码；本方案不新增外部付费依赖）
-- **核心目标**：在守住 [ADR-004](ARCHITECTURE-DECISIONS.md) 全部硬安全红线（唯一 `SendCoordinator`、未知不重发、急停不自解、网页人稿零覆盖、禁伪造指纹/覆写 UA）的前提下，将 10–20 个网页客服账号的本机常驻内存门槛从 ~5–8 GB（16 GB 主机）压降至 **~1.2–2.0 GB（4–8 GB 主机可稳跑）**。
-- **度量口径**：所有优化前后的内存与进程对比，统一采用现有 OS 资源采样器 [browser-resources.ts](../src/observability/browser-resources.ts) 输出的 `reports/browser-resources.json`（统计 `workingSetBytes`、`privateBytes` 的 P50 / P95 / Max、`browserProcesses` 与 `pageCount`）。
+- **适用基线**：`0.3.5`（`dev` 分支，前序文档基线 `fb05719`；单账号抖音实机 GO，阶段 3/4/5 离线回归已合入）
+- **文档定位**：一站式可施工技术手册。涵括 **Phase 1–3 现阶段直接开工包**（与现行 ADR 零冲突）、**800 行物理行数防爆表**、**Phase 4 进阶降本（须先修订 ADR）**、**后续优化跟踪池**及**可直接复制执行的开工指令**。
+- **硬性红线**：全程守住 [ADR-004](ARCHITECTURE-DECISIONS.md)（唯一 `SendCoordinator`、未知不重发、急停不自解、网页人稿零覆盖、禁伪造指纹/覆写 UA）；不引入外部付费依赖或新语言运行时。
+- **总目标与度量口径**：将 10–20 个网页客服账号常驻内存从 ~5–8 GB（16 GB 主机）压降至 **~1.2–2.0 GB（4–8 GB 主机稳跑）**；前后对比统一基于 [browser-resources.ts](../src/observability/browser-resources.ts) 产出的 `reports/browser-resources.json`（`workingSetBytes`/`privateBytes` 的 P50/P95/Max、`browserProcesses`、`pageCount`）与 Phase 3 多树聚合快照。
 
 ---
 
-## 一、现行源码资源消耗诊断（实查证据）
+## 一、现行源码资源消耗诊断与高危文件行数防爆表
 
-通过核查现行源码，当前硬件开销主要来自 5 个具体实现点，而非业务功能必需：
+### 1.1 五处已核实消耗点（源码实查）
 
-1. **完整桌面 Edge 启动与无头参数缺口**
-   - [profile-owner.ts](../src/browser/profile-owner.ts#L18) 与 [browser-worker-entry.ts](../src/workers/browser-worker-entry.ts#L137-L139) 均固定启动完整桌面版 `channel: 'msedge'`。
-   - 主连接器路径缺少 `serviceWorkers: 'block'`；两条路径均缺少无头低内存裁切参数（`--disable-gpu`、`--disable-extensions`、`--disable-background-networking`、`--disable-sync`、`--disable-component-update`、`--disable-default-apps`、`--no-first-run`、`--metrics-recording-only`）。
-2. **网络层缺少富媒体拦截**
-   - [browser-worker-entry.ts](../src/workers/browser-worker-entry.ts#L428-L433) 的 `guardRequest` 对全部 `GET`、`HEAD`、`OPTIONS` 请求直接 `route.fallback()` 放行。
-   - [media-pause.ts](../src/browser/media-pause.ts) 仅在 DOM 挂载后调用 `HTMLMediaElement.prototype.pause()` 静音停播，视频流、大体积字体与装饰图片仍会完成网络拉取和解码缓存。
-3. **冗余 Page 常驻不回收**
-   - [profile-owner.ts](../src/browser/profile-owner.ts#L20-L23) 与 [browser-worker-entry.ts](../src/workers/browser-worker-entry.ts#L144-L160) 在无头启动时强制建双 Page。
-   - [browser-worker-entry.ts](../src/workers/browser-worker-entry.ts#L83-L84) 额外维护 `observePages`（最多 2 个）与 `verifyPages`（最多 2 个），且在 `pageFor` 创建后永不主动关闭，单账号最高常驻 6 个渲染 Page。
-4. **多账号全量常驻，未落地 ADR-003 轮转**
-   - [account-controller.ts](../src/app/account-controller.ts#L195-L212) 在启动时挂载全部 `ACTIVE` 网页账号；[online-keeper.ts](../src/app/online-keeper.ts) 仍按单号常驻逻辑直接 `open("headless")`，尚未落地 [ADR-003](ARCHITECTURE-DECISIONS.md) 已批准的「大于 3 个网页账号可选服务等级轮转」。
-5. **本地 ONNX 向量模型防回弹确认**
-   - 核查 [embedding-engine.ts](../src/knowledge/embedding-engine.ts#L77-L85) 与 [embedding-engine.ts](../src/knowledge/embedding-engine.ts#L366-L388)，当前 `DEFAULT_ONNX_MODEL_SPEC.expectedSha256` 为 `null` 且未注入本地 ONNX runtime，运行态默认走零额外内存的 `FTS5_ENHANCED`。需在配置契约层显式锁定低配默认策略，防止后续接入 runtime 后常驻内存反弹 300–500 MB。
+1. **完整桌面 Edge 启动与参数缺口**：[profile-owner.ts](../src/browser/profile-owner.ts#L18) 与 [browser-worker-entry.ts](../src/workers/browser-worker-entry.ts#L137-L139) 均固定启动完整桌面版 `channel: 'msedge'`；前者缺少 `serviceWorkers: 'block'`，两者均缺少无头裁切参数（`--disable-gpu`、`--disable-extensions`、`--disable-background-networking`、`--disable-sync`、`--disable-component-update`、`--disable-default-apps`、`--no-first-run`、`--metrics-recording-only`）。
+2. **网络层零拦截**：[browser-worker-entry.ts](../src/workers/browser-worker-entry.ts#L428-L433) 的 `guardRequest` 对全部 `GET`/`HEAD`/`OPTIONS` 直接调用 `route.fallback()` 放行；[media-pause.ts](../src/browser/media-pause.ts) 仅在 DOM 挂载后调用 `pause()`，视频流、大字体与图片仍完成下载和解码。
+3. **冗余 Page 永不关闭**：[profile-owner.ts](../src/browser/profile-owner.ts#L20-L23) 与 [browser-worker-entry.ts](../src/workers/browser-worker-entry.ts#L144-L160) 无头启动即强制建双 Page；[browser-worker-entry.ts](../src/workers/browser-worker-entry.ts#L83-L84) 与 [browser-worker-entry.ts](../src/workers/browser-worker-entry.ts#L215-L221) 持有的 `observePages`（最多 2 个）与 `verifyPages`（最多 2 个）永不主动释放，单号最多常驻 6 个渲染 Page。
+4. **多账号全量常驻**：[account-controller.ts](../src/app/account-controller.ts#L195-L212) 启动时挂载全部 `ACTIVE` 网页号，[online-keeper.ts](../src/app/online-keeper.ts) 未落地 [ADR-003](ARCHITECTURE-DECISIONS.md) 已批准的「>3 网页号服务等级轮转」。
+5. **本地 ONNX 内存防反弹 & 多树采样限制**：[embedding-engine.ts](../src/knowledge/embedding-engine.ts#L77-L85) 与 [embedding-engine.ts](../src/knowledge/embedding-engine.ts#L366-L388) 当前因 `expectedSha256: null` 与未绑 runtime 而默认退守零内存 `FTS5_ENHANCED`，须在策略层锁死防止未来接入 runtime 后常驻暴涨 300–500 MB；同时 [browser-metrics.ts](../src/observability/browser-metrics.ts#L47-L48) 在检测到 `roots.length !== 1` 时返回 `PROCESS_AMBIGUOUS`，多网页号并存时会导致现有单树采样报错，Phase 3 必须旁路新增多树聚合纯函数。
 
----
+### 1.2 高危文件物理行数预算表（施工硬约束）
 
-## 二、方案架构、简单性闸门与规则冲突声明
+以下现行核心文件已逼近 `<= 800` 物理行硬限，**严禁把新逻辑塞入旧文件**，新增逻辑一律拆至独立小模块，旧文件只做最小接线：
 
-### 2.1 组件协作图（无循环依赖）
+| 文件路径 | 现行物理行数 | 剩余余量 | 施工净增上限 | 拆分与接线策略 |
+|---|---|---|---|---|
+| `src/app/service.ts` | `799` 行 | `1` 行 | `<= 0` 行（禁增） | 严禁直接加代码；Phase 3 只读汇总辅助函数落新模块并由 `diagnostics.ts` 委托 |
+| `src/app/browser-service.ts` | `792` 行 | `8` 行 | `<= 4` 行 | 仅向 `this.launch(...)` 透传资源过滤状态回调 |
+| `src/workers/browser-worker-entry.ts` | `762` 行 | `38` 行 | `<= 15` 行 | 抽出 `launch-options`、`resource-filter`、`page-reclaimer` 三模块 |
+| `src/app/account-controller.ts` | `747` 行 | `53` 行 | `<= 25` 行 | 轮转逻辑全部放 `src/app/browser-slot-scheduler.ts`，仅保留构造与生命周期挂接 |
+| `src/platform/web-platform-worker-connector.ts` | `747` 行 | `53` 行 | `<= 15` 行 | 仅透传状态只读字段与打开参数，不加轮转状态机 |
+| `src/app/web-account-runtime.ts` | `709` 行 | `91` 行 | `<= 20` 行 | 仅向调度器暴露 `ManagedWebSlot` 最小适配器 |
+
+### 1.3 组件协作与规则冲突摘要
 
 ```text
 AccountController
-  └──> BrowserSlotScheduler (服务等级 / 休眠门禁 / 内存水位限流)
-         ├──> BrowserWorkerHost / BrowserService (open / close 释放 OS 进程内存)
-         │      └──> LaunchOptions + ResourceFilter ──> Edge / Chromium
-         └──> BrowserResources (只读采样并汇总 reports/browser-resources.json)
+  └──> BrowserSlotScheduler (服务等级 / 5 重休眠门禁 / 水位限流)
+         ├──> BrowserWorkerHost / BrowserService (open / close 释放 OS 内存)
+         │      └──> LaunchOptions + ResourceFilter + IdlePageReclaimer ──> Edge
+         └──> FleetBrowserResources (只读多树采样 ──> reports/fleet-browser-resources.json)
 ```
 
-- 控制流单向向下：`BrowserResources` 仅采样并上报只读指标，不直接驱动连接器开关；`BrowserSlotScheduler` 依据水位与账号策略调用既有 `open()` / `close()` 接口，不绕过 `AccountActor` 或 `SendCoordinator`。
-
-### 2.2 简单性闸门（Simplicity Gate）
-
-- **暴力最小版**：仅实施 **Phase 1**（无头裁切启动参数 + `media`/`font` 网络拦截 + `verifyPages` 即用即关），不改 SQLite schema、不新增调度器，单账号立省约 25%–45% 内存。
-- **推荐组合**：顺序实施 **Phase 1 + Phase 2 + Phase 3**（每阶段独立可合入，20 账号内存预期压降 70%–75%）。
-- **表面增量（Surface Delta）**：
-  - Phase 1：`+0` 新增用户配置项、环境变量或命令行参数；
-  - Phase 2：仅新增 1 张惰性表 `account_resource_tier`（默认零配置按活跃网页号数量自动生效）与 1 个只读状态枚举字段 `hibernating`；
-  - Phase 3：仅新增 1 个知识库检索策略枚举 `retrievalPolicy`。
-- **文件规模声明**：Phase 1–3 跨阶段共涉及约 15–18 个源码与测试文件（超过 8 个文件），按 3 个独立工作包分阶段送审合入；每阶段合入后系统均完整可用，单个受影响文件严格 `<= 800` 物理行。
-
-### 2.3 现行规则与 ADR 冲突声明
-
-- **Phase 1 – Phase 3**：与现行 `AGENTS.md` 及 `ADR-001 ~ ADR-007` **零冲突**。Phase 2 直接落实 ADR-003 第 1 条（「单账号场景保持默认持续在线，大于 3 个网页账号允许引入可选服务等级轮转」）。
-- **Phase 4（需先修订 ADR 才可施工）**：
-  1. **4A 切用 `chrome-headless-shell`**：冲突当前「复用系统已安装 Edge、零额外浏览器二进制下载」约定；
-  2. **4B 受控分桶单进程多 `BrowserContext`**：冲突 `AGENTS.md` 1.6「同账号严格单专属 Profile、单 `ProfileOwner`」及 ADR-001「独立 Node Browser Worker 隔离」；
-  3. **4C 后台卸载 Tauri WebView2 / 按需本地 Web 控制台**：冲突 ADR-001「Tauri v2 + React + 鉴权 stdio 唯一桌面形态」。
+- **Phase 1–3 与现行规则零冲突**：Phase 1 为 `+0` 用户配置项；Phase 2 落地 ADR-003「>3 网页号服务等级轮转」；Phase 3 复用现有 `account_ai_features` 表，不额外建表。共涉及约 15–18 个代码与测试文件，按 3 个工作包逐包送审合入，任一包单独合入后系统均完整可用。
+- **Phase 4 须先修订 ADR 才可施工**：`4A`（`chrome-headless-shell`）、`4B`（分桶多 `BrowserContext`）、`4C`（卸载 WebView2 / 本地 Web 控制台）分别与复用系统 Edge、单 `ProfileOwner`/独立 Worker、Tauri 唯一桌面形态冲突，已单列第四章。
 
 ---
 
-## 三、现阶段可执行路线（Phase 1 – Phase 3）
-
-每个阶段均作为独立工作包推进，遵循 [ADR-005](ARCHITECTURE-DECISIONS.md) 的三轮独立审查闭环。
+## 二、现阶段施工包明细（Phase 1 – Phase 3）
 
 ### Phase 1：浏览器无头瘦身、安全富媒体拦截与冗余 Page 回收
 
-- **范围与非范围**：仅优化单账号无头浏览器启动参数、只读资源网络拦截与辅助 Page 生命周期；不改多账号调度、不改有头人工登录窗口、不触碰发送路径与 SQLite 表结构。
-- **涉及文件（预计 5–6 个）**：
-  - 新增 `src/browser/launch-options.ts`：统一输出 `buildBrowserLaunchOptions(mode)`。`headless` 模式注入 `serviceWorkers: 'block'` 与 `--mute-audio`、`--disable-gpu`、`--disable-extensions`、`--disable-background-networking`、`--disable-sync`、`--disable-component-update`、`--disable-default-apps`、`--no-first-run`、`--metrics-recording-only`；`headed` 模式仅保留 `--mute-audio`、`--no-first-run`。严禁写入 UA 覆写或反检测伪造参数。
-  - 新增 `src/browser/resource-filter.ts`：提供 `installHeadlessResourceFilter(context, options)`。仅在 `headless` 生效；固定拦截 `resourceType` 为 `media` 与 `font` 的只读请求；`image` 仅在同时满足 `!isManualRecoveryActive() && !isSecurityOrCaptchaUrl(url) && !allowVisionPreview && !syncCustomerAvatars` 时拦截。任何 URL 解析异常或状态不确定分支一律调用 `route.fallback()` 放行。
-  - 修改 [profile-owner.ts](../src/browser/profile-owner.ts) 与 [browser-worker-entry.ts](../src/workers/browser-worker-entry.ts)：接入上述两模块；`verifyPages` 在 `verifyExisting` 的 `finally` 块立即 `close()`；`observePages` 在空闲超过 `60_000 ms`（且确认无未保存人稿、无 `prepared`、无 `sendWindow`）后自动 `close()`；非抖音平台无头启动按通道按需惰性建 Page（保留抖音主账号双 Page 兼容，避免破坏既有回归）。
-  - 新增单测与更新集成测试：`tests/unit/browser-resource-trim.test.ts`（并同步补充构建链验证）。
-- **测试路径**：
-  - 正常路径：无头参数包含裁切 flags、`media`/`font` 返回 `abort`、`verifyExisting` 结束立即关闭 `verifyPages`、`observePages` 超时回收。
-  - 错误路径：拦截判断抛错时回退 `route.fallback()`；页面已关闭时重复释放不抛异常。
-  - 边界路径：`headed` 模式不挂资源拦截；`manualRecoveryActive` 为 `true` 或验证码域名放行全部图片；存在未保存人稿、活跃 `prepared` 或 `sendWindow` 时拒绝回收 `observePages`。
-- **验证命令与实机指标**：
-  - 离线：`pnpm typecheck`、`vitest run tests/unit/browser-resource-trim.test.ts`、`pnpm build` + 双链烟测。
-  - 实机对比指标：同一真实账号启动后稳态采集 10 分钟，对比 `reports/browser-resources.json` 中 `workingSetBytes.p95` 与 `pageCount`（目标单号内存下降 25%–45%，无额外验证码触发）。
-- **回滚方式**：仅改运行期无状态逻辑，零数据库变更；按工作包 `git revert` 即可无损恢复。
+- **范围与非范围**：仅改造无头启动参数、只读资源网络拦截与 `verifyPages`/`observePages` 生命周期；不动多账号调度、不改有头人工登录窗口、不改 SQLite schema 与 `SendCoordinator` 提交链。
+
+#### 1. 逐文件新增与精确接口签名
+
+1. **新增 `src/browser/launch-options.ts`**（预算 `<= 80` 行）
+   - 导出常量 `HEADLESS_TRIM_ARGS: readonly string[]`：包含 `'--mute-audio'`、`'--disable-gpu'`、`'--disable-extensions'`、`'--disable-background-networking'`、`'--disable-sync'`、`'--disable-component-update'`、`'--disable-default-apps'`、`'--no-first-run'`、`'--metrics-recording-only'`（严禁任何 UA 覆写或反检测伪造参数）。
+   - 导出常量 `HEADED_BASE_ARGS: readonly string[]`：`['--mute-audio', '--no-first-run']`。
+   - 导出函数：
+     ```ts
+     export function buildPersistentLaunchOptions(
+       mode: BrowserMode,
+       extra?: { timeout?: number },
+     ): Parameters<typeof chromium.launchPersistentContext>[1]
+     ```
+     行为：`mode === 'headless'` 时返回 `{ channel: 'msedge', headless: true, locale: 'zh-CN', serviceWorkers: 'block', args: [...HEADLESS_TRIM_ARGS], ...(extra?.timeout !== undefined ? { timeout: extra.timeout } : {}) }`；`mode === 'headed'` 时返回 `{ channel: 'msedge', headless: false, locale: 'zh-CN', args: [...HEADED_BASE_ARGS], ...(extra?.timeout !== undefined ? { timeout: extra.timeout } : {}) }`。
+
+2. **新增 `src/browser/resource-filter.ts`**（预算 `<= 140` 行）
+   - 导出类型与默认策略：
+     ```ts
+     export interface HeadlessResourcePolicy {
+       readonly blockMediaAndFont: boolean;
+       readonly blockImages: boolean;
+     }
+     export type ResourceFilterDecision = 'abort' | 'fallback';
+     export function resolveAccountResourcePolicy(
+       features: Pick<AccountAiFeatures, 'visionEnabled' | 'syncCustomerAvatars'>,
+       calibratedImageBlocking: boolean,
+     ): HeadlessResourcePolicy
+     ```
+     约定：`blockMediaAndFont` 默认 `true`；仅当 `calibratedImageBlocking && !features.visionEnabled && !features.syncCustomerAvatars` 时 `blockImages` 才为 `true`。
+   - 导出纯判定函数：
+     ```ts
+     export function decideHeadlessResourceAction(input: {
+       method: string;
+       resourceType: string;
+       url: string;
+       policy: HeadlessResourcePolicy;
+       manualRecoveryActive: boolean;
+       securityHostPatterns?: readonly RegExp[];
+     }): ResourceFilterDecision
+     ```
+     判定顺序（出错一律 `'fallback'`）：
+     1. 非 `GET`/`HEAD` 直接 `'fallback'`；
+     2. `resourceType === 'media' || resourceType === 'font'` 且 `policy.blockMediaAndFont` 时返回 `'abort'`；
+     3. `resourceType === 'image'` 且 `policy.blockImages && !manualRecoveryActive && !isSecurityOrCaptchaUrl(url, securityHostPatterns)` 时返回 `'abort'`（默认安全正则匹配 `captcha|verify|security|geetest|bytestatic|turnstile|arkose` 及自定义扩展模式）；
+     4. 其余全部返回 `'fallback'`。
+   - 导出安装函数（供 `BrowserProfileOwner` 无头上下文使用）：
+     ```ts
+     export async function installHeadlessResourceFilter(
+       context: BrowserContext,
+       getState: () => { policy: HeadlessResourcePolicy; manualRecoveryActive: boolean },
+     ): Promise<void>
+     ```
+
+3. **新增 `src/browser/page-reclaimer.ts`**（预算 `<= 110` 行）
+   - 导出类 `IdlePageReclaimer`（管理 `observePages` 的 `60_000 ms` 空闲回收）：
+     ```ts
+     export class IdlePageReclaimer {
+       constructor(
+         private readonly idleMs = 60_000,
+         private readonly canReclaim: (channel: Channel, page: Page) => Promise<boolean> | boolean,
+         private readonly onReclaimed?: (channel: Channel) => void,
+       ) {}
+       touch(channel: Channel, page: Page): void;
+       cancel(channel?: Channel): void;
+       dispose(): void;
+     }
+     ```
+   - 导出共享安全人稿检测函数 `hasNoUnsavedHumanInput(page: Page): Promise<boolean>`（检查 `textarea`、`input` 及 `[contenteditable="true"]` 均无非零文本，页面已关闭直接返回 `true`，异常时保守返回 `false` 拒绝回收）。
+
+4. **修改已有文件（最小接线）**
+   - `src/contracts/browser-worker.ts`：在 `WorkerCommandSchema` 的 `open` 分支追加可选字段 `resourcePolicy: z.object({ blockMediaAndFont: z.boolean(), blockImages: z.boolean() }).strict().optional()`（向后兼容旧协议帧）。
+   - `src/browser/profile-owner.ts`：`launch(profile, headless, options?: { getFilterState?: () => { policy: HeadlessResourcePolicy; manualRecoveryActive: boolean } })` 改用 `buildPersistentLaunchOptions(...)`；当 `headless && options?.getFilterState` 时挂接 `installHeadlessResourceFilter`；保留抖音既有双 Page 初始化避免破坏老测试。
+   - `src/app/browser-service.ts`（净增 `<= 4` 行）：向 `this.launch(...)` 传入状态读取回调 `() => ({ policy: { blockMediaAndFont: true, blockImages: false }, manualRecoveryActive: this.manualRecoveryActive })`。
+   - `src/workers/browser-worker-entry.ts`（净增 `<= 15` 行）：
+     - `open()` 使用 `buildPersistentLaunchOptions(mode, { timeout: 10_000 })`，缓存本次 `resourcePolicy`；
+     - **单 Route 入口合并（防 Playwright LIFO 双 route 顺序踩坑）**：在 `guardRequest` 的 `readOnlyMethods` 分支中先对 `GET`/`HEAD` 调用 `decideHeadlessResourceAction(...)`，命中 `'abort'` 则 `await route.abort('blockedbyclient').catch(() => route.fallback())`，否则 `await route.fallback()`；
+     - `verifyExisting` 外层包 `try ... finally`，无论校验成功或抛错立即关闭并从 `this.verifyPages` 删除对应通道 Page；
+     - `observe` 结束在 `finally` 触发 `reclaimer.touch(...)`（`canReclaim` 同步检查 `!this.prepared && !this.sendWindow` 且 `!this.closing` 并调 `hasNoUnsavedHumanInput(page)`）；
+     - 非抖音平台（`isWebBrowserPlatform(this.platformId)`）`open('headless')` 时仅创建首通道 Page，第二通道在 `pageFor()` 首次访问时惰性 `newPage()`。
+   - `src/workers/browser-worker-host.ts` & `src/platform/web-platform-worker-connector.ts`：透传可选 `resourcePolicy`。
+
+#### 2. Phase 1 验收测试、命令与回滚
+
+- **新增测试**：`tests/unit/browser-resource-trim.test.ts`
+  - 正常路径：`buildPersistentLaunchOptions('headless')` 含 `serviceWorkers: 'block'` 与裁切 flags；`decideHeadlessResourceAction` 拦截 `media`/`font`；`verifyPages` 用毕关闭；`IdlePageReclaimer` 空闲超时关闭并从映射移除。
+  - 错误路径：URL 解析异常或 DOM 检查抛错时回退 `fallback` / 放弃回收；已关闭 Page 重复触发不抛错。
+  - 边界路径：`headed` 模式不安装拦截；`POST`/`PUT` 不走资源过滤；`manualRecoveryActive = true`、`visionEnabled = true`、`syncCustomerAvatars = true` 及验证码 URL 放行 `image`；存在 `prepared`、`sendWindow` 或未发送人稿时拒绝回收 `observePages`。
+- **验证命令与指标**：
+  ```powershell
+  .\node_modules\.bin\tsc.cmd --noEmit
+  .\node_modules\.bin\vitest.cmd run tests/unit/browser-resource-trim.test.ts tests/integration/browser-worker-isolation.test.ts tests/integration/web-platform-lifecycle.test.ts
+  .\node_modules\.bin\tsc.cmd -p tsconfig.build.json
+  node scripts/browser-smoke.mjs; node scripts/media-pause-smoke.mjs
+  node scripts/check-source-size.mjs
+  ```
+  - 实机前后对比：单账号稳定采集 10 分钟，比对 `reports/browser-resources.json` 中 `workingSetBytes.p95` 与 `pageCount`（目标内存下降 25%–45%）。
+- **回滚**：无表结构变更，直接 `git revert` 工作包提交即可零损失回滚。
+
+---
 
 ### Phase 2：多账号服务等级与冷热休眠轮转调度（落地 ADR-003）
 
-- **范围与非范围**：落实 [ADR-003](ARCHITECTURE-DECISIONS.md)「>3 网页账号服务等级轮转」；不改单账号默认持续在线体验，不修改官方 API 通道（`wecom-aibot` / `wechat-kf`），严禁把休眠当作日常暂停状态或清除发送/游标数据。
-- **存储与契约变更**：
-  - 新增惰性扩展表 `account_resource_tier(account_id TEXT PRIMARY KEY, tier TEXT NOT NULL CHECK(tier IN ('RESIDENT','ROTATING')), max_idle_ms INTEGER NOT NULL DEFAULT 180000, updated_at INTEGER NOT NULL)`，同步登记进 [schema4-migration.ts](../src/storage/schema4-migration.ts#L25-L28) 的 `lazyExtensionTables`，受 [migration-inventory.ts](../src/storage/migration-inventory.ts) 迁移核验覆盖。
-  - 零配置默认规则：当前活跃网页账号总数 `<= 3` 时全部固定 `RESIDENT`；`> 3` 时按加入/权重顺序保留前 3 个网页账号为 `RESIDENT`，其余自动归为 `ROTATING`。
-  - 状态契约新增 `hibernating: boolean` 与 `nextPollAt: number | null`，前端仅用业务语言展示「低频轮转待机中（上次/下次巡检时间）」，不得宣称实时在线。
-- **涉及文件（预计 7–8 个）**：
-  - 新增 `src/app/browser-slot-scheduler.ts`：参考 [apify/crawlee](https://github.com/apify/crawlee) 内存水位与有界池机制，控制同时开启的 `ROTATING` 账号槽位上限（默认 `maxRotatingSlots = 2`，且当本机可用内存低于安全阈值时自动缩减为 `1`）。休眠前必须全部通过强门禁：`connector.isIdle()`、SQLite 无该账号 `INTENT_RECORDED` 在途意图、无 `manualRecoveryActive` 或 `loginRecovery`、页面无未保存人稿、且本次已驻留 `>= minResidentMs (90_000 ms)` 以防高频启停抖动。休眠通过既有 `connector.close()` 释锁释放全部 Edge 进程内存，保留授权、自动回复开关、急停与收取游标。
-  - 修改 [account-controller.ts](../src/app/account-controller.ts)、[web-account-runtime.ts](../src/app/web-account-runtime.ts)、[online-keeper.ts](../src/app/online-keeper.ts)、[schema4-migration.ts](../src/storage/schema4-migration.ts)、[account.ts](../src/contracts/account.ts) 与运行态只读视图；统一纳管 `isDouyinSecondaryAccount` 与小红书/B 站连接器。
-  - 新增测试：`tests/integration/browser-slot-scheduler.test.ts`。
-- **测试路径**：
-  - 正常路径：`<= 3` 网页账号全常驻零轮转；6 个网页账号时 3 常驻 + 2 轮转槽位公平轮流唤醒与休眠；唤醒后复用原有游标续收。
-  - 错误路径：单账号唤醒或登录失败触发退避并立即释放槽位给下一排队账号；进程崩溃恢复不自动重发未确认意图。
-  - 边界路径：存在 `INTENT_RECORDED`、未保存人稿或人工恢复会话时拒绝休眠；急停生效时冻结唤醒；`ROTATING` 采集间隔 `< 120_000 ms` 时自动钳位或提示保留常驻避免冷启抖动。
-- **验证命令与实机指标**：
-  - 离线：`pnpm typecheck`、`vitest run tests/integration/browser-slot-scheduler.test.ts`、`vitest run tests/integration/schema4-migration.test.ts`。
-  - 实机对比指标：模拟或挂载 6–10 个网页账号连续运行 1 小时，核对峰值 `browserProcesses`、`workingSetBytes.max` 与轮转切换耗时（预期 10 账号总浏览器内存控制在 2 GB 以内）。
-- **回滚方式**：惰性表不影响既有业务表结构；`git revert` 后删除或忽略该扩展表，原有账号自动恢复全量挂载，零数据损失。
+- **范围与非范围**：实现 [ADR-003](ARCHITECTURE-DECISIONS.md)「>3 网页账号服务等级轮转」；单账号与 `<= 3` 网页号默认全常驻零变化；不改 `wecom-aibot` / `wechat-kf` 官方通道；休眠不改写账号授权、自动回复开关、急停或游标。
 
-### Phase 3：非浏览器常驻内存防守与全账号资源汇总观测
+#### 1. SQLite 惰性表结构与契约变更
 
-- **范围与非范围**：固化知识库检索的低内存默认策略，并补齐全账号浏览器总资源汇总；不删除现有 FTS5 与云端 `embedding` 槽位能力，不引入新本地推理框架。
-- **涉及文件（预计 4–5 个）**：
-  - 修改 [embedding-engine.ts](../src/knowledge/embedding-engine.ts) 及知识库设置存储/命令契约：增加显式配置 `retrievalPolicy: 'FTS5_ONLY' | 'CLOUD_EMBEDDING' | 'LOCAL_ONNX'`，默认 `FTS5_ONLY`（已配置云端 `embedding` 槽位时支持 `CLOUD_EMBEDDING`）。未由用户显式切换为 `LOCAL_ONNX` 前，禁止自动下载或加载本地 ONNX 模型，避免常驻增加 300–500 MB 内存。
-  - 修改 [browser-resources.ts](../src/observability/browser-resources.ts) 及相关契约：聚合统计主连接器与全部活跃 Browser Worker 的 `totalWorkingSetBytes`、`totalPrivateBytes`、`activeWorkerCount`、`hibernatingCount`，直接供给 `BrowserSlotScheduler` 作水位控制依据，并在「运行状态」页展示汇总数据。
-  - 新增单测：`tests/unit/retrieval-policy-and-resource-rollup.test.ts`。
-- **测试路径**：默认配置下即使存在未启用本地模型文件也不主动加载进内存；切换 `CLOUD_EMBEDDING` 走既有受控云端路由；多账号资源聚合跳过已关闭连接器并正确处理采样超时降级。
-- **验证命令与回滚**：`pnpm typecheck` 与新增单测通过；不改核心发送/知识库表结构，支持直接代码回滚。
+- **新增惰性扩展表 SQL（`STRICT` 模式，与 `account_ai_features` 同构）**：
+  ```sql
+  CREATE TABLE IF NOT EXISTS account_resource_tier (
+    account_id TEXT PRIMARY KEY,
+    tier TEXT NOT NULL CHECK(tier IN ('RESIDENT', 'ROTATING')),
+    max_idle_ms INTEGER NOT NULL DEFAULT 180000 CHECK(max_idle_ms >= 90000 AND max_idle_ms <= 3600000),
+    updated_at INTEGER NOT NULL
+  ) STRICT;
+  ```
+- **迁移清单登记**：在 [schema4-migration.ts](../src/storage/schema4-migration.ts#L25-L28) 的 `lazyExtensionTables` 数组追加 `'account_resource_tier'`（自动纳入 [migration-inventory.ts](../src/storage/migration-inventory.ts) 迁移核验）。
+- **只读状态契约（`src/contracts/browser-resources.ts`、`src/platform/platform-connector.ts`）**：`BrowserStatus` 与 `BrowserTransportStatus` 追加可选只读字段 `hibernating?: boolean`、`nextPollAt?: number | null`，前端「运行状态」页诚实显示「低频轮转待机中（上次/下次巡检时间）」。
+
+#### 2. 逐文件新增与精确接口签名
+
+1. **新增 `src/storage/resource-tier-store.ts`**（预算 `<= 140` 行）
+   - 导出类型 `ResourceTier = 'RESIDENT' | 'ROTATING'` 与 `AccountResourceTierRecord = { accountId: AccountId; tier: ResourceTier; maxIdleMs: number; updatedAt: number | null }`。
+   - 导出类 `ResourceTierStore(db, now)`：纯只读 `get(accountId)` / `list()`（缺表不建表，按规则推断默认值）与事务化 `save(accountId, { tier, maxIdleMs })`。
+   - 零配置默认推断函数 `resolveEffectiveResourceTiers(accounts: readonly AccountSummary[], overrides: ReadonlyMap<AccountId, ResourceTier>): Map<AccountId, ResourceTier>`：仅统计 `status === 'ACTIVE'` 且使用网页浏览器的账号；总数 `<= 3` 全标 `'RESIDENT'`；`> 3` 时未显式覆盖的按序前 3 个保留 `'RESIDENT'`，其余默认 `'ROTATING'`。
+
+2. **新增 `src/app/browser-slot-scheduler.ts`**（预算 `<= 280` 行）
+   - 固定调度常量：
+     ```ts
+     export const RESIDENT_AUTO_THRESHOLD = 3;
+     export const DEFAULT_MAX_ROTATING_SLOTS = 2;
+     export const MEMORY_PRESSURE_SLOT_CAP = 1;
+     export const MIN_RESIDENT_MS = 90_000;
+     export const MIN_ROTATING_INTERVAL_MS = 120_000;
+     ```
+   - 接入适配器契约：
+     ```ts
+     export interface ManagedWebSlot {
+       readonly accountId: AccountId;
+       readonly platformId: string;
+       readonly connector: PlatformConnector;
+       readonly tier: ResourceTier;
+       readonly maxIdleMs: number;
+       isIdle(): boolean;
+       hasUnsavedHumanDraft(): Promise<boolean>;
+       pollIntervalMs(): number;
+       nextDueAt(): number;
+       hasInFlightIntent(): boolean;
+       runScheduledTurn(signal: AbortSignal): Promise<void>;
+       onWakeFailed(code: string): void;
+     }
+     ```
+   - **休眠前 5 重硬门禁 `canHibernate(slot, now)`**（任一不满足立即放弃休眠）：
+     1. `slot.tier === 'ROTATING'` 且 `slot.isIdle() === true`；
+     2. `!slot.hasInFlightIntent()`（SQLite 查询 `send_intents` 中 `account_id = ? AND status = 'INTENT_RECORDED'` 与 `human_reply_turns` `INTENT_RECORDED` 均为空）；
+     3. `!slot.connector.loginRecovery && !slot.connector.manualRecoveryActive`；
+     4. `now - openedAt >= MIN_RESIDENT_MS` 且 `slot.pollIntervalMs() >= MIN_ROTATING_INTERVAL_MS`；
+     5. `(await slot.hasUnsavedHumanDraft()) === false`。
+   - **公平排队与水位保护**：轮转池按 `nextDueAt()` 升序分配空闲槽位；唤醒通过 `slot.connector.open('headless')` 执行一轮采集，失败则调用 `onWakeFailed(code)` 进入退避并立即释放槽位给下一排队账号；休眠仅调用 `slot.connector.close()` 释放 Worker 与 Edge 进程；可用内存不足（Phase 3 聚合告警或 `os.freemem() < 1_024 * 1024 * 1024`）时动态缩减至 `MEMORY_PRESSURE_SLOT_CAP = 1`。
+
+3. **修改接入文件**
+   - `src/app/account-controller.ts`（净增 `<= 25` 行）：在 `initialize()` / `attachWeb()` / `disconnectAccount()` 时注册或注销 `ManagedWebSlot`，统一纳管 `isDouyinSecondaryAccount`（副号）与小红书/B 站账号；全局急停触发时冻结新唤醒。
+   - `src/app/web-account-runtime.ts`（净增 `<= 20` 行）：实现 `ManagedWebSlot` 接口方法（查询 `send_intents` / `human_reply_turns` 在途意图与活跃采集间隔），向调度器开放受控单轮执行入口。
+   - `src/app/online-keeper.ts`：当宿主被调度器标记为 `ROTATING` 休眠态时跳过自动重连，避免调度器刚关掉又被 `OnlineKeeper` 强行拉起冲突。
+
+#### 3. Phase 2 验收测试、命令与回滚
+
+- **新增测试**：`tests/integration/browser-slot-scheduler.test.ts`
+  - 正常路径：`<= 3` 网页号全常驻零休眠；6 网页号时 3 常驻 + 2 轮转槽位按 `nextDueAt` 公平轮流唤醒休眠；唤醒复用原有游标续收。
+  - 错误路径：单号登录失效或打开失败触发退避并立即让出槽位；急停生效时冻结所有唤醒；模拟休眠前崩溃恢复不重发旧意图。
+  - 边界路径：5 重门禁逐一验证拦截（`INTENT_RECORDED`、未保存人稿、`loginRecovery`、`manualRecoveryActive`、驻留 `< 90s` 及轮询间隔 `< 120s`）；休眠后授权、自动回复开关与游标完好保留。
+- **验证命令与指标**：
+  ```powershell
+  .\node_modules\.bin\tsc.cmd --noEmit
+  .\node_modules\.bin\vitest.cmd run tests/integration/browser-slot-scheduler.test.ts tests/integration/schema4-migration.test.ts tests/integration/protocol-v2-and-accounts.test.ts
+  node scripts/check-source-size.mjs
+  ```
+  - 实机指标：挂载 6–10 个网页账号运行 1 小时，核对峰值 `browserProcesses`、`totalWorkingSetBytes.max`（10 账号浏览器总内存目标 `<= 2 GB`）。
+- **回滚**：惰性表不影响既有业务表，按工作包 `git revert` 即可无损恢复全量常驻。
 
 ---
 
-## 四、脆弱假设检验与攻击视角
+### Phase 3：非浏览器常驻内存防守与全账号多树资源聚合
 
-### 4.1 脆弱假设（Premise Collapse）
+- **范围与非范围**：锁定低内存知识库检索策略（复用 `account_ai_features` 表，免建新表）；新增旁路多进程树采样聚合以解决 `browser-metrics.ts:48` 多浏览器并存报错问题；不删现有 FTS5 与云端 `embedding` 槽位。
 
-1. **假设**：无头拦截 `image` 不会影响 DOM 可见性校验（`getClientRects()` / `isVisible()`）或误拦未列明的验证码资源。
-   - **失效后果**：页面布局尺寸塌陷导致误报 `NATIVE_REPLY_DOM_CHANGED`，或安全挑战图加载失败卡死。
-   - **变形对策**：Phase 1 默认仅强拦 `media`/`font`；`image` 拦截设为按平台校准门控，且安全态/人工恢复期/含图业务全量放行。
-2. **假设**：`ROTATING` 账号的巡检周期足够宽松（`>= 120_000 ms`），冷启 Edge 的 CPU 耗时低于常驻收益。
-   - **失效后果**：若用户把轮询周期设成 15 秒（[automation.ts](../src/contracts/automation.ts#L10-L11) 下限 `15_000 ms`），频繁冷启会导致 CPU 持续飙高且内存来不及释放。
-   - **变形对策**：强约束 `minResidentMs = 90_000` 且仅允许 `intervalMs >= 120_000` 的账号进入休眠轮转，高频账号保留常驻或提示调整巡检间隔。
-3. **假设**：空闲 60 秒关闭 `observePages` 不会拖慢高频翻页续查。
-   - **失效后果**：连续翻页中途频繁关页重建导致单轮采集超时。
-   - **变形对策**：仅在单轮巡检完全结束后开始 60 秒空闲倒计时，翻页循环内保持复用不回收。
+#### 1. 逐文件新增与精确接口签名
 
-### 4.2 三大攻击视角检查
+1. **检索策略锁定（修改 `src/contracts/ai-runtime.ts`、`src/storage/account-ai-features.ts`、`src/app/ai-runtime-commands.ts`、`src/knowledge/service.ts`、`src/knowledge/embedding-engine.ts`）**
+   - `src/contracts/ai-runtime.ts`：
+     ```ts
+     export const RETRIEVAL_POLICIES = ['FTS5_ONLY', 'CLOUD_EMBEDDING', 'LOCAL_ONNX'] as const;
+     export const retrievalPolicySchema = z.enum(RETRIEVAL_POLICIES);
+     export type RetrievalPolicy = z.infer<typeof retrievalPolicySchema>;
+     ```
+     在 `accountAiFeaturesSchema` 增加兼容字段 `retrievalPolicy: retrievalPolicySchema.default('FTS5_ONLY')`（旧行 JSON 缺该字段时 `safeParse` 自动回填 `'FTS5_ONLY'`），`DEFAULT_ACCOUNT_AI_FEATURES.retrievalPolicy = 'FTS5_ONLY'`；在 `accountAiFeaturesCommandSchema` 新增 `{ command: z.literal('accountAiFeatures'), action: z.literal('setRetrievalPolicy'), policy: retrievalPolicySchema }`。
+   - `src/storage/account-ai-features.ts`：新增事务化原子方法 `setRetrievalPolicy(policy: RetrievalPolicy): AccountAiFeatures`（与 `setSyncCustomerAvatars` 同构，防止覆盖其余开关）。
+   - `src/knowledge/service.ts` & `src/knowledge/embedding-engine.ts`：初始化及 `embeddingStatus` / `debugRetrieval` 前读取当前账号 `AccountAiFeaturesStore(this.store.db, accountId).get().retrievalPolicy`；当策略为 `'FTS5_ONLY'` 或 `'CLOUD_EMBEDDING'` 时，**禁止激活或下载本地 ONNX 模型**（即使本机已缓存模型文件也不加载进内存），返回 `retrievalPolicy` 与 `reason: 'RETRIEVAL_POLICY_LOCAL_ONNX_DISABLED'`；仅当用户显式切换至 `'LOCAL_ONNX'` 时才走原校验/加载逻辑。
+
+2. **多进程树聚合观测（新增 `src/observability/fleet-browser-resources.ts`，预算 `<= 180` 行）**
+   - **保留原 `src/observability/browser-metrics.ts` 单树函数不动**，新增旁路多树纯函数：
+     ```ts
+     export interface FleetBrowserProcessSample {
+       browserTreeCount: number;
+       browserProcesses: number;
+       totalWorkingSetBytes: number;
+       totalPrivateBytes: number;
+       cpuSeconds: number;
+     }
+     export type FleetBrowserProcessResult =
+       | { ok: true; value: FleetBrowserProcessSample }
+       | { ok: false; reason: BrowserProcessFailure };
+     export function attributeFleetBrowserProcesses(
+       rows: readonly BrowserProcessRow[],
+       sidecarPid: number,
+       sidecarCreatedAt: number,
+     ): FleetBrowserProcessResult
+     ```
+     行为：复刻 `descendants` 构建与 `statCreatedAt === createdAt` PID 复用校验；允许 `roots.length >= 1`（彻底消除 `roots.length !== 1` 导致的 `PROCESS_AMBIGUOUS`）；`roots.length === 0` 返回 `{ ok: false, reason: 'PROCESS_UNAVAILABLE' }`。
+   - 导出类 `FleetBrowserResources`：定时采样或按需汇总 `FleetBrowserProcessSample` 与 `BrowserSlotScheduler` 的 `{ activeResidentCount, activeRotatingSlots, hibernatingCount }`，写入 `reports/fleet-browser-resources.json` 并供调度器水位检查读取；诊断入口接线放在 `src/app/diagnostics.ts`（严禁直接改动已达 799 行的 `src/app/service.ts`）。
+
+#### 2. Phase 3 验收测试、命令与回滚
+
+- **新增测试**：`tests/unit/retrieval-policy-and-resource-rollup.test.ts`
+  - 正常路径：旧 `account_ai_features` JSON 自动回填 `'FTS5_ONLY'`；`setRetrievalPolicy('CLOUD_EMBEDDING')` 保留其余 AI 开关不变；`attributeFleetBrowserProcesses` 对 1 棵/3 棵并行 `msedge.exe` 树正确累加总工作集、私有字节与进程数。
+  - 错误路径：0 棵浏览器树返回 `PROCESS_UNAVAILABLE`；PID 复用（`statCreatedAt !== createdAt`）返回 `PROCESS_UNAVAILABLE`；采样超时/拒访降级不抛异常。
+  - 边界路径：`FTS5_ONLY` 下即使存在合法 ONNX 模型文件与 SHA-256 仍保持未加载（零常驻推理内存）。
+- **验证命令与回滚**：运行 `tsc` + 新单测 + `node scripts/check-source-size.mjs`；无破坏性变更，按提交 `git revert` 即可。
+
+---
+
+## 三、脆弱假设检验与三大攻击视角
+
+1. **假设**：无头拦截 `image` 不影响 DOM 可见性判断（`getClientRects()`/`isVisible()`）且不误拦冷门验证码。
+   - **对策**：Phase 1 默认仅强拦 `media`/`font`，`image` 拦截仅在完成该平台真实 DOM 校准且非安全/非恢复/非看图/非头像同步时开启。
+2. **假设**：`ROTATING` 账号轮询周期足够宽松（`>= 120_000 ms`），冷启 Edge 代价低于常驻收益。
+   - **对策**：强约束 `minResidentMs = 90_000` 且仅 `pollIntervalMs >= 120_000` 允许入池；15 秒高频轮询号留在常驻或提示调宽间隔。
+3. **假设**：空闲 60 秒关闭 `observePages` 不影响翻页续查。
+   - **对策**：单轮采集循环内不启动倒计时，仅整轮结束后开始 60 秒静默计时。
 
 | 攻击视角 | 风险点 | 防护与降级手段 |
 |---|---|---|
-| **依赖失败** | 系统资源采样器超时或受限无法读取 OS 内存；网络拦截钩子内部抛错 | 采样失败时 `BrowserSlotScheduler` 自动退回静态 `maxRotatingSlots = 2` 保底；拦截路由 catch 后一律 `route.fallback()` 放行 |
-| **10x 负载爆炸点** | 当网页账号规模扩至 50+ 时，单机轮转单轮延时将突破 10 分钟，调度队列成为瓶颈 | Phase 2 明确适用上限为单机 10–25 网页号；达到 30–50+ 号需切入 **Phase 4B 分桶多 Context** 或后续 **多节点远端执行器** |
-| **回滚成本** | 上线后若某平台出现未预期的兼容性或休眠漏收问题 | Phase 1–3 均保留既有 `SendCoordinator`、单库账本与原始 Profile；任一阶段回滚代码均零数据库损坏与意图丢失 |
+| **依赖失败** | 多树资源采样器超时或受限；资源拦截路由抛错 | 采样失败自动退回静态 `DEFAULT_MAX_ROTATING_SLOTS = 2`（结合 `os.freemem()`）；拦截异常一律 `route.fallback()` 放行 |
+| **10x 负载爆炸点** | 网页号扩至 50+ 时单机轮转单轮延迟超 10 分钟 | Phase 2 适用上限为单机 10–25 网页号；突破后按第四章 **4B 分桶多 Context** 或多节点执行器扩容 |
+| **回滚成本** | 上线后某平台发生兼容性或漏收问题 | Phase 1–3 不改核心意图/收据账本与 Profile，任一阶段 `git revert` 零数据损失 |
 
 ---
 
-## 五、Phase 4：需先修订 ADR 审批的进阶降本方案（暂不直接实施）
+## 四、Phase 4：需先修订 ADR 审批的进阶降本方案（暂不施工）
 
-以下三项可继续把资源压降推向极限，但与现行架构裁决或运行基线冲突，须先批准修订对应 ADR 再行立项：
-
-1. **4A：无头通道切换 Playwright `chrome-headless-shell`**
-   - **收益**：去掉完整桌面 Edge UI/窗口外壳依赖，每进程再省 ~80–150 MB。
-   - **前提冲突**：需修订「复用系统 Edge、不随应用分发浏览器内核」约定，并要求与有头登录用的完整 Chromium **严格锁同主版本**，防止同一 Profile 目录因版本不匹配触发 SQLite/LocalStorage schema 降级报错。
-2. **4B：受控分桶单进程多 `BrowserContext`**
-   - **收益**：每 5–10 个同平台低风控风险账号共享 1 个无头浏览器进程、独立 `BrowserContext` 隔离 Cookie，单账号边际内存可降至 ~50–80 MB（20 号压入 ~1 GB 内）。
-   - **前提冲突**：需修订 `AGENTS.md` 1.6 与 ADR-001；且实施前必须先验证抖音/小红书/B 站脱离 `--user-data-dir`、仅靠 `storageState`（尤其含 IndexedDB 场景）恢复登录态的实机可用率与进程级崩溃恢复机制。
-3. **4C：后台挂机卸载 Tauri WebView2 / 按需本地控制台**
-   - **收益**：长期后台值守时彻底释放常驻 WebView2 渲染器约 150–250 MB 内存。
-   - **前提冲突**：需修订 ADR-001 桌面进程形态；可选保留 Rust 最小托盘壳并在最小化/后台挂机时销毁 WebView2 窗口（需要查看时重建），或演进为纯后台守护进程 + 受一次性鉴权令牌保护的 `127.0.0.1` 网页控制台。
+1. **4A：无头通道切换 Playwright `chrome-headless-shell`**：可再省 ~80–150 MB/进程；须先修订「复用系统 Edge、零浏览器内核下载」约定，并锁死与有头登录同主版本防 Profile schema 冲突。
+2. **4B：受控分桶单进程多 `BrowserContext`**：每 5–10 同平台低风控号共享 1 进程，单号边际 ~50–80 MB；须先修订 `AGENTS.md` 1.6 与 ADR-001，并实测脱离 `--user-data-dir` 仅用 `storageState`（含 IndexedDB）能否免重登及崩溃隔离。
+3. **4C：后台卸载 Tauri WebView2 / 按需本地 Web 控制台**：后台值守销毁 WebView2 窗口（留 Rust 托盘壳）或改一次性令牌保护的 `127.0.0.1` 网页控制台，立省 ~150–250 MB；须先修订 ADR-001 唯一桌面形态。
 
 ---
 
-## 六、后续优化跟踪池（当前做不了 / 客观条件未就绪）
+## 五、后续优化跟踪池（当前做不了 / 客观条件未就绪）
 
-| 候选项与许可 | 核查基线（2026-11-28） | 潜在硬件收益 | 当前阻塞证据（做不了的原因） | 解锁触发条件与半天 PoC 门槛 |
+| 候选项与许可 | 核查基线（2026-11-28） | 潜在收益 | 当前阻塞证据（做不了的原因） | 解锁触发与半天 PoC 门槛 |
 |---|---|---|---|---|
-| **[Obscura](https://github.com/h4ckf0r0day/obscura)**（`Apache-2.0`，Rust + V8） | `v0.2.7`，提供原生 Windows x64 包、渲染截图及 `--storage-dir` | 单实例 ~30 MB，有希望在不改 Windows 形态下取代重型 Chromium | 上游已确认存在阻塞：页面内 `WebSocket` 打开后不连网且 `send()` 静默丢弃（`#1038`）；同源 `fetch()` 缺默认 `Referer`（`#875`）；iframe ES module 被跳过（`#1528`） | 上游修复 `#1038` 与 `#875` 后，用标准（非 stealth）版跑 4 项半天 PoC：① 私信/评论页正常渲染；② 收取新消息不漏；③ 回复送达不即刻弹验证；④ 72 小时挂机掉线率接近现役 Edge |
-| **[Lightpanda](https://github.com/lightpanda-io/browser)**（`AGPL-3.0`，Zig + V8） | `v1.0.6`，仅 Linux glibc / macOS，默认含遥测（须设 `LIGHTPANDA_DISABLE_TELEMETRY=true`） | 社区实测单页 ~7 MB（20 页 ~140 MB），适合 Linux 服务端高密部署 | 无原生 Windows 二进制（`#2330`、`#4195`）；无有头窗口与真图形管线，Turnstile 挂起（`#1869`）、Playwright 拖拽（`#4186`）及滚动命中（`#4171`）未完备；`Session` 仅存内存无落盘 Profile；重型 SPA 静默失效与 `AGPL-3.0` 商业边界 | 上游出原生 Windows 或产品迁往 Linux 服务端后，先跑通上述同款 4 项半天 PoC，并通过 `AGPL-3.0` 独立进程边界与按需 Chromium 登录兜底评审 |
-| **Playwright WebKit 实机对比**（`LGPL`/`BSD`） | 原生支持 Windows / Linux 无头 | 常见场景比 Chromium 省约 30%–50% 内存，带真图形截图与 WebSocket | 使用 Apple JavaScriptCore（非 V8），国内重度按 Chrome 优化的 SPA 兼容性及小众指纹风控未知 | 多账号实测阶段选 1 个测试号对比 72 小时稳定性与掉线率 |
-| **Linux 轻量多节点远端执行器** | 见根目录多账号风控方案路线 C | 单机内存触顶后横向拆至多台廉价 VPS | 需新建跨节点安全认证、远程 `OwnerLock` fencing 与增量数据同步 | 单机 Phase 1–3 与 4B 均触及硬件上限时再立项 |
-| **平台官方无浏览器接口持续替代** | 企微 WS / 微信客服 API 已进阶段 4 | 单通道近似零浏览器内存开销 | 个人社媒号受平台开放资质、接口配额与商业授权边界限制 | 随各平台开放能力与账号主体资质同步接入 |
+| **[Obscura](https://github.com/h4ckf0r0day/obscura)**（`Apache-2.0`，Rust + V8） | `v0.2.7`，提供原生 Windows x64 包、渲染截图与 `--storage-dir` | 单实例 ~30 MB，有希望在 Windows 上替代重型 Chromium | 上游实存阻塞：页面 `WebSocket` 打开后不连网且 `send()` 静默丢弃（`#1038`）；同源 `fetch()` 缺默认 `Referer`（`#875`）；iframe ES module 跳过（`#1528`） | 上游修复 `#1038`、`#875` 后，用标准非 stealth 版跑 4 项半天 PoC：① 私信/评论页正常渲染；② 收新消息不漏；③ 回复送达不即刻弹验证；④ 72 小时挂机掉线率接近 Edge |
+| **[Lightpanda](https://github.com/lightpanda-io/browser)**（`AGPL-3.0`，Zig + V8） | `v1.0.6`，仅 Linux glibc/macOS，默认含遥测（须设 `LIGHTPANDA_DISABLE_TELEMETRY=true`） | 社区实测单页 ~7 MB（20 页 ~140 MB），适合 Linux 高密服务端 | 无原生 Windows（`#2330`/`#4195`）；无有头窗口及 Turnstile（`#1869`）/拖拽（`#4186`）/滚动命中（`#4171`）缺口；`Session` 仅内存无落盘 Profile；重型 SPA 静默失效与 `AGPL-3.0` 边界 | 出原生 Windows 或产品迁往 Linux 服务端后，跑通同款 4 项 PoC 并完成 `AGPL-3.0` 独立进程边界与 Chromium 登录兜底评审 |
+| **Playwright WebKit 对比**（`LGPL`/`BSD`） | 原生支持 Windows / Linux 无头 | 比 Chromium 省约 30%–50%，支持真截图与 WebSocket | 使用 JavaScriptCore（非 V8），国内重型 SPA 兼容与小众指纹风控未实测 | 多账号实测阶段选 1 测试号跑 72 小时稳定性对照 |
+| **Linux 多节点远端执行器** | 对应根目录多账号风控方案路线 C | 单机触顶后横向拆至廉价 VPS | 需建跨节点认证、远程 `OwnerLock` fencing 与增量数据同步 | 单机 Phase 1–3 与 4B 触顶后再立项 |
+| **官方无浏览器接口替代** | 企微 WS / 微信客服 API 已进阶段 4 | 单通道近似零浏览器内存 | 个人号受平台开放资质、配额与授权边界限制 | 随平台开放与账号资质逐步替换 |
 
-**明确排除的候选方案（不投入调研与适配）**：
-- **`daijro/camoufox`**（`MPL-2.0`）：反检测指纹浏览器，单实例仍需 ~200 MB+ 且指纹伪造路线不符合本仓合规红线。
-- **`pinchtab/pinchtab`**（`MIT`）：只把控制面与 AI 文本抽取做轻，底层驱动的仍是完整 Chrome 进程，无法降低浏览器本身硬件开销。
-- **`browserless/browserless`**：商业使用受限且基于 Docker 化完整 Chrome，不降单内核内存。
-- **`servo/servo` / `Ladybird`**：通用实验或桌面新引擎，CDP/Playwright 兼容与重型 SPA 生态远未就绪。
+**明确排除项**：`daijro/camoufox`（反检测不合规且仍耗 ~200 MB+）、`pinchtab/pinchtab` 与 `browserless/browserless`（底层仍跑完整 Chrome，不降浏览器内存本体）、`servo/servo` / `Ladybird`（非无头自动化生产定位）。
 
 ---
 
-## 七、前置条件、外部凭据与通用验证命令
+## 六、前置条件、外部凭据与可直接粘贴的开工指令
 
-- **外部凭据清单**：Phase 1–3 **零新增第三方 API Key、付费账号或云端服务**；仅当 Phase 3 用户主动选用 `CLOUD_EMBEDDING` 时复用既有阶段 2 多模型连接配置；实机前后内存对比复用本机已有测试账号运行目录。
-- **通用门禁检查命令**（每阶段施工完成必须通过）：
+- **外部凭据**：Phase 1–3 **零新增第三方 Key、付费服务或新运行时**；测试只依赖已有本机环境与合成夹具。
+- **Shell 与交付门禁**：Windows PowerShell 5.1 禁用 `&&`（请用分号或 `$LASTEXITCODE` 判断）；缺 `pnpm` 时直接调用 `.\node_modules\.bin\tsc.cmd`、`.\node_modules\.bin\vitest.cmd` 与 `node scripts/...`；每阶段独立完成三轮收敛审查（R1→R2→R3）、跑过 `node scripts/check-source-size.mjs` 与 `node scripts/check-privacy.mjs` 后立即做本包精准 `git commit`（保留工作区其余已有改动，严禁执行 `pnpm desktop:build` 或 `git push`）。
 
-```powershell
-pnpm typecheck
-node scripts/check-source-size.mjs
-node scripts/check-privacy.mjs
-pnpm build
-pnpm test:built
+### 开工手令 A：立即启动 Phase 1 施工
+
+```text
+请按 docs/RESOURCE-OPTIMIZATION-PLAN.md 第二章「Phase 1」直接施工（当前基准分支 dev）。
+先读 docs/ARCHITECTURE-DECISIONS.md、src/browser/profile-owner.ts、src/workers/browser-worker-entry.ts、src/app/browser-service.ts、src/contracts/browser-worker.ts。
+仅实现 Phase 1（新增 launch-options.ts、resource-filter.ts、page-reclaimer.ts、tests/unit/browser-resource-trim.test.ts，并做最小接线；严禁撑大 browser-service.ts 与 browser-worker-entry.ts 超出预算，单文件 <= 800 行，严禁顺手重构无关代码或修改测试断言，严禁执行 pnpm desktop:build）。
+PowerShell 5.1 请勿用 &&，验证用 .\node_modules\.bin\tsc.cmd、.\node_modules\.bin\vitest.cmd、pnpm build 链脚本及 node scripts/check-source-size.mjs；完成后走三轮收敛审查并仅暂存 Phase 1 文件做本地 git commit（保留工作区其他未提交修改）。
 ```
 
-- **实施约束备忘**：单文件严格 `<= 800` 物理行；未获用户明确要求不运行 `pnpm desktop:build`；严禁顺手重构无关文件或修改测试断言。
+### 开工手令 B：立即启动 Phase 2 施工
+
+```text
+请按 docs/RESOURCE-OPTIMIZATION-PLAN.md 第二章「Phase 2」直接施工（当前基准分支 dev，要求 Phase 1 已合入）。
+先读 docs/ARCHITECTURE-DECISIONS.md、src/storage/schema4-migration.ts、src/storage/account-ai-features.ts、src/app/account-controller.ts、src/app/web-account-runtime.ts、src/app/online-keeper.ts。
+仅实现 Phase 2（新增 resource-tier-store.ts、browser-slot-scheduler.ts、tests/integration/browser-slot-scheduler.test.ts，登记 lazyExtensionTables，并按行数预算做最小接线；严格落实 5 重休眠门禁、<= 3 号零变化与状态诚实标注，单文件 <= 800 行，严禁改动无关模块）。
+验证通过定向集成测试、schema4 迁移测试、check-source-size 与 check-privacy，完成三轮收敛审查后仅暂存 Phase 2 文件做本地 git commit。
+```
+
+### 开工手令 C：立即启动 Phase 3 施工
+
+```text
+请按 docs/RESOURCE-OPTIMIZATION-PLAN.md 第二章「Phase 3」直接施工（当前基准分支 dev，要求 Phase 2 已合入）。
+先读 src/contracts/ai-runtime.ts、src/storage/account-ai-features.ts、src/knowledge/service.ts、src/knowledge/embedding-engine.ts、src/observability/browser-metrics.ts、src/app/diagnostics.ts。
+仅实现 Phase 3（在 account_ai_features 增加向后兼容 retrievalPolicy 默认 FTS5_ONLY 并锁死本地 ONNX 默认不加载；新增旁路多树聚合 src/observability/fleet-browser-resources.ts 解决 browser-metrics.ts:48 多树 PROCESS_AMBIGUOUS，禁止破坏原单树函数及既有单测；禁止改动已达 799 行的 src/app/service.ts，接线放 diagnostics.ts）。
+验证通过 tests/unit/retrieval-policy-and-resource-rollup.test.ts、tsc、check-source-size 与 check-privacy，完成三轮收敛审查后仅暂存 Phase 3 文件做本地 git commit。
+```
