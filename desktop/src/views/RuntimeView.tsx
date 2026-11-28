@@ -1,9 +1,10 @@
 import { useState, type Dispatch, type SetStateAction } from 'react';
 import type * as React from 'react';
-import { ShieldAlertIcon, ShieldCheckIcon } from 'lucide-react';
+import { DownloadIcon, ShieldAlertIcon, ShieldCheckIcon } from 'lucide-react';
 import { DiagnosticsPanel } from '@/DiagnosticsPanel';
 import { SecurityRuntimeDetails } from '@/SecurityRuntimeDetails';
 import { PageHeader } from '@/components/PageHeader';
+import { PLATFORM_META, PlatformMedallion, normalizePlatformId } from '@/components/PlatformBadge';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -22,7 +23,7 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { Tabs, TabsList, TabsPanel, TabsTab } from '@/components/ui/tabs';
-import { capabilityNames, reasons, type Status } from '@/api';
+import { capabilityNames, reasons, type AccountSummary, type Status } from '@/api';
 import { browserState, time } from '@/presentation';
 import type { AuditRow } from '@/useWorkbenchRefresh';
 
@@ -35,6 +36,7 @@ export interface RuntimeViewProps {
   setAuditPage: Dispatch<SetStateAction<number>>;
   tab?: RuntimeTabId;
   onTabChange?: (tab: RuntimeTabId) => void;
+  accounts?: AccountSummary[];
 }
 
 const AUDIT_EVENT_LABELS: Record<string, string> = {
@@ -84,6 +86,7 @@ export function RuntimeView({
   setAuditPage,
   tab: controlledTab,
   onTabChange,
+  accounts = [],
 }: RuntimeViewProps): React.ReactElement {
   const [internalTab, setInternalTab] = useState<RuntimeTabId>('diagnostics');
   const tab = controlledTab ?? internalTab;
@@ -94,11 +97,45 @@ export function RuntimeView({
   const holds = status.securityHolds ?? [];
   const unresolvedSends = status.automation?.unresolvedSends ?? [];
 
+  function exportAuditCsv() {
+    if (!audit.length || typeof URL === 'undefined' || typeof Blob === 'undefined') return;
+    const esc = (v: string) => `"${v.replace(/"/g, '""')}"`;
+    const rows = [
+      '时间,事件类型,关联对象,详情摘要',
+      ...audit.map(row =>
+        [
+          esc(time(row.time)),
+          esc(`${auditEventLabel(row.event_type)} (${row.event_type})`),
+          esc(row.entity_id),
+          esc(row.detail_redacted ?? ''),
+        ].join(','),
+      ),
+    ].join('\r\n');
+    const blob = new Blob([`\uFEFF${rows}`], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `inbora-audit-${new Date().toISOString().slice(0, 10)}.csv`;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   return (
     <div className="mx-auto max-w-[1220px] space-y-5 px-6 py-5">
       <PageHeader
         title="调度与审计"
         description="运维观测与管理员排障视图：查看本地运行诊断、后台浏览器资源、通道安全核验与只读脱敏操作审计账本"
+        actions={
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={audit.length === 0}
+            onClick={exportAuditCsv}
+          >
+            <DownloadIcon />
+            导出脱敏记录
+          </Button>
+        }
       />
 
       <Tabs
@@ -168,6 +205,80 @@ export function RuntimeView({
                   </div>
                 </div>
               </div>
+            </Card>
+          </CardFrame>
+
+          <CardFrame>
+            <CardFrameHeader>
+              <CardFrameTitle>进程隔离与通道形态拓扑</CardFrameTitle>
+              <CardFrameDescription>
+                按账号与平台形态隔离运行载体；单数据库与发送引擎串行保障跨通道安全边界
+              </CardFrameDescription>
+            </CardFrameHeader>
+            <Card className="overflow-hidden">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>账号 / 通道载体</TableHead>
+                    <TableHead>接入平台</TableHead>
+                    <TableHead>运行形态</TableHead>
+                    <TableHead>隔离工作区</TableHead>
+                    <TableHead className="text-right">当前状态</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {accounts.map(acc => {
+                    const pid = normalizePlatformId(acc.platform);
+                    const meta = PLATFORM_META[pid];
+                    return (
+                      <TableRow key={acc.accountRef}>
+                        <TableCell className="font-medium text-foreground">
+                          {acc.displayLabel}
+                        </TableCell>
+                        <TableCell>
+                          <span className="inline-flex items-center gap-1.5 text-xs">
+                            <PlatformMedallion platform={acc.platform} size="xs" />
+                            <span>{meta.name}</span>
+                          </span>
+                        </TableCell>
+                        <TableCell className="text-xs text-muted-foreground">
+                          {meta.runtimeLabel}
+                        </TableCell>
+                        <TableCell className="font-mono text-[11px] text-muted-foreground">
+                          {acc.profileRef}
+                        </TableCell>
+                        <TableCell className="text-right">
+                          <Badge variant={acc.status === 'ACTIVE' ? 'success' : 'secondary'} size="sm">
+                            {acc.status === 'ACTIVE' ? '运行中' : acc.status}
+                          </Badge>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                  <TableRow>
+                    <TableCell className="font-medium text-foreground">
+                      个人微信协同通道
+                    </TableCell>
+                    <TableCell>
+                      <span className="inline-flex items-center gap-1.5 text-xs">
+                        <PlatformMedallion platform="wechat_personal" size="xs" />
+                        <span>个人微信</span>
+                      </span>
+                    </TableCell>
+                    <TableCell className="text-xs text-muted-foreground">
+                      前台受限通道
+                    </TableCell>
+                    <TableCell className="font-mono text-[11px] text-muted-foreground">
+                      按需独立隔离
+                    </TableCell>
+                    <TableCell className="text-right">
+                      <Badge variant="outline" size="sm">
+                        未启用 · 待接入
+                      </Badge>
+                    </TableCell>
+                  </TableRow>
+                </TableBody>
+              </Table>
             </Card>
           </CardFrame>
 

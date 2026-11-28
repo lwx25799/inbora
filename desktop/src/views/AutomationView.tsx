@@ -5,6 +5,7 @@ import { AutomationSettings } from '@/AutomationSettings';
 import { ReplyPipelineSettings } from '@/ReplyPipelineSettings';
 import { SettingsDialog } from '@/SettingsDialog';
 import { AutoReplySwitch } from '@/components/AutoReplySwitch';
+import { AutomationRuleSimulator } from '@/components/AutomationRuleSimulator';
 import { PageHeader } from '@/components/PageHeader';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -51,6 +52,7 @@ export function AutomationView({
   pendingAutoReply,
 }: AutomationViewProps): React.ReactElement {
   const [promptsOpen, setPromptsOpen] = useState(false);
+  const [sectionTab, setSectionTab] = useState<'all' | 'policy' | 'pipeline'>('all');
   const {
     prompts,
     promptBusy,
@@ -250,22 +252,60 @@ export function AutomationView({
         </div>
       </SettingsDialog>
 
-      {/* Row 2: Full Automation Settings Panel */}
+      {/* Row 2: Full Automation Settings Panel + Offline Rule Simulator */}
       {status.automation ? (
-        <>
-          <AutomationSettings
-            status={status}
-            busy={busy}
-            error={error}
-            notice={notice}
-            act={act}
-            update={update}
-          />
-          <ReplyPipelineSettings
-            accountId={status.account?.id ?? null}
-            disabled={!!busy}
-          />
-        </>
+        <div className="space-y-4">
+          <div className="inline-flex rounded-lg bg-muted p-0.5">
+            {(
+              [
+                { id: 'all', label: '全部规则' },
+                { id: 'policy', label: '策略与额度' },
+                { id: 'pipeline', label: '回复流水线' },
+              ] as const
+            ).map(item => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setSectionTab(item.id)}
+                className={`inline-flex h-7 cursor-pointer items-center rounded-md px-3 text-xs font-medium transition-colors ${
+                  sectionTab === item.id
+                    ? 'bg-card text-foreground shadow-xs/5'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(0,1fr)_340px]">
+            <div className="min-w-0 space-y-5">
+              {sectionTab !== 'pipeline' && (
+                <AutomationSettings
+                  status={status}
+                  busy={busy}
+                  error={error}
+                  notice={notice}
+                  act={act}
+                  update={update}
+                />
+              )}
+              {sectionTab !== 'policy' && (
+                <ReplyPipelineSettings
+                  accountId={status.account?.id ?? null}
+                  disabled={!!busy}
+                />
+              )}
+            </div>
+            <AutomationRuleSimulator
+              enabled={status.mode === 'LIMITED_AUTO' || status.mode === 'AI_ASSISTED'}
+              mode={status.mode}
+              emergencyStopped={Boolean(status.automation.emergencyStopped)}
+              excludeWords={status.automation.replyPolicy?.scope.excludesAny ?? []}
+              rulesText={promptsState.prompts.rules}
+            />
+          </div>
+        </div>
       ) : (
         <Card className="p-6 text-center text-xs text-muted-foreground">
           当前内核尚未初始化自动化状态，请确认连接运行目录后重试。

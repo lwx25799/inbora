@@ -234,6 +234,26 @@ export function KnowledgeTrial({ overview, busy, perform }: KnowledgePanelProps)
           </details>
         )}
 
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] text-muted-foreground">快捷情景试跑：</span>
+            {[
+              { label: '发货时效咨询', text: '请问今天下单大概几天能发货？发什么快递？' },
+              { label: '退换售后指引', text: '收到商品发现尺码不合适，支持七天无理由退换吗？' },
+              { label: '材质与保养', text: '这个材质平时可以水洗吗，会不会缩水掉色？' },
+              { label: '优惠活动询问', text: '最近店里满减和优惠券可以一起用吗？' },
+            ].map(preset => (
+              <button
+                key={preset.label}
+                type="button"
+                disabled={busy}
+                onClick={() => setMessage(preset.text)}
+                className="inline-flex h-6.5 cursor-pointer items-center rounded-md border border-border/80 bg-muted/45 px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-50"
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
         <label className={labelCls}>
           模拟来信
           <textarea
@@ -265,6 +285,7 @@ export function KnowledgeTrial({ overview, busy, perform }: KnowledgePanelProps)
           />
           我同意将这条模拟来信、所选人格及必要知识和样本片段发送给当前模型，并计入已有模型额度。
         </label>
+        </div>
 
         <div className={`${submitWrapCls} flex flex-wrap items-center gap-3`}>
           <button

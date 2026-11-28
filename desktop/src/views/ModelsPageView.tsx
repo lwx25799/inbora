@@ -12,7 +12,9 @@ import type { PublicModelState } from '../../../src/contracts/model-providers.js
 import { AiRuntimeFeaturesPanel } from '@/AiRuntimeFeaturesPanel';
 import { ModelProviderSettings } from '@/ModelProviderSettings';
 import { ModelSlotPanel } from '@/ModelSlotPanel';
+import { ModelLatencyChart } from '@/components/RichVisuals';
 import { PageHeader } from '@/components/PageHeader';
+import { Card } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { modelPresetNames, type Status } from '@/api';
 
@@ -164,6 +166,66 @@ export function ModelsPageView({
           </p>
         </div>
       </div>
+
+      {/* Row 1.5: Connection Latency Benchmark & Routing Matrix */}
+      {status.modelProvidersSupported &&
+        status.modelProvidersAvailable === true &&
+        providerState && (
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            <Card className="p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-foreground">
+                  已配置连接测速延迟对比
+                </span>
+                <Badge variant="outline" size="sm">
+                  按最近一次测速结果
+                </Badge>
+              </div>
+              <ModelLatencyChart
+                items={connections.map(conn => {
+                  const testRes = conn.applied?.testResult ?? conn.draft?.testResult;
+                  const tested =
+                    testRes?.status === 'SUCCEEDED' && typeof testRes.elapsedMs === 'number';
+                  return {
+                    id: conn.id,
+                    name: conn.name,
+                    ms: tested ? testRes.elapsedMs ?? 0 : 0,
+                    active: selection?.connectionId === conn.id,
+                    tested,
+                  };
+                })}
+              />
+            </Card>
+            <Card className="p-4 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-foreground">
+                  场景协同路由分工概览
+                </span>
+                <Badge variant="secondary" size="sm">
+                  失败不自动重试
+                </Badge>
+              </div>
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <div className="rounded-lg border border-border/75 bg-background px-3 py-2">
+                  <div className="font-semibold text-foreground">主对话（必填）</div>
+                  <div className="mt-0.5 text-[11px] text-muted-foreground">日常回复拟稿、人格分析与沙盒试聊</div>
+                </div>
+                <div className="rounded-lg border border-border/75 bg-background px-3 py-2">
+                  <div className="font-semibold text-foreground">客户看图（可选）</div>
+                  <div className="mt-0.5 text-[11px] text-muted-foreground">仅在账号开启识图开关时处理来信图片</div>
+                </div>
+                <div className="rounded-lg border border-border/75 bg-background px-3 py-2">
+                  <div className="font-semibold text-foreground">轻量归纳（可选）</div>
+                  <div className="mt-0.5 text-[11px] text-muted-foreground">FAQ 候选项提炼、检索词扩写与摘要</div>
+                </div>
+                <div className="rounded-lg border border-border/75 bg-background px-3 py-2">
+                  <div className="font-semibold text-foreground">本机向量（可选）</div>
+                  <div className="mt-0.5 text-[11px] text-muted-foreground">语义召回重排，未就绪时自动降级词级检索</div>
+                </div>
+              </div>
+            </Card>
+          </div>
+        )}
 
       {/* Row 2: Full Interactive Model Provider Settings */}
       <ModelProviderSettings

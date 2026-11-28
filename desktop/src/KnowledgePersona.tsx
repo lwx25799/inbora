@@ -1,5 +1,8 @@
 import { useState } from 'react';
 import type { PersonaVersion } from '../../src/contracts/knowledge.js';
+import { StyleRadarBars } from './components/DataWidgets';
+import { PersonaRadarSvg } from './components/RichVisuals';
+import { Badge } from './components/ui/badge';
 import { formatDate, type KnowledgePanelProps } from './knowledge-client';
 
 const personaNames: Record<PersonaVersion['state'], string> = {
@@ -63,6 +66,17 @@ export function KnowledgePersona({ overview, busy, perform }: KnowledgePanelProp
   const unfinished = overview.learningTasks.filter(
     task => task.state === 'RUNNING' || task.state === 'FAILED',
   );
+
+  const accepted = overview.totals.accepted;
+  const charLen = active?.text.trim().length ?? 0;
+  const hasPersonaStats = Boolean(active) && accepted > 0;
+  const radarAxes = [
+    { label: '样本覆盖', value: hasPersonaStats ? Math.min(100, Math.round((accepted / 20) * 100)) : 0, baseline: 60 },
+    { label: '表达完整度', value: charLen > 0 ? Math.min(100, Math.round((charLen / 400) * 100)) : 0, baseline: 65 },
+    { label: '知识协同', value: overview.totals.knowledge > 0 ? Math.min(100, Math.round((overview.totals.knowledge / 15) * 100)) : 0, baseline: 55 },
+    { label: '版本沉淀', value: overview.personas.length > 0 ? Math.min(100, overview.personas.length * 25) : 0, baseline: 50 },
+    { label: '检验集覆', value: overview.totals.holdout > 0 ? Math.min(100, overview.totals.holdout * 20) : 0, baseline: 40 },
+  ];
 
   return (
     <div className="knowledge-persona flex flex-col gap-4">
@@ -243,56 +257,80 @@ export function KnowledgePersona({ overview, busy, perform }: KnowledgePanelProp
         </form>
       </div>
 
-      <details className="knowledge-history rounded-xl border border-border/80 bg-muted/30 px-4 py-3 text-[13px]">
-        <summary className="cursor-pointer font-medium text-[13px] text-foreground select-none">
-          人格版本记录 · {overview.personas.length} 个
-        </summary>
-        <div className="mt-3 flex flex-col gap-2.5">
-          {overview.personas.length === 0 ? (
-            <p className={hintCls}>还没有保存过人格版本。</p>
-          ) : (
-            overview.personas.map(persona => (
-              <article
-                key={persona.id}
-                className="knowledge-entry flex flex-col gap-2 rounded-lg border border-border/75 bg-card p-3.5"
-              >
-                <div className="knowledge-entry-heading flex flex-wrap items-center justify-between gap-2">
-                  <h4 className="font-medium text-xs text-foreground tabular-nums">
-                    {formatDate(persona.createdAt)}
-                  </h4>
-                  <span className="knowledge-state rounded-sm bg-secondary px-2 py-0.5 text-[11px] font-medium text-secondary-foreground">
-                    {personaNames[persona.state]}
-                  </span>
-                </div>
-                <p className="knowledge-excerpt text-xs leading-relaxed text-foreground">
-                  {persona.text.slice(0, 240)}
-                </p>
-                <p className={`${hintCls} tabular-nums`}>关联样本 {persona.sampleIds.length} 组</p>
-                <div className="row flex flex-wrap items-center gap-2">
-                  <button
-                    className={btnOutlineCls}
-                    disabled={busy}
-                    onClick={() => load(persona)}
-                  >
-                    查看并编辑
-                  </button>
-                  {persona.state === 'ARCHIVED' && (
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1fr)_280px]">
+        <details className="knowledge-history rounded-xl border border-border/80 bg-muted/30 px-4 py-3 text-[13px]">
+          <summary className="cursor-pointer font-medium text-[13px] text-foreground select-none">
+            人格版本记录 · {overview.personas.length} 个
+          </summary>
+          <div className="mt-3 flex flex-col gap-2.5">
+            {overview.personas.length === 0 ? (
+              <p className={hintCls}>还没有保存过人格版本。</p>
+            ) : (
+              overview.personas.map(persona => (
+                <article
+                  key={persona.id}
+                  className="knowledge-entry flex flex-col gap-2 rounded-lg border border-border/75 bg-card p-3.5"
+                >
+                  <div className="knowledge-entry-heading flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="font-medium text-xs text-foreground tabular-nums">
+                      {formatDate(persona.createdAt)}
+                    </h4>
+                    <span className="knowledge-state rounded-sm bg-secondary px-2 py-0.5 text-[11px] font-medium text-secondary-foreground">
+                      {personaNames[persona.state]}
+                    </span>
+                  </div>
+                  <p className="knowledge-excerpt text-xs leading-relaxed text-foreground">
+                    {persona.text.slice(0, 240)}
+                  </p>
+                  <p className={`${hintCls} tabular-nums`}>关联样本 {persona.sampleIds.length} 组</p>
+                  <div className="row flex flex-wrap items-center gap-2">
                     <button
                       className={btnOutlineCls}
                       disabled={busy}
-                      onClick={() =>
-                        void perform('回退回复人格', { action: 'publishPersona', id: persona.id })
-                      }
+                      onClick={() => load(persona)}
                     >
-                      恢复此版本
+                      查看并编辑
                     </button>
-                  )}
-                </div>
-              </article>
-            ))
+                    {persona.state === 'ARCHIVED' && (
+                      <button
+                        className={btnOutlineCls}
+                        disabled={busy}
+                        onClick={() =>
+                          void perform('回退回复人格', { action: 'publishPersona', id: persona.id })
+                        }
+                      >
+                        恢复此版本
+                      </button>
+                    )}
+                  </div>
+                </article>
+              ))
+            )}
+          </div>
+        </details>
+
+        <div className="flex flex-col gap-3 rounded-xl border border-border/80 bg-background p-4">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-foreground">人格特征与覆盖评估</span>
+            <Badge variant="outline" size="sm">
+              {hasPersonaStats ? '真实统计' : '待接入评估'}
+            </Badge>
+          </div>
+          <PersonaRadarSvg axes={radarAxes} />
+          <StyleRadarBars
+            metrics={radarAxes.slice(0, 4).map(a => ({
+              label: a.label,
+              value: a.value,
+              note: hasPersonaStats ? `${a.value}%` : '待接入',
+            }))}
+          />
+          {!hasPersonaStats && (
+            <p className="text-[11px] leading-relaxed text-muted-foreground">
+              自动语义风格评分待接入；当前雷达仅反映已发布人格字数、已采纳样本数与知识条目的真实覆盖度。
+            </p>
           )}
         </div>
-      </details>
+      </div>
     </div>
   );
 }
