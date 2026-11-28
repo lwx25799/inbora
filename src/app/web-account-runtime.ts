@@ -96,6 +96,7 @@ export class WebAccountRuntime {
   private stopAbort = new AbortController();
   private modelController?: { primary: ModelProviderController; scoped: ModelProviderController };
   private session?: { parentId: string; token: string; expiresAt: number };
+  private slotStatus: (() => { hibernating: boolean; nextPollAt: number | null } | null) | undefined;
   private closing = false;
   private inboxRevision = 0;
   private readonly runtimeRoot: string;
@@ -175,6 +176,18 @@ export class WebAccountRuntime {
 
   isIdle(): boolean {
     return this.pending.size === 0 && this.connector.isIdle();
+  }
+
+  setSlotStatusProvider(fn: typeof this.slotStatus): void { this.slotStatus = fn; }
+
+  slotContext() {
+    return {
+      accountId: this.store.accountId, platformId: this.platformId, connector: this.connector,
+      store: this.store, automation: this.automation, isIdle: () => this.isIdle(),
+      hasOpenDialog: () => this.dialogs.size > 0, isClosing: () => this.closing,
+      runObserve: (source: 'works' | 'dm', signal: AbortSignal) =>
+        this.track(this.connector.observe(this.store, source, signal).then(() => { this.updated('inbox_updated'); })),
+    };
   }
 
   async isCalibrated(): Promise<boolean> {
@@ -301,17 +314,20 @@ export class WebAccountRuntime {
 
   private async status(token: string) {
     const state = this.modelState();
+    const base = this.queries.status(token, {
+      ...state,
+      modelUnavailable: state.modelUnavailable ?? null,
+      keyStored: false,
+      keyStorageError: null,
+      automation: this.automation,
+      collector: undefined,
+      inboxRevision: this.inboxRevision,
+      sync: this.sync.snapshot(),
+    });
+    const slot = this.slotStatus?.();
     return {
-      ...this.queries.status(token, {
-        ...state,
-        modelUnavailable: state.modelUnavailable ?? null,
-        keyStored: false,
-        keyStorageError: null,
-        automation: this.automation,
-        collector: undefined,
-        inboxRevision: this.inboxRevision,
-        sync: this.sync.snapshot(),
-      }),
+      ...base,
+      ...(slot ? { browser: { ...base.browser, hibernating: slot.hibernating, nextPollAt: slot.nextPollAt } } : {}),
       schema: 4,
       calibrated: await this.isCalibrated(),
       manualRecovery: this.connector.manualRecoveryStatus(),
