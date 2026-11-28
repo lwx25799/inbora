@@ -9,6 +9,7 @@ import type {
 } from "../../../src/contracts/analytics.js";
 import { platformNames, requestForAccount } from "@/api";
 import { PageHeader } from "@/components/PageHeader";
+import { PlatformMedallion } from "@/components/PlatformBadge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -706,7 +707,10 @@ export function AnalyticsView({
                       return (
                         <TableRow key={row.accountId}>
                           <TableCell className="font-medium text-foreground">
-                            {row.displayLabel || `账号 ${index + 1}`}
+                            <div className="flex items-center gap-2.5">
+                              <PlatformMedallion platform={row.platform} size="sm" />
+                              <span>{row.displayLabel || `账号 ${index + 1}`}</span>
+                            </div>
                           </TableCell>
                           <TableCell className="text-muted-foreground">
                             {allowlistedPlatformLabel(row.platform)}
