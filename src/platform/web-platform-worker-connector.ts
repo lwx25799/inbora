@@ -3,10 +3,10 @@ import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { AccountActor } from '../browser/account-actor.js';
 import { createWorkerDispatchLedger, readAccountHolds } from '../app/isolated-douyin-connector.js';
-import { requireCalibratedWebReplyMapping } from '../config/web-platform-mapping.js';
+import { WEB_PLATFORM_LOGIN_URLS, requireCalibratedWebReplyMapping } from '../config/web-platform-mapping.js';
 import type { AccountId, WebBrowserPlatformId } from '../contracts/account.js';
 import type { BrowserMode } from '../contracts/browser-resources.js';
-import type { WorkerSendBinding } from '../contracts/browser-worker.js';
+import type { WorkerResourcePolicy, WorkerSendBinding } from '../contracts/browser-worker.js';
 import type { ManualRecoveryCommand, ManualRecoveryResult } from '../contracts/manual-recovery.js';
 import {
   Blocked,
@@ -46,7 +46,7 @@ import type {
 
 export const webPlatformCapabilities: PlatformCapabilities = Object.freeze({
   channels: Object.freeze(['COMMENT_NOTIFICATION', 'DIRECT_MESSAGE'] as const),
-  loginRecovery: false,
+  loginRecovery: true,
   manualSecurityRecovery: true,
   preview: false,
   readback: true,
@@ -132,6 +132,7 @@ export interface WebPlatformWorkerConnectorOptions {
   readonly entryScript?: string;
   readonly allowFixture?: boolean;
   readonly firstRunAt?: number;
+  readonly resourcePolicy?: WorkerResourcePolicy;
 }
 
 /** Isolated browser worker PlatformConnector for 小红书 & B 站. */
@@ -140,7 +141,6 @@ export class WebPlatformWorkerConnector implements PlatformConnector {
   readonly root: string;
   readonly capabilities: PlatformCapabilities = webPlatformCapabilities;
   readonly actor = new AccountActor();
-  readonly loginRecovery = false;
   onManualRecoveryClosed = () => {};
 
   private readonly store: EventStore;
@@ -149,9 +149,12 @@ export class WebPlatformWorkerConnector implements PlatformConnector {
   private readonly mode: WorkerMode;
   private readonly allowFixture: boolean;
   private readonly firstRunAt: number | undefined;
+  private readonly resourcePolicy: WorkerResourcePolicy | undefined;
   private workerState: WorkerStatus | undefined;
   private opening: Promise<void> | undefined;
   private closing = false;
+  private recoveringLogin = false;
+  private activeBrowserMode: BrowserMode = 'headless';
   private readonly identities = new Map<Channel, CapabilityIdentity>();
   private activeSend: { intentId: string; validate: () => void } | undefined;
   private recovery?: { id: string; token: string; ownId: string; snapshot: HeldChannel };
@@ -164,6 +167,7 @@ export class WebPlatformWorkerConnector implements PlatformConnector {
     this.mode = options.mode ?? 'browser';
     this.allowFixture = options.allowFixture ?? false;
     this.firstRunAt = options.firstRunAt;
+    this.resourcePolicy = options.resourcePolicy;
     requireSafe(options.accountId === options.store.accountId, 'ACCOUNT_CHANGED');
     this.host = new BrowserWorkerHost({
       profileDir: options.profileDir,
@@ -185,13 +189,24 @@ export class WebPlatformWorkerConnector implements PlatformConnector {
     return this.host.ownerEpoch;
   }
 
+  get loginRecovery(): boolean {
+    return this.recoveringLogin;
+  }
+
   status() {
     const open = this.resourceIdentity().open;
-    const state = !open ? 'CLOSED' : this.identities.size > 0 ? 'OPEN' : 'OPEN_UNVERIFIED';
+    const state = !open
+      ? 'CLOSED'
+      : this.recoveringLogin || this.activeBrowserMode === 'headed'
+        ? 'OPEN_UNVERIFIED'
+        : this.identities.size > 0
+          ? 'OPEN'
+          : 'OPEN_UNVERIFIED';
     return {
       state,
-      mode: 'headless' as const,
+      mode: open ? this.activeBrowserMode : ('headless' as const),
       version: this.host.pid ? this.workerState?.version ?? null : null,
+      ...(this.recoveringLogin ? { loginRecovery: true } : {}),
     };
   }
 
@@ -211,9 +226,29 @@ export class WebPlatformWorkerConnector implements PlatformConnector {
     return {
       open,
       epoch: this.ownerEpoch,
-      mode: 'headless' as const,
+      mode: open ? this.activeBrowserMode : ('headless' as const),
       pageCount: open ? this.workerState?.pageCount ?? 0 : 0,
     };
+  }
+
+  async syncWorkerStatus(): Promise<void> {
+    if (!this.host.pid || this.closing || this.opening) return;
+    try {
+      const live = await this.host.status();
+      this.workerState = live;
+      if (live.state === 'OPEN') {
+        this.activeBrowserMode = live.browserMode ?? this.activeBrowserMode;
+      } else {
+        this.activeBrowserMode = 'headless';
+        this.recoveringLogin = false;
+        this.identities.clear();
+      }
+    } catch {
+      this.workerState = undefined;
+      this.activeBrowserMode = 'headless';
+      this.recoveringLogin = false;
+      this.identities.clear();
+    }
   }
 
   isIdle(): boolean {
@@ -270,8 +305,33 @@ export class WebPlatformWorkerConnector implements PlatformConnector {
   }
 
   async verifyManualCheck(): Promise<never> { throw new Blocked('WORKER_MANUAL_RECOVERY_UNAVAILABLE'); }
-  async beginLoginRecovery(): Promise<never> { throw new Blocked('WORKER_MANUAL_RECOVERY_UNAVAILABLE'); }
-  async finishLoginRecovery(): Promise<boolean> { return false; }
+
+  async beginLoginRecovery(_autoFinish = true, signal?: AbortSignal, check?: () => void): Promise<void> {
+    requireSafe(!this.manualRecoveryActive, 'MANUAL_RECOVERY_IN_PROGRESS');
+    requireSafe(!this.closing, 'BROWSER_CLOSED');
+    check?.();
+    signal?.throwIfAborted();
+    if (this.resourceIdentity().open || this.opening) await this.close();
+    check?.();
+    signal?.throwIfAborted();
+    this.recoveringLogin = true;
+    try {
+      await this.open('headed', signal);
+    } catch (error) {
+      this.recoveringLogin = false;
+      this.activeBrowserMode = 'headless';
+      await this.close().catch(() => {});
+      throw error;
+    }
+  }
+
+  async finishLoginRecovery(): Promise<boolean> {
+    if (!this.recoveringLogin) return false;
+    this.recoveringLogin = false;
+    await this.close();
+    await this.open('headless');
+    return true;
+  }
   async completeLoginIfVerified(): Promise<boolean> { return false; }
   async openStoredMessage(): Promise<never> { throw new Blocked('WORKER_MANUAL_RECOVERY_UNAVAILABLE'); }
 
@@ -323,16 +383,34 @@ export class WebPlatformWorkerConnector implements PlatformConnector {
   prioritizeDisplayPreview(): boolean { return false; }
   async verifyExistingFollowup() { return { verified: false, evidenceId: 'worker-followup-unavailable' }; }
 
-  async open(mode: BrowserMode = 'headless', signal?: AbortSignal): Promise<void> {
-    requireSafe(mode === 'headless', 'WORKER_MANUAL_RECOVERY_UNAVAILABLE');
+  async open(mode: BrowserMode = 'headless', signal?: AbortSignal, entry?: string, resourcePolicy?: WorkerResourcePolicy): Promise<void> {
+    requireSafe(mode === 'headless' || this.recoveringLogin, 'WORKER_MANUAL_RECOVERY_UNAVAILABLE');
+    requireSafe(mode === 'headed' || !this.recoveringLogin, 'LOGIN_RECOVERY_IN_PROGRESS');
     requireSafe(!this.closing, 'BROWSER_CLOSED');
+    const effectivePolicy = resourcePolicy ?? this.resourcePolicy;
     signal?.throwIfAborted();
-    if (this.resourceIdentity().open) return;
+    if (this.opening) {
+      await this.opening;
+      signal?.throwIfAborted();
+      requireSafe(!this.closing, 'BROWSER_CLOSED');
+    }
+    if (this.resourceIdentity().open) {
+      if (this.activeBrowserMode === mode) return;
+      await this.close();
+      signal?.throwIfAborted();
+      requireSafe(!this.closing, 'BROWSER_CLOSED');
+    }
     this.opening ??= (async () => {
       this.identities.clear();
       await mkdir(this.profileDir, { recursive: true });
       await this.host.start();
-      this.workerState = await this.host.open();
+      const openOptions = mode === 'headed'
+        ? { mode: 'headed' as const, entryUrl: entry ?? WEB_PLATFORM_LOGIN_URLS[this.platformId] }
+        : effectivePolicy
+          ? { mode: 'headless' as const, resourcePolicy: effectivePolicy }
+          : undefined;
+      this.workerState = await this.host.open(openOptions);
+      this.activeBrowserMode = this.workerState.browserMode ?? mode;
     })().finally(() => { this.opening = undefined; });
     await this.opening;
     signal?.throwIfAborted();
@@ -349,15 +427,22 @@ export class WebPlatformWorkerConnector implements PlatformConnector {
     } finally {
       this.workerState = undefined;
       this.identities.clear();
+      this.activeBrowserMode = 'headless';
+      this.recoveringLogin = false;
       this.closing = false;
     }
   }
 
   identity(channel: Channel): CapabilityIdentity | null {
-    return this.resourceIdentity().open ? this.identities.get(channel) ?? null : null;
+    return this.recoveringLogin || this.activeBrowserMode !== 'headless'
+      ? null
+      : this.resourceIdentity().open
+        ? this.identities.get(channel) ?? null
+        : null;
   }
 
   async refreshIdentity(channel: Channel): Promise<CapabilityIdentity | null> {
+    if (this.recoveringLogin || this.activeBrowserMode !== 'headless') return null;
     if (!this.resourceIdentity().open) return null;
     this.identities.delete(channel);
     const identity = await this.invoke(channel, () => this.host.identity(channel, this.store.accountOwnId() || undefined));

@@ -7,6 +7,7 @@ import {
   workerPlatformIdSchema,
   type WorkerCommand,
   type WorkerPlatformId,
+  type WorkerResourcePolicy,
   type WorkerSendBinding,
   type WorkerTarget,
 } from '../contracts/browser-worker.js';
@@ -19,6 +20,7 @@ import {
 } from './worker-protocol.js';
 
 const requestTimeoutMs = 15_000;
+const openRequestTimeoutMs = 25_000;
 const exitTimeoutMs = 5_000;
 const unconfirmedTrees = new Set<string>();
 const startupErrors = new Set([
@@ -127,10 +129,16 @@ export class BrowserWorkerHost {
   }
 
   status(): Promise<WorkerStatus> { return this.call({ action: 'status' }); }
-  async open(): Promise<WorkerStatus> {
+  async open(options?: { mode?: 'headless' | 'headed'; entryUrl?: string; resourcePolicy?: WorkerResourcePolicy }): Promise<WorkerStatus> {
     const worker = this.activeWorker();
     worker.mayOwnBrowser ||= this.mode === 'browser';
-    return this.request(worker, { action: 'open' }) as Promise<WorkerStatus>;
+    const command: Extract<WorkerCommand, { action: 'open' }> = {
+      action: 'open',
+      ...(options?.mode ? { mode: options.mode } : {}),
+      ...(options?.entryUrl ? { entryUrl: options.entryUrl } : {}),
+      ...(options?.resourcePolicy ? { resourcePolicy: options.resourcePolicy } : {}),
+    };
+    return this.request(worker, command, undefined, openRequestTimeoutMs) as Promise<WorkerStatus>;
   }
   async closeBrowser(): Promise<WorkerStatus> {
     const worker = this.activeWorker();
@@ -334,12 +342,17 @@ export class BrowserWorkerHost {
     });
   }
 
-  private request(worker: WorkerSession, command: WorkerCommand, beforeWrite?: () => void): Promise<unknown> {
+  private request(
+    worker: WorkerSession,
+    command: WorkerCommand,
+    beforeWrite?: () => void,
+    timeoutMs = requestTimeoutMs,
+  ): Promise<unknown> {
     const id = randomUUID();
     const { sessionId, ownerEpoch } = worker;
     const frame = encodeWorkerRequest({ id, sessionId, ownerEpoch, command });
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => this.abort(worker, new Blocked('WORKER_REQUEST_TIMEOUT')), requestTimeoutMs);
+      const timer = setTimeout(() => this.abort(worker, new Blocked('WORKER_REQUEST_TIMEOUT')), timeoutMs);
       const finish = () => { clearTimeout(timer); worker.pending.delete(id); };
       worker.pending.set(id, {
         resolve: result => {

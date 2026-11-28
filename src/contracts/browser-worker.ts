@@ -39,10 +39,21 @@ const target = z.object({
   handleId: z.uuid(), event: eventSchema, ownId: z.string().min(1),
 }).strict();
 
+export const WorkerResourcePolicySchema = z.object({
+  blockMediaAndFont: z.boolean(),
+  blockImages: z.boolean(),
+}).strict();
+export type WorkerResourcePolicy = z.infer<typeof WorkerResourcePolicySchema>;
+
 export const WorkerCommandSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('hello') }).strict(),
   z.object({ action: z.literal('status') }).strict(),
-  z.object({ action: z.literal('open') }).strict(),
+  z.object({
+    action: z.literal('open'),
+    mode: z.enum(['headless', 'headed']).optional(),
+    entryUrl: z.url().optional(),
+    resourcePolicy: WorkerResourcePolicySchema.optional(),
+  }).strict(),
   z.object({ action: z.literal('close') }).strict(),
   z.object({ action: z.literal('observe'), accountId: accountIdSchema.optional(),
     source: z.enum(['notifications', 'works', 'dm']).optional(), index: z.int().nonnegative().optional(),

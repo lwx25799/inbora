@@ -9,10 +9,13 @@ import { ObservedReader } from '../adapters/observed-reader.js';
 import { isSecurityFailure } from '../adapters/security-signal.js';
 import { WebPlatformReplyAdapter } from '../adapters/web-platform-adapter.js';
 import { WebPlatformReader } from '../adapters/web-platform-reader.js';
+import { buildPersistentLaunchOptions } from '../browser/launch-options.js';
 import { installMediaPauseGuard } from '../browser/media-pause.js';
 import { OwnerLock } from '../browser/owner-lock.js';
+import { closeTemporaryPage, hasNoUnsavedHumanInput, IdlePageReclaimer, inspectEmptyHumanInputDocument } from '../browser/page-reclaimer.js';
+import { clearPersistedServiceWorkers, DEFAULT_HEADLESS_RESOURCE_POLICY, handleHeadlessReadOnlyRoute, type HeadlessResourcePolicy } from '../browser/resource-filter.js';
 import { loadCommentReplyMapping, loadDmReplyMapping, loadMapping, loadObservationMapping } from '../config/runtime.js';
-import { loadWebPlatformObservationMapping, loadWebPlatformReplyMapping, requireCalibratedWebReplyMapping } from '../config/web-platform-mapping.js';
+import { isAllowedWorkerLoginUrl, loadWebPlatformObservationMapping, loadWebPlatformReplyMapping, requireCalibratedWebReplyMapping, WEB_PLATFORM_LOGIN_URLS } from '../config/web-platform-mapping.js';
 import { isWebBrowserPlatform } from '../contracts/account.js';
 import { Blocked, DEFAULT_ACCOUNT_ID, digest, eventBinding, isEligible, requireSafe, targetKey } from '../core/contracts.js';
 import { WorkerRequestEnvelopeSchema, workerPlatformIdSchema, type WorkerCommand, type WorkerPlatformId,
@@ -79,11 +82,17 @@ function configuration(): {
 
 class WorkerRuntime {
   private context: BrowserContext | undefined;
-  private pages: Record<Channel, Page> | undefined;
+  private pages: Partial<Record<Channel, Page>> | undefined;
   private observePages: Partial<Record<Channel, Page>> = {};
   private verifyPages: Partial<Record<Channel, Page>> = {};
   private readonly knownPages = new WeakSet<Page>();
   private syntheticOpen: boolean;
+  private browserMode: 'headless' | 'headed' = 'headless';
+  private resourcePolicy: HeadlessResourcePolicy = DEFAULT_HEADLESS_RESOURCE_POLICY;
+  private closing = false;
+  private readonly observeReclaimer = new IdlePageReclaimer(60_000,
+    async (_ch, page) => !this.prepared && !this.sendWindow && !this.closing && await hasNoUnsavedHumanInput(page) && !this.prepared && !this.sendWindow && !this.closing,
+    (ch, page) => { if (this.observePages[ch] === page) delete this.observePages[ch]; });
   private prepared: PreparedSend | undefined;
   private handle: TargetHandle | undefined;
   private lastDispatch: DispatchedSend | undefined;
@@ -113,73 +122,84 @@ class WorkerRuntime {
   private status(): WorkerStatus {
     const state = this.syntheticOpen || this.context ? 'OPEN' : 'CLOSED';
     return { ...this.hello, state, executedCount: this.executedCount,
+      ...(state === 'OPEN' ? { browserMode: this.browserMode } : {}),
       ...(this.context ? { version: this.browserVersion(), pageCount: this.context.pages().length } : {}) };
   }
 
   private get root(): string { return this.accountRoot ?? dirname(this.profileDir); }
   private browserVersion(): string { return this.context?.browser()?.version() ?? 'unknown'; }
 
-  private async open(): Promise<void> {
+  private async open(mode: 'headless' | 'headed' = 'headless', entryUrl?: string, resourcePolicy?: HeadlessResourcePolicy): Promise<void> {
+    if (entryUrl !== undefined) requireSafe(isAllowedWorkerLoginUrl(this.platformId, entryUrl), 'INVALID_ORIGIN');
+    requireSafe(!this.prepared && !this.sendWindow, 'WORKER_PREPARATION_IN_PROGRESS');
+    if ((this.syntheticOpen || this.context) && this.browserMode !== mode) await this.closeBrowser();
     if (this.hello.mode === 'synthetic') {
-      this.syntheticOpen = true;
-      return;
+      if (!this.syntheticOpen || resourcePolicy !== undefined) this.resourcePolicy = resourcePolicy ?? DEFAULT_HEADLESS_RESOURCE_POLICY;
+      this.syntheticOpen = true; this.browserMode = mode; return;
     }
-    if (this.context) return;
+    if (this.context) { if (resourcePolicy !== undefined) this.resourcePolicy = resourcePolicy; return; }
+    this.resourcePolicy = resourcePolicy ?? DEFAULT_HEADLESS_RESOURCE_POLICY;
     let context: BrowserContext | undefined;
     try {
       const { chromium } = await import('playwright');
-      context = await chromium.launchPersistentContext(this.profileDir, {
-        channel: 'msedge', headless: true, locale: 'zh-CN', args: ['--mute-audio'], timeout: 10_000, serviceWorkers: 'block',
-      });
+      context = await chromium.launchPersistentContext(this.profileDir, buildPersistentLaunchOptions(mode, { timeout: 10_000, serviceWorkers: 'block' }));
       const openedContext = context;
-      await context.route('**/*', route => this.guardRequest(openedContext, route));
-      context.setDefaultTimeout(5_000);
-      context.setDefaultNavigationTimeout(15_000);
+      if (mode === 'headless') await context.route('**/*', route => this.guardRequest(openedContext, route));
+      context.setDefaultTimeout(5_000); context.setDefaultNavigationTimeout(15_000);
       const notifications = context.pages()[0] ?? await context.newPage();
-      const dm = await context.newPage();
       this.knownPages.add(notifications);
-      this.knownPages.add(dm);
-      for (const extra of context.pages()) if (extra !== notifications && extra !== dm) await extra.close();
-      context.on('page', page => {
-        if (this.knownPages.has(page)) return;
-        void page.opener().then(opener => {
-          if (opener && !page.isClosed()) return page.close();
-        }).catch(() => {});
-      });
+      let dm: Page | undefined;
+      if (mode === 'headless') {
+        await clearPersistedServiceWorkers(context, notifications);
+        if (!isWebBrowserPlatform(this.platformId)) { dm = await context.newPage(); this.knownPages.add(dm); }
+        for (const extra of context.pages()) if (extra !== notifications && extra !== dm) await extra.close();
+        context.on('page', page => {
+          if (this.knownPages.has(page)) return;
+          void page.opener().then(opener => {
+            if (opener && !page.isClosed()) return page.close();
+          }).catch(() => {});
+        });
+      }
       this.context = context;
-      this.pages = { COMMENT_NOTIFICATION: notifications, DIRECT_MESSAGE: dm };
-      this.observePages = {};
-      this.verifyPages = {};
+      this.browserMode = mode;
+      this.pages = mode === 'headless' ? (dm ? { COMMENT_NOTIFICATION: notifications, DIRECT_MESSAGE: dm } : { COMMENT_NOTIFICATION: notifications }) : undefined;
+      this.observePages = {}; this.verifyPages = {};
       context.once('close', () => {
         if (this.context === context) {
-          this.sendWindow?.settled.resolve();
-          this.sendWindow = undefined;
-          this.context = undefined;
-          this.pages = undefined;
-          this.observePages = {};
-          this.verifyPages = {};
-          this.prepared = undefined;
-          this.handle = undefined;
-          this.lastDispatch = undefined;
+          this.observeReclaimer.cancel();
+          this.sendWindow?.settled.resolve(); this.sendWindow = undefined;
+          this.context = undefined; this.browserMode = 'headless'; this.resourcePolicy = DEFAULT_HEADLESS_RESOURCE_POLICY;
+          this.pages = undefined; this.observePages = {}; this.verifyPages = {};
+          this.prepared = undefined; this.handle = undefined; this.lastDispatch = undefined;
         }
       });
+      if (mode === 'headed') {
+        const targetUrl = entryUrl ?? (isWebBrowserPlatform(this.platformId) ? WEB_PLATFORM_LOGIN_URLS[this.platformId] : undefined);
+        if (targetUrl) await notifications.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 8_000 }).catch(() => {});
+      }
     } catch {
+      this.browserMode = 'headless';
+      this.resourcePolicy = DEFAULT_HEADLESS_RESOURCE_POLICY;
       await context?.close().catch(() => {});
       throw new Blocked('WORKER_BROWSER_OPEN_FAILED');
     }
   }
 
   async closeBrowser(): Promise<void> {
+    this.closing = true; this.observeReclaimer.cancel();
     this.syntheticOpen = false;
     try { await this.disposeTarget(this.handle?.target.handleId); }
     finally {
-      this.prepared = undefined;
-      this.lastDispatch = undefined;
-      await this.context?.close();
+      this.prepared = undefined; this.lastDispatch = undefined;
+      this.browserMode = 'headless'; this.resourcePolicy = DEFAULT_HEADLESS_RESOURCE_POLICY;
+      try { await this.context?.close(); } finally { this.closing = false; }
     }
   }
 
-  private requireOpen(): void { requireSafe(this.syntheticOpen || this.context, 'WORKER_BROWSER_CLOSED'); }
+  private requireHeadlessOpen(): void {
+    requireSafe(this.syntheticOpen || this.context, 'WORKER_BROWSER_CLOSED');
+    requireSafe(this.browserMode === 'headless', 'LOGIN_RECOVERY_IN_PROGRESS');
+  }
 
   private async pageFor(channel: Channel, entry: string, purpose: 'observe' | 'reply' | 'verify' = 'reply'): Promise<Page> {
     if (!isWebBrowserPlatform(this.platformId)) {
@@ -191,13 +211,19 @@ class WorkerRuntime {
       }
       return page;
     }
-    requireSafe(this.context, 'WORKER_BROWSER_CLOSED');
-    const secondaryMap = purpose === 'observe' ? this.observePages : purpose === 'verify' ? this.verifyPages : null;
-    let page = secondaryMap ? secondaryMap[channel] : this.pages?.[channel];
-    if (secondaryMap && (!page || page.isClosed())) {
-      page = await this.context.newPage();
-      this.knownPages.add(page);
-      secondaryMap[channel] = page;
+    const context = this.context;
+    requireSafe(context, 'WORKER_BROWSER_CLOSED');
+    const pageMap = purpose === 'observe' ? this.observePages : purpose === 'verify' ? this.verifyPages : this.pages;
+    let page = pageMap?.[channel];
+    if (purpose === 'observe' && page && this.observeReclaimer.isClosing(page)) {
+      await this.observeReclaimer.waitIfClosing(page);
+      requireSafe(this.context === context, 'WORKER_BROWSER_CLOSED');
+      page = pageMap?.[channel];
+    }
+    let created = false;
+    if (pageMap && (!page || page.isClosed())) {
+      page = await context.newPage(); this.knownPages.add(page);
+      pageMap[channel] = page; created = true;
     }
     requireSafe(page && !page.isClosed(), 'WORKER_BROWSER_CLOSED');
     const current = page.url();
@@ -208,35 +234,40 @@ class WorkerRuntime {
       && current.split('#')[0] === entry.split('#')[0];
     if (!sameTarget) {
       if (current !== 'about:blank') {
-        const empty = await page.evaluate(() => {
-          for (const editor of Array.from(document.querySelectorAll('[contenteditable="true"],textarea,input'))) {
-            if (editor instanceof HTMLInputElement && !['text', 'search', 'email', 'url', 'tel', 'password'].includes(editor.type)) continue;
-            const text = editor instanceof HTMLInputElement || editor instanceof HTMLTextAreaElement
-              ? editor.value
-              : (editor.textContent ?? '').replace(/[\u200B\uFEFF]/gu, '');
-            if (text.length > 0) return false;
-          }
-          return true;
-        });
+        const empty = await page.evaluate(inspectEmptyHumanInputDocument);
         requireSafe(empty, 'OBSERVATION_EXISTING_HUMAN_INPUT');
       }
-      await installMediaPauseGuard(page, entry, true);
-      await page.goto(entry, { waitUntil: 'domcontentloaded' });
+      try {
+        await installMediaPauseGuard(page, entry, true);
+        await page.goto(entry, { waitUntil: 'domcontentloaded' });
+      } catch (error) {
+        if (created && purpose === 'verify' && pageMap) await closeTemporaryPage(pageMap, channel, page);
+        throw error;
+      }
     }
     return page;
   }
 
   private async observe({ source, accountId = DEFAULT_ACCOUNT_ID, index = 0 }: Extract<WorkerCommand, { action: 'observe' }>)
   : Promise<WorkerObservation | { events: [] } | null> {
-    this.requireOpen();
+    this.requireHeadlessOpen();
     if (this.syntheticOpen) return source ? null : { events: [] };
     requireSafe(!this.prepared, 'WORKER_PREPARATION_IN_PROGRESS');
     if (isWebBrowserPlatform(this.platformId)) {
       requireSafe(source, 'WORKER_OBSERVATION_SOURCE_REQUIRED');
       const mapping = await loadWebPlatformObservationMapping(this.root, this.platformId, { allowFixture: this.allowFixture });
       requireSafe(mapping, 'OBSERVATION_MAPPING_REQUIRED');
-      const page = await this.pageFor(source === 'dm' ? 'DIRECT_MESSAGE' : 'COMMENT_NOTIFICATION', mapping.entryUrl, 'observe');
-      return new WebPlatformReader(page, mapping, accountId).observe(source, index);
+      const channel: Channel = source === 'dm' ? 'DIRECT_MESSAGE' : 'COMMENT_NOTIFICATION';
+      this.observeReclaimer.cancel(channel);
+      let page: Page | undefined;
+      try {
+        page = await this.pageFor(channel, mapping.entryUrl, 'observe');
+        requireSafe(await hasNoUnsavedHumanInput(page), 'OBSERVATION_EXISTING_HUMAN_INPUT');
+        return await new WebPlatformReader(page, mapping, accountId).observe(source, index);
+      } finally {
+        const active = page ?? this.observePages[channel];
+        if (active && !active.isClosed() && !this.closing && !this.observeReclaimer.isClosing(active) && this.observePages[channel] === active) this.observeReclaimer.touch(channel, active);
+      }
     }
     if (source === 'notifications') {
       if (index > 0) return null;
@@ -259,7 +290,7 @@ class WorkerRuntime {
   }
 
   private async identity(channel: Channel, ownId?: string): Promise<WorkerIdentity | null> {
-    this.requireOpen();
+    this.requireHeadlessOpen();
     if (this.syntheticOpen) {
       const seed = this.platformId === 'douyin' ? 'synthetic' : ['synthetic', this.platformId];
       return ownId ? { ownId, mappingDigest: digest(seed), browserVersion: 'mock' } : null;
@@ -283,7 +314,7 @@ class WorkerRuntime {
   }
 
   private async inspect(target?: WorkerTarget): Promise<TargetSnapshot | { targetAvailable: true }> {
-    this.requireOpen();
+    this.requireHeadlessOpen();
     requireSafe(!this.prepared, 'WORKER_PREPARATION_IN_PROGRESS');
     if (!target && this.syntheticOpen) return { targetAvailable: true };
     requireSafe(target, 'WORKER_TARGET_REQUIRED');
@@ -332,7 +363,7 @@ class WorkerRuntime {
   }
 
   private async prepare(targetDigest?: string, target?: WorkerTarget, text?: string): Promise<{ prepared: true }> {
-    this.requireOpen();
+    this.requireHeadlessOpen();
     requireSafe(targetDigest, 'WORKER_TARGET_DIGEST_REQUIRED');
     requireSafe(!this.prepared, 'WORKER_PREPARATION_IN_PROGRESS');
     if (!this.syntheticOpen && isWebBrowserPlatform(this.platformId)) {
@@ -359,6 +390,7 @@ class WorkerRuntime {
   }
 
   private async verifyPrepared(target: WorkerTarget, text: string): Promise<TargetSnapshot> {
+    this.requireHeadlessOpen();
     const handle = this.requireTarget(target);
     const record = this.prepared;
     requireSafe(record?.handle === handle && record.text === text, 'WORKER_NOT_PREPARED');
@@ -407,7 +439,7 @@ class WorkerRuntime {
   private async guardRequest(context: BrowserContext, route: Route): Promise<void> {
     const request = route.request();
     if (readOnlyMethods.has(request.method())) {
-      await route.fallback();
+      await handleHeadlessReadOnlyRoute(route, { policy: this.resourcePolicy, manualRecoveryActive: false });
       return;
     }
     const window = this.sendWindow;
@@ -502,6 +534,7 @@ class WorkerRuntime {
 
   private async execute({ binding, text }: Extract<WorkerCommand, { action: 'executeSend' }>): Promise<WorkerSendEvidence> {
     this.assertBinding(binding.sessionId, binding.ownerEpoch);
+    this.requireHeadlessOpen();
     requireSafe(!consumedNonces.has(binding.nonce), 'WORKER_NONCE_REPLAYED');
     requireSafe(!dispatchedIntents.has(binding.intentId), 'WORKER_INTENT_REPLAYED');
     requireSafe(workerTextDigest(text) === binding.textDigest, 'WORKER_TEXT_DIGEST_MISMATCH');
@@ -564,7 +597,7 @@ class WorkerRuntime {
   }
 
   private async verifyExisting({ target, text, notBefore }: Extract<WorkerCommand, { action: 'verifyExisting' }>): Promise<{ verified: boolean; proof: SendProof | null }> {
-    this.requireOpen();
+    this.requireHeadlessOpen();
     requireSafe(!this.prepared, 'WORKER_PREPARATION_IN_PROGRESS');
     if (this.syntheticOpen || !isWebBrowserPlatform(this.platformId)) {
       return { verified: false, proof: null };
@@ -573,10 +606,14 @@ class WorkerRuntime {
     requireSafe(mapping.selfId === target.ownId, 'ACCOUNT_CHANGED');
     const channelConfig = target.event.channel === 'DIRECT_MESSAGE' ? mapping.selectors.dm : mapping.selectors.comment;
     requireSafe(channelConfig, 'PLATFORM_MAPPING_UNCALIBRATED');
-    const page = await this.pageFor(target.event.channel, mapping.entryUrl, 'verify');
-    const adapter = new WebPlatformReplyAdapter(page, mapping, target.event.accountId, 500);
-    const proof = await adapter.verifyExisting(target.event, text, notBefore);
-    return { verified: Boolean(proof), proof };
+    let page: Page | undefined;
+    try {
+      page = await this.pageFor(target.event.channel, mapping.entryUrl, 'verify');
+      requireSafe(await hasNoUnsavedHumanInput(page), 'OBSERVATION_EXISTING_HUMAN_INPUT');
+      const adapter = new WebPlatformReplyAdapter(page, mapping, target.event.accountId, 500);
+      const proof = await adapter.verifyExisting(target.event, text, notBefore);
+      return { verified: Boolean(proof), proof };
+    } finally { if (page && await hasNoUnsavedHumanInput(page)) await closeTemporaryPage(this.verifyPages, target.event.channel, page); }
   }
 
   private assertBinding(sessionId: string, ownerEpoch: number): void {
@@ -604,14 +641,14 @@ class WorkerRuntime {
     switch (command.action) {
       case 'hello': return this.hello;
       case 'status': return this.status();
-      case 'open': await this.open(); return this.status();
+      case 'open': await this.open(command.mode, command.entryUrl, command.resourcePolicy); return this.status();
       case 'close': await this.closeBrowser(); return this.status();
       case 'observe': return this.observe(command);
       case 'identity': return this.identity(command.channel, command.ownId);
       case 'inspectTarget': return this.inspect(command.target);
       case 'prepareSend': return this.prepare(command.targetDigest, command.target, command.text);
       case 'verifyPrepared': return this.verifyPrepared(command.target, command.text);
-      case 'baseline': return this.requireTarget(command.target).adapter?.baseline(command.target.event) ?? [];
+      case 'baseline': this.requireHeadlessOpen(); return this.requireTarget(command.target).adapter?.baseline(command.target.event) ?? [];
       case 'cancelPreparation': return this.cancelPreparation(command.handleId);
       case 'disposeTarget': await this.disposeTarget(command.handleId); return null;
       case 'executeSend': return this.execute(command);
