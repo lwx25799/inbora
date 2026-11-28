@@ -44,7 +44,23 @@ function itemTimestampMs(item: TimelineItem): number {
   return Date.parse(item.occurredAt);
 }
 
-function mergeWithLiveProjection(prior: TimelineItem[], live: TimelineItem[]): TimelineItem[] {
+function matchesReplacedOutgoing(item: TimelineItem, live: TimelineItem[]): boolean {
+  if (
+    !item.id.startsWith('out:') &&
+    !item.id.startsWith('retry:') &&
+    !item.id.startsWith('followup:')
+  ) {
+    return false;
+  }
+  const ms = itemTimestampMs(item);
+  return live.some(candidate => {
+    if (candidate.direction !== 'OUTGOING' || candidate.text !== item.text) return false;
+    const liveMs = itemTimestampMs(candidate);
+    return Number.isFinite(ms) && Number.isFinite(liveMs) && Math.abs(ms - liveMs) < 5_000;
+  });
+}
+
+export function mergeWithLiveProjection(prior: TimelineItem[], live: TimelineItem[]): TimelineItem[] {
   if (live.length === 0) return prior;
   const liveIds = new Set(live.map(item => item.id));
   const firstOverlap = prior.findIndex(item => liveIds.has(item.id));
@@ -53,6 +69,7 @@ function mergeWithLiveProjection(prior: TimelineItem[], live: TimelineItem[]): T
   const olderSlice = firstOverlap >= 0 ? prior.slice(0, firstOverlap) : prior;
   const retainedOlder = olderSlice.filter(item => {
     if (liveIds.has(item.id)) return false;
+    if (matchesReplacedOutgoing(item, live)) return false;
     const ms = itemTimestampMs(item);
     if (Number.isFinite(liveMinMs) && Number.isFinite(ms) && ms >= liveMinMs) {
       return false;

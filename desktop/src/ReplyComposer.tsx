@@ -532,7 +532,7 @@ export function ReplyComposer(props: ReplyViewProps & { thread: Thread }) {
         <textarea
           rows={3}
           value={text}
-          readOnly={readOnly}
+          readOnly={readOnly || Boolean(busy)}
           placeholder="输入人工审核后的完整回复…"
           aria-label="人工回复编辑框"
           onChange={e => {

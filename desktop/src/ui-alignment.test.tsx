@@ -9,7 +9,7 @@ import { AutomationRuleSimulator } from './components/AutomationRuleSimulator';
 import { InboxRightPanel } from './components/InboxRightPanel';
 import { ModelEditorSheet } from './components/ModelEditorSheet';
 import { normalizePlatformId } from './components/platform-meta';
-import { DirectMessageChat } from './DirectMessageChat';
+import { DirectMessageChat, mergeWithLiveProjection } from './DirectMessageChat';
 import { AccountsOverviewHeader } from './views/AccountsOverviewHeader';
 import { OverviewView } from './views/OverviewView';
 import { RuntimeView, buildRedactedAuditCsv } from './views/RuntimeView';
@@ -435,6 +435,46 @@ test('DirectMessageChat exposes role=log and LIMITED_AUTO takeover button when u
   );
   expect(html).toContain('role="log"');
   expect(html).toContain('接管回复');
+});
+
+test('mergeWithLiveProjection drops out: item replaced by observed: within 800ms even at live boundary', () => {
+  const merged = mergeWithLiveProjection(
+    [
+      {
+        id: 'in:older-1',
+        eventId: 'evt-old',
+        direction: 'INCOMING',
+        text: '早期询问',
+        occurredAt: '2026-11-28T06:00:00.000Z',
+        historical: true,
+        origin: 'OBSERVED',
+        attachments: [],
+      },
+      {
+        id: 'out:intent-1',
+        eventId: 'evt-1',
+        direction: 'OUTGOING',
+        text: '已经为您加急发出',
+        occurredAt: '2026-11-28T06:01:00.000Z',
+        historical: false,
+        origin: 'CONFIRMED',
+        attachments: [],
+      },
+    ],
+    [
+      {
+        id: 'observed:native-1',
+        eventId: 'evt-native-1',
+        direction: 'OUTGOING',
+        text: '已经为您加急发出',
+        occurredAt: '2026-11-28T06:01:00.800Z',
+        historical: false,
+        origin: 'OBSERVED',
+        attachments: [],
+      },
+    ],
+  );
+  expect(merged.map(item => item.id)).toEqual(['in:older-1', 'observed:native-1']);
 });
 
 test('RuntimeView displays process topology, WeChat Personal notice, and CSV export button', () => {

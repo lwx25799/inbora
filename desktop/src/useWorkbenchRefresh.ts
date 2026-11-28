@@ -33,6 +33,7 @@ interface RefreshView {
   setInboxSummary?: Dispatch<SetStateAction<Inbox>>;
   setUnreadCount?: Dispatch<SetStateAction<number>>;
   setAudit: Dispatch<SetStateAction<AuditRow[]>>;
+  setOverviewAudit?: Dispatch<SetStateAction<AuditRow[]>>;
   setError: (error: string) => void;
 }
 
@@ -51,7 +52,6 @@ export function useWorkbenchRefresh(view: RefreshView): void {
   const latest = useRef(view);
   latest.current = view;
   const queue = useRef<ReadRefresh | null>(null);
-  const lastSummaryAccountRef = useRef<string | null | undefined>(undefined);
 
   useEffect(() => {
     if (!view.connected) return;
@@ -87,9 +87,8 @@ export function useWorkbenchRefresh(view: RefreshView): void {
             if (currentView.channel === "ALL") {
               latest.current.setUnreadCount?.(unreadFrom(inbox));
               if (currentView.filter === "ALL" && currentView.pageNumber === 0) {
-                lastSummaryAccountRef.current = accountAtStart;
                 latest.current.setInboxSummary?.(inbox);
-              } else if (lastSummaryAccountRef.current !== accountAtStart) {
+              } else {
                 const summary = await request<Inbox>({
                   command: "getInbox",
                   channel: "ALL",
@@ -97,7 +96,6 @@ export function useWorkbenchRefresh(view: RefreshView): void {
                   page: 0,
                 });
                 if (alive() && current() && sameAccount()) {
-                  lastSummaryAccountRef.current = accountAtStart;
                   latest.current.setInboxSummary?.(summary);
                   latest.current.setUnreadCount?.(unreadFrom(summary));
                 }
@@ -110,7 +108,6 @@ export function useWorkbenchRefresh(view: RefreshView): void {
                 page: 0,
               });
               if (alive() && current() && sameAccount()) {
-                lastSummaryAccountRef.current = accountAtStart;
                 latest.current.setInboxSummary?.(summary);
                 latest.current.setUnreadCount?.(unreadFrom(summary));
               }
@@ -124,7 +121,6 @@ export function useWorkbenchRefresh(view: RefreshView): void {
             page: 0,
           });
           if (alive() && current() && sameAccount()) {
-            lastSummaryAccountRef.current = accountAtStart;
             latest.current.setInboxSummary?.(summary);
             latest.current.setUnreadCount?.(unreadFrom(summary));
           }
@@ -151,7 +147,11 @@ export function useWorkbenchRefresh(view: RefreshView): void {
               ? latest.current.page === "overview"
               : latest.current.page !== "overview" && latest.current.auditPage === reqPage)
           ) {
-            latest.current.setAudit(result.items);
+            if (reqForOverview && latest.current.setOverviewAudit) {
+              latest.current.setOverviewAudit(result.items);
+            } else {
+              latest.current.setAudit(result.items);
+            }
           }
         },
       },
@@ -204,7 +204,6 @@ export function useWorkbenchRefresh(view: RefreshView): void {
   const noticeTick = noticeSignal.current;
 
   useEffect(() => {
-    lastSummaryAccountRef.current = undefined;
     if (view.connected) queue.current?.schedule(allReads, 0);
   }, [view.connected, view.activeAccountRef]);
 
