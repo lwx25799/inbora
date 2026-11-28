@@ -85,6 +85,19 @@ export async function handleAiRuntimeCommand(
           mediaReplyEnabled: saved.mediaReplyEnabled,
           toolsCount: saved.enabledBusinessTools.length,
           syncCustomerAvatars: saved.syncCustomerAvatars,
+          retrievalPolicy: saved.retrievalPolicy,
+        });
+        ctx.onUpdated?.();
+        return saved;
+      }
+      if (command.action === "setRetrievalPolicy") {
+        const saved = featuresStore.setRetrievalPolicy(command.policy);
+        ctx.store.audit("ACCOUNT_AI_FEATURES_SAVED", ctx.store.accountId, {
+          visionEnabled: saved.visionEnabled,
+          mediaReplyEnabled: saved.mediaReplyEnabled,
+          toolsCount: saved.enabledBusinessTools.length,
+          syncCustomerAvatars: saved.syncCustomerAvatars,
+          retrievalPolicy: saved.retrievalPolicy,
         });
         ctx.onUpdated?.();
         return saved;
@@ -95,6 +108,7 @@ export async function handleAiRuntimeCommand(
           visionEnabled: saved.visionEnabled,
           mediaReplyEnabled: saved.mediaReplyEnabled,
           toolsCount: saved.enabledBusinessTools.length,
+          retrievalPolicy: saved.retrievalPolicy,
         });
         ctx.onUpdated?.();
         return saved;

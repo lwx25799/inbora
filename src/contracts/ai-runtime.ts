@@ -15,14 +15,20 @@ export const toolEndpointsSchema = z.object({
   query_inventory_stock: modelBaseUrlSchema.optional(),
 }).strict();
 
+export const RETRIEVAL_POLICIES = ["FTS5_ONLY", "CLOUD_EMBEDDING", "LOCAL_ONNX"] as const;
+export const retrievalPolicySchema = z.enum(RETRIEVAL_POLICIES);
+export type RetrievalPolicy = z.infer<typeof retrievalPolicySchema>;
+
 export const accountAiFeaturesSchema = z.object({
   visionEnabled: z.boolean(),
   mediaReplyEnabled: z.boolean(),
   enabledBusinessTools: z.array(businessToolIdSchema).max(BUSINESS_TOOL_IDS.length),
   toolEndpoints: toolEndpointsSchema,
   syncCustomerAvatars: z.boolean(),
+  retrievalPolicy: retrievalPolicySchema.default("FTS5_ONLY"),
 }).strict();
 export type AccountAiFeatures = z.infer<typeof accountAiFeaturesSchema>;
+export type AccountAiFeaturesInput = z.input<typeof accountAiFeaturesSchema>;
 
 export const DEFAULT_ACCOUNT_AI_FEATURES: AccountAiFeatures = {
   visionEnabled: false,
@@ -30,6 +36,7 @@ export const DEFAULT_ACCOUNT_AI_FEATURES: AccountAiFeatures = {
   enabledBusinessTools: [],
   toolEndpoints: {},
   syncCustomerAvatars: false,
+  retrievalPolicy: "FTS5_ONLY",
 };
 
 export const accountAiFeaturesCommandSchema = z.discriminatedUnion("action", [
@@ -43,6 +50,11 @@ export const accountAiFeaturesCommandSchema = z.discriminatedUnion("action", [
     command: z.literal("accountAiFeatures"),
     action: z.literal("setSyncCustomerAvatars"),
     enabled: z.boolean(),
+  }).strict(),
+  z.object({
+    command: z.literal("accountAiFeatures"),
+    action: z.literal("setRetrievalPolicy"),
+    policy: retrievalPolicySchema,
   }).strict(),
 ]);
 export type AccountAiFeaturesCommand = z.infer<typeof accountAiFeaturesCommandSchema>;

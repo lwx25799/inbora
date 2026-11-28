@@ -197,6 +197,7 @@ test("mediaAssets, SendCoordinator prepareMedia gate, and protocol-v2 read-only 
         enabledBusinessTools: [],
         toolEndpoints: {},
         syncCustomerAvatars: false,
+        retrievalPolicy: "FTS5_ONLY",
       },
     });
 

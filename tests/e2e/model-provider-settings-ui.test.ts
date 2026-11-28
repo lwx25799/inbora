@@ -234,6 +234,7 @@ async function openSettings(status: Status, viewport = {width: 1240, height: 800
           enabledBusinessTools: [],
           toolEndpoints: {},
           syncCustomerAvatars: false,
+          retrievalPolicy: 'FTS5_ONLY',
         };
       case 'mediaAssets':
         return { assets: [] };

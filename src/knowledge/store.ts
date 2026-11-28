@@ -1,6 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {performance} from 'node:perf_hooks';
 import {digest,requireSafe,type Channel} from '../core/contracts.js';
+import {AccountAiFeaturesStore,hasAnyLocalOnnxRetrievalPolicy} from '../storage/account-ai-features.js';
 import type {EventStore} from '../storage/store.js';
 import {knowledgeInputSchema,sampleInputSchema,knowledgeLimits,type KnowledgeInput,type KnowledgeEntry,type KnowledgeState,
   type KnowledgeOverview,type KnowledgeSource,type SourceInput,type PersonaVersion,type SampleInput,type ReplySample,
@@ -31,7 +32,11 @@ export class ReplyKnowledgeStore {
   constructor(readonly store:EventStore,options:{now?:()=>number;measure?:()=>number;embeddingManager?:OnnxEmbeddingManager}={}){
     this.now=options.now??Date.now;
     this.measure=options.measure??(()=>performance.now());
-    this.embeddingManager=options.embeddingManager??new OnnxEmbeddingManager({now:this.now});
+    this.embeddingManager=options.embeddingManager??new OnnxEmbeddingManager({
+      now:this.now,
+      getRetrievalPolicy:(accId)=>new AccountAiFeaturesStore(this.store.db,accId??this.store.accountId).get().retrievalPolicy,
+      hasAnyActiveOnnxAccount:()=>hasAnyLocalOnnxRetrievalPolicy(this.store.db),
+    });
   }
   available():boolean{return !!this.store.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='k_schema'").get();}
   private own(accountId:string):string{
@@ -109,7 +114,7 @@ export class ReplyKnowledgeStore {
       this.store.db.prepare('DELETE FROM k_search WHERE chunk_id IN (SELECT id FROM k_chunks WHERE entry_id=?)').run(id);
       this.store.db.prepare('DELETE FROM k_terms WHERE chunk_id IN (SELECT id FROM k_chunks WHERE entry_id=?)').run(id);
       this.store.db.prepare('DELETE FROM k_chunks WHERE entry_id=?').run(id);
-      const vectorRuntime=this.embeddingManager.getRuntime();
+      const vectorRuntime=this.embeddingManager.getRuntime(accountId);
       chunkText(parsed.text).forEach((text,ordinal)=>{
         const chunkId=digest([id,version,ordinal,text]);
         const terms=indexKnowledgeTerms(parsed.title,parsed.aliases,text,2000).join(' ');
@@ -315,8 +320,8 @@ export class ReplyKnowledgeStore {
       embeddingManager:this.embeddingManager,
     });
   }
-  embeddingStatus():OnnxEmbeddingStatus{
-    return this.embeddingManager.inspectStatus();
+  embeddingStatus(accountId?:string):OnnxEmbeddingStatus{
+    return this.embeddingManager.inspectStatus(accountId??this.store.accountId);
   }
   isCurrent(snapshot:ContextWitness):boolean{
     try{return this.context(snapshot.accountId,snapshot.channel,snapshot.query,{

@@ -422,6 +422,7 @@ test('AvatarCacheStore enforces sync gate, private root / junction check, LRU re
       enabledBusinessTools: ['query_order_status'],
       toolEndpoints: { query_order_status: 'https://api.example.com/orders' },
       syncCustomerAvatars: true,
+      retrievalPolicy: 'FTS5_ONLY',
     });
 
     // Offline ingestion helper respects enabled flag & safely ignores invalid formats
