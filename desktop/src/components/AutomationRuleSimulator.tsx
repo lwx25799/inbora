@@ -70,8 +70,8 @@ export function AutomationRuleSimulator({
     outcomeDetail = "已标记对应业务约束，进入模型提示词强约束审校后才会生成建议。";
   } else if (paused) {
     outcomeVariant = "secondary";
-    outcomeTitle = "已暂停：自动回复暂缓执行";
-    outcomeDetail = "工作台当前处于暂停状态，仅保留收取与人工回复，恢复运行后按规则执行。";
+    outcomeTitle = "已暂停：自动回复与发送暂缓执行";
+    outcomeDetail = "工作台当前处于暂停保护状态，已暂停自动与人工外发，恢复运行后再继续处理。";
   } else if (!enabled || mode !== "LIMITED_AUTO") {
     outcomeVariant = "secondary";
     outcomeTitle = "未开启规则自动回复：仅生成人工待办";

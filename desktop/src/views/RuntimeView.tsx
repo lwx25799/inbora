@@ -80,12 +80,64 @@ function auditBadgeVariant(eventType: string): 'error' | 'warning' | 'success' |
   return 'secondary';
 }
 
-const SENSITIVE_DETAIL_KEY_RE =
-  /"(operatorId|eventId|actorId|accountId|conversationId|commentId|commandId|intentId|proof_ref|clientId|sessionId|token)"\s*:\s*(?:"(?:[^"\\]|\\.)*"|[^,}\]]+)/gu;
+const SAFE_DETAIL_FIELDS = new Set([
+  'mode',
+  'configuredMode',
+  'enabled',
+  'state',
+  'result',
+  'channel',
+  'source',
+  'reason',
+  'count',
+  'marked',
+  'through',
+  'version',
+  'attempts',
+  'paused',
+  'emergencyStopped',
+  'category',
+  'ruleVersion',
+  'real',
+]);
+
+const INLINE_ID_TOKEN_RE =
+  /"([A-Za-z0-9_]*(?:Id|Ids|Ref|Token|Key|Secret|Digest))"\s*:\s*(?:\[[^\]]*\]|"(?:[^"\\]|\\.)*"|[^,}\]]+)/giu;
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/giu;
+
+function formatSafeAuditJson(parsed: Record<string, unknown>): string {
+  const parts: string[] = [];
+  for (const key of Object.keys(parsed)) {
+    if (!SAFE_DETAIL_FIELDS.has(key)) continue;
+    const val = parsed[key];
+    if (
+      typeof val === 'string' ||
+      typeof val === 'number' ||
+      typeof val === 'boolean'
+    ) {
+      parts.push(`${key}=${String(val).replace(UUID_RE, '[已脱敏]')}`);
+    }
+  }
+  return parts.join('; ');
+}
 
 function redactCsvDetail(detail: string | null | undefined): string {
   if (!detail) return '';
-  return detail.replace(SENSITIVE_DETAIL_KEY_RE, '"$1":"[已脱敏]"');
+  const trimmed = detail.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return formatSafeAuditJson(parsed as Record<string, unknown>);
+      }
+      return '';
+    } catch {
+      return '';
+    }
+  }
+  return detail
+    .replace(INLINE_ID_TOKEN_RE, '"$1":"[已脱敏]"')
+    .replace(UUID_RE, '[已脱敏]');
 }
 
 export function buildRedactedAuditCsv(audit: AuditRow[]): string {

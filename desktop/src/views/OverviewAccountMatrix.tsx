@@ -48,27 +48,25 @@ export function OverviewAccountMatrix({
   const [accFilter, setAccFilter] = React.useState("");
 
   const resolvedActiveRef = activeAccountRef?.trim() || DEFAULT_ACCOUNT_ID;
-  const primaryAccountId = status.account?.id ?? DEFAULT_ACCOUNT_ID;
-  const isViewingPrimary =
-    resolvedActiveRef === DEFAULT_ACCOUNT_ID || resolvedActiveRef === primaryAccountId;
-  const sendBudget = status.budgets.find((b) => b.kind === "SEND");
-  const hasPolicy = Boolean(status.automation?.replyPolicy);
+  const isViewingPrimary = resolvedActiveRef === DEFAULT_ACCOUNT_ID;
+  const sendBudget = isViewingPrimary ? status.budgets.find((b) => b.kind === "SEND") : undefined;
+  const hasPolicy = isViewingPrimary && Boolean(status.automation?.replyPolicy);
   const emergencyStopped = Boolean(status.automation?.emergencyStopped || status.paused);
-  const primaryAutoOn = status.configuredMode === "LIMITED_AUTO" && hasPolicy;
-  const effectivePrimaryAuto = pendingAutoReply ?? primaryAutoOn;
+  const primaryAutoOn = isViewingPrimary && status.configuredMode === "LIMITED_AUTO" && hasPolicy;
+  const effectivePrimaryAuto = isViewingPrimary ? (pendingAutoReply ?? primaryAutoOn) : false;
 
   const breakdownMap = new Map(
     (analytics?.accountBreakdown ?? []).map((row) => [row.accountId, row]),
   );
 
   const fallbackPrimary: AccountSummary = {
-    id: status.account?.id ?? DEFAULT_ACCOUNT_ID,
-    accountRef: status.account?.id ?? DEFAULT_ACCOUNT_ID,
+    id: DEFAULT_ACCOUNT_ID,
+    accountRef: DEFAULT_ACCOUNT_ID,
     platform: "douyin",
     connector: "douyin",
-    ownId: status.account?.identity ?? null,
-    displayLabel: status.account?.identity ? "本地主账号" : "当前工作台",
-    status: status.browser.state.startsWith("OPEN") ? "ACTIVE" : "PAUSED",
+    ownId: isViewingPrimary ? (status.account?.identity ?? null) : null,
+    displayLabel: isViewingPrimary && status.account?.identity ? "本地主账号" : "当前工作台",
+    status: isViewingPrimary && status.browser.state.startsWith("OPEN") ? "ACTIVE" : "PAUSED",
     autoReplyEnabled: effectivePrimaryAuto,
     profileRef: "profile",
     capabilities: {

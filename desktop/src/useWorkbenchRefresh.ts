@@ -136,7 +136,8 @@ export function useWorkbenchRefresh(view: RefreshView): void {
           const currentView = latest.current;
           const accountAtStart = currentView.activeAccountRef ?? null;
           if (!isAuditVisible(currentView)) return;
-          const reqPage = currentView.page === "overview" ? 0 : currentView.auditPage;
+          const reqForOverview = currentView.page === "overview";
+          const reqPage = reqForOverview ? 0 : currentView.auditPage;
           const result = await request<{ items: AuditRow[] }>({
             command: "getAudit",
             page: reqPage,
@@ -146,7 +147,9 @@ export function useWorkbenchRefresh(view: RefreshView): void {
             current() &&
             (latest.current.activeAccountRef ?? null) === accountAtStart &&
             isAuditVisible(latest.current) &&
-            (latest.current.page === "overview" || latest.current.auditPage === reqPage)
+            (reqForOverview
+              ? latest.current.page === "overview"
+              : latest.current.page !== "overview" && latest.current.auditPage === reqPage)
           ) {
             latest.current.setAudit(result.items);
           }
@@ -201,6 +204,7 @@ export function useWorkbenchRefresh(view: RefreshView): void {
   const noticeTick = noticeSignal.current;
 
   useEffect(() => {
+    lastSummaryAccountRef.current = undefined;
     if (view.connected) queue.current?.schedule(allReads, 0);
   }, [view.connected, view.activeAccountRef]);
 

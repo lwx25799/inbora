@@ -39,6 +39,29 @@ function headerBadgeClass(replyStatus: ReplyStatus): string {
   return 'badge inline-flex h-5.5 shrink-0 items-center rounded-md bg-primary/10 px-2 text-xs font-medium whitespace-nowrap text-primary dark:bg-primary/18';
 }
 
+function itemTimestampMs(item: TimelineItem): number {
+  if (!item.occurredAt) return Number.NaN;
+  return Date.parse(item.occurredAt);
+}
+
+function mergeWithLiveProjection(prior: TimelineItem[], live: TimelineItem[]): TimelineItem[] {
+  if (live.length === 0) return prior;
+  const liveIds = new Set(live.map(item => item.id));
+  const firstOverlap = prior.findIndex(item => liveIds.has(item.id));
+  const liveTimes = live.map(itemTimestampMs).filter(t => Number.isFinite(t));
+  const liveMinMs = liveTimes.length > 0 ? Math.min(...liveTimes) : Number.POSITIVE_INFINITY;
+  const olderSlice = firstOverlap >= 0 ? prior.slice(0, firstOverlap) : prior;
+  const retainedOlder = olderSlice.filter(item => {
+    if (liveIds.has(item.id)) return false;
+    const ms = itemTimestampMs(item);
+    if (Number.isFinite(liveMinMs) && Number.isFinite(ms) && ms >= liveMinMs) {
+      return false;
+    }
+    return true;
+  });
+  return [...retainedOlder, ...live];
+}
+
 function merge(prior: TimelineItem[], next: TimelineItem[]) {
   const incoming = new Map(next.map(item => [item.id, item]));
   const retained = prior.map(item => incoming.get(item.id) ?? item);
@@ -155,7 +178,7 @@ export function DirectMessageChat(props: ReplyViewProps & { thread: Thread }) {
   const stream = useRef<HTMLDivElement>(null);
   const current = useRef({ group, revision });
   current.current = { group, revision };
-  const restoreScroll = useRef<number | null>(null);
+  const restoreScroll = useRef<{ anchorId: string | null; anchorTop: number; fallbackFromBottom: number | null } | null>(null);
   const loadedGroup = useRef(group);
 
   const liveTimeline = thread.timeline ?? null;
@@ -179,7 +202,7 @@ export function DirectMessageChat(props: ReplyViewProps & { thread: Thread }) {
       if (!liveTimeline) return expandedOlderRef.current ? prev : null;
       if (!expandedOlderRef.current || !prev) return liveTimeline;
       return {
-        items: merge(prev.items, liveTimeline.items),
+        items: mergeWithLiveProjection(prev.items, liveTimeline.items),
         pageSize: liveTimeline.pageSize,
         hasMore: prev.hasMore,
         before: prev.before,
@@ -192,8 +215,29 @@ export function DirectMessageChat(props: ReplyViewProps & { thread: Thread }) {
     const element = stream.current;
     if (!element) return;
     if (restoreScroll.current !== null) {
-      element.scrollTop = Math.max(0, element.scrollHeight - restoreScroll.current);
+      const pending = restoreScroll.current;
       restoreScroll.current = null;
+      if (pending.anchorId) {
+        const nodes = element.querySelectorAll<HTMLElement>('[data-msg-id]');
+        let matched: HTMLElement | null = null;
+        for (const node of nodes) {
+          if (node.dataset.msgId === pending.anchorId) {
+            matched = node;
+            break;
+          }
+        }
+        if (matched) {
+          const delta =
+            matched.getBoundingClientRect().top -
+            element.getBoundingClientRect().top -
+            pending.anchorTop;
+          element.scrollTop = Math.max(0, element.scrollTop + delta);
+          return;
+        }
+      }
+      if (pending.fallbackFromBottom !== null) {
+        element.scrollTop = Math.max(0, element.scrollHeight - pending.fallbackFromBottom);
+      }
       return;
     }
     const groupChanged = loadedGroup.current !== group;
@@ -211,7 +255,21 @@ export function DirectMessageChat(props: ReplyViewProps & { thread: Thread }) {
     const expectedGroup = current.current.group;
     const before = visible.before;
     const element = stream.current;
-    const prevHeight = element ? element.scrollHeight - element.scrollTop : null;
+    let anchorId: string | null = null;
+    let anchorTop = 0;
+    if (element) {
+      const containerTop = element.getBoundingClientRect().top;
+      const nodes = element.querySelectorAll<HTMLElement>('[data-msg-id]');
+      for (const node of nodes) {
+        const rect = node.getBoundingClientRect();
+        if (rect.bottom > containerTop) {
+          anchorId = node.dataset.msgId ?? null;
+          anchorTop = rect.top - containerTop;
+          break;
+        }
+      }
+    }
+    const fallbackFromBottom = element ? element.scrollHeight - element.scrollTop : null;
     setLoading(true);
     setLoadError('');
     try {
@@ -226,7 +284,7 @@ export function DirectMessageChat(props: ReplyViewProps & { thread: Thread }) {
       const nextTimeline = next.timeline;
       if (!nextTimeline) return;
       expandedOlderRef.current = true;
-      restoreScroll.current = prevHeight;
+      restoreScroll.current = { anchorId, anchorTop, fallbackFromBottom };
       setTimeline(prev => ({
         items: merge(nextTimeline.items, prev?.items ?? []),
         pageSize: nextTimeline.pageSize,
@@ -426,6 +484,7 @@ export function DirectMessageChat(props: ReplyViewProps & { thread: Thread }) {
           return (
             <article
               key={message.id}
+              data-msg-id={message.id}
               className={cn(
                 'chat-message flex items-start gap-2.5',
                 outgoing ? 'outgoing flex-row-reverse' : 'incoming flex-row',
@@ -496,8 +555,11 @@ export function DirectMessageChat(props: ReplyViewProps & { thread: Thread }) {
                         onClick={() => {
                           if (!canQuoteToDraft) return;
                           const quoted = `回复「${excerpt}」：`;
-                          const trimmed = text.trimEnd();
-                          const nextText = trimmed ? `${trimmed}\n${quoted}` : quoted;
+                          const nextText = !text
+                            ? quoted
+                            : /[\r\n]$/u.test(text)
+                              ? `${text}${quoted}`
+                              : `${text}\n${quoted}`;
                           setQuoteUndo({
                             roundKey: group,
                             expectedText: nextText,

@@ -45,29 +45,53 @@ interface InboxRightPanelProps {
 }
 
 const INTENT_STATUS_LABELS: Record<string, string> = {
+  INTENT_RECORDED: "已记录发送意图",
   PENDING: "等待提交",
   SUBMITTING: "提交中",
+  SENDING: "发送中",
+  RUNNING: "执行中",
+  ACCEPTED: "已受理待发",
   CONFIRMED: "已确认送达",
-  UNCERTAIN: "待核对",
+  UNCERTAIN: "需只读核对",
+  UNKNOWN: "需只读核对",
   FAILED: "未送达",
   CANCELLED: "已取消",
+  BLOCKED: "已受限拦截",
+  SUPPRESSED: "已按规则抑制",
 };
 
 const VERIFICATION_STATE_LABELS: Record<string, string> = {
   CONFIRMED: "已核实送达",
+  VERIFIED: "已核实送达",
   PENDING: "后台核对中",
   WAITING: "等待核对",
+  RUNNING: "后台核对中",
   UNCERTAIN: "需只读核对",
+  UNKNOWN: "需只读核对",
+  REVIEW: "需人工复核",
+  EXHAUSTED: "核验次数已用尽",
   FAILED: "未通过核验",
   MANUAL_FOLLOWUP: "需人工跟进",
+  INTENT_RECORDED: "已记录发送意图",
+  SENDING: "发送中",
+  ACCEPTED: "已受理待确认",
 };
 
 const RECEIPT_RESULT_LABELS: Record<string, string> = {
   DELIVERED: "已确认送达",
   CONFIRMED: "已确认送达",
   FAILED: "未送达",
-  UNCERTAIN: "待核对",
+  UNCERTAIN: "需只读核对",
+  UNKNOWN: "需只读核对",
 };
+
+function translatePanelStatus(
+  map: Record<string, string>,
+  value: string,
+  fallback = "待确认",
+): string {
+  return map[value] ?? fallback;
+}
 
 const TAB_ITEMS: { id: InboxInspectorTab; label: string; icon: typeof UserIcon }[] = [
   { id: "customer", label: "客户与订单", icon: UserIcon },
@@ -598,14 +622,14 @@ export function InboxRightPanel({
                     {thread.intent && (
                       <div className="border-t border-border/60 pt-2 text-[11px] font-mono text-muted-foreground space-y-0.5">
                         <div>意图编号：{thread.intent.id}</div>
-                        <div>当前状态：{INTENT_STATUS_LABELS[thread.intent.status] ?? thread.intent.status}</div>
+                        <div>当前状态：{translatePanelStatus(INTENT_STATUS_LABELS, thread.intent.status)}</div>
                       </div>
                     )}
                     {send && (
                       <div className="border-t border-border/60 pt-2 text-[11px] font-mono text-muted-foreground space-y-0.5">
                         <div>提交指令：{send.commandId}</div>
-                        <div>执行状态：{INTENT_STATUS_LABELS[send.status] ?? send.status}</div>
-                        {send.reason && <div>说明：{reasons[send.reason] ?? send.reason}</div>}
+                        <div>执行状态：{translatePanelStatus(INTENT_STATUS_LABELS, send.status)}</div>
+                        {send.reason && <div>说明：{reasons[send.reason] ?? "未通过前置条件"}</div>}
                       </div>
                     )}
                   </div>
@@ -622,7 +646,7 @@ export function InboxRightPanel({
                         <div className="flex justify-between gap-2">
                           <dt className="text-muted-foreground">核验结果</dt>
                           <dd className="font-medium text-foreground">
-                            {RECEIPT_RESULT_LABELS[thread.receipt.result] ?? thread.receipt.result}
+                            {translatePanelStatus(RECEIPT_RESULT_LABELS, thread.receipt.result)}
                           </dd>
                         </div>
                         <div className="flex justify-between gap-2">
@@ -657,7 +681,7 @@ export function InboxRightPanel({
                         <div className="flex justify-between gap-2">
                           <dt className="text-muted-foreground">核对状态</dt>
                           <dd className="font-medium text-foreground">
-                            {VERIFICATION_STATE_LABELS[thread.verification.state] ?? thread.verification.state}
+                            {translatePanelStatus(VERIFICATION_STATE_LABELS, thread.verification.state)}
                           </dd>
                         </div>
                         <div className="flex justify-between gap-2">
@@ -676,7 +700,7 @@ export function InboxRightPanel({
                         )}
                         {thread.verification.last_error && (
                           <div className="rounded bg-warning/10 px-2 py-1 text-[11px] text-warning-foreground">
-                            {reasons[thread.verification.last_error] ?? thread.verification.last_error}
+                            {reasons[thread.verification.last_error] ?? "未能完成自动核对"}
                           </div>
                         )}
                       </dl>
@@ -693,7 +717,7 @@ export function InboxRightPanel({
                           {thread.followup.latestTurn.text}
                         </p>
                         <div className="flex justify-between text-[11px] text-muted-foreground">
-                          <span>状态：{INTENT_STATUS_LABELS[thread.followup.latestTurn.status] ?? thread.followup.latestTurn.status}</span>
+                          <span>状态：{translatePanelStatus(VERIFICATION_STATE_LABELS, thread.followup.latestTurn.status)}</span>
                           {thread.followup.latestTurn.verifiedAt && (
                             <span>{compactTime(thread.followup.latestTurn.verifiedAt)}</span>
                           )}

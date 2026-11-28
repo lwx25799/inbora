@@ -231,6 +231,49 @@ test('InboxRightPanel renders customer, knowledge, and delivery tabs with honest
   expect(deliveryHtml).toContain('cmd-77');
   expect(deliveryHtml).toContain('proof-abc-999');
   expect(deliveryHtml).toContain('已回复');
+
+  const rawEnumHtml = renderToStaticMarkup(
+    createElement(InboxRightPanel, {
+      open: true,
+      activeTab: 'delivery',
+      onTabChange: () => {},
+      onClose: () => {},
+      thread: {
+        ...thread,
+        intent: { id: 'intent-99', status: 'INTENT_RECORDED' },
+        verification: {
+          state: 'REVIEW',
+          attempts: 3,
+          last_error: 'NO_COMPLETE_PROOF',
+          verified: 0,
+          checked_at: 1794054800000,
+        },
+        followup: {
+          draft: null,
+          eligible: true,
+          reason: null,
+          latestTurn: {
+            commandId: 'turn-1',
+            text: '续发消息',
+            status: 'EXHAUSTED',
+            reason: null,
+            intentId: null,
+            verifiedAt: null,
+          },
+        },
+      },
+      status,
+      readOnly: false,
+      block: '',
+      send: { commandId: 'cmd-88', status: 'SENDING', reason: null },
+    }),
+  );
+  expect(rawEnumHtml).toContain('已记录发送意图');
+  expect(rawEnumHtml).toContain('发送中');
+  expect(rawEnumHtml).toContain('需人工复核');
+  expect(rawEnumHtml).toContain('核验次数已用尽');
+  expect(rawEnumHtml).not.toContain('INTENT_RECORDED');
+  expect(rawEnumHtml).not.toContain('EXHAUSTED');
 });
 
 test('AccountsOverviewHeader handles empty and populated accounts safely without NaN', () => {
@@ -292,7 +335,7 @@ test('AutomationRuleSimulator distinguishes allowed, paused, AI_ASSISTED, and em
       emergencyStopped: false,
     }),
   );
-  expect(pausedHtml).toContain('已暂停：自动回复暂缓执行');
+  expect(pausedHtml).toContain('已暂停：自动回复与发送暂缓执行');
 
   const stopHtml = renderToStaticMarkup(
     createElement(AutomationRuleSimulator, {
@@ -323,22 +366,42 @@ test('buildRedactedAuditCsv prevents CSV formula injection and masks raw IDs', (
       entity_id: 'secret-event-123',
       detail_redacted: '=cmd|calc {"operatorId":"op-secret-9","note":"+test"}',
     },
+    {
+      time: '2026-11-28T06:01:00.000Z',
+      event_type: 'MANUAL_RETRY_AUTHORIZED',
+      entity_id: 'secret-intent-456',
+      detail_redacted: JSON.stringify({
+        eventId: 'evt-leak-1',
+        draftId: 'draft-leak-2',
+        previousIntentId: 'intent-leak-3',
+        eventIds: ['evt-a', 'evt-b'],
+        marked: 2,
+      }),
+    },
   ]);
   expect(csv).toContain('回复确认送达');
   expect(csv).toContain('对象 #1');
+  expect(csv).toContain('对象 #2');
+  expect(csv).toContain('marked=2');
   expect(csv).not.toContain('secret-event-123');
+  expect(csv).not.toContain('secret-intent-456');
   expect(csv).not.toContain('op-secret-9');
+  expect(csv).not.toContain('evt-leak-1');
+  expect(csv).not.toContain('draft-leak-2');
+  expect(csv).not.toContain('intent-leak-3');
+  expect(csv).not.toContain('evt-a');
   expect(csv).not.toContain('CONFIRMED');
   expect(csv).toContain("'=cmd|calc");
 });
 
-test('DirectMessageChat exposes role=log and LIMITED_AUTO takeover button when unowned', () => {
+test('DirectMessageChat exposes role=log and LIMITED_AUTO takeover button when unowned (including followup-allowed REPLIED)', () => {
   const thread = {
     ...makeThread(),
-    replyStatus: 'WAITING' as const,
-    intent: null,
-    receipt: null,
+    replyStatus: 'REPLIED' as const,
+    intent: { id: 'intent-done', status: 'CONFIRMED' },
+    receipt: { result: 'DELIVERED', verified_at: '2026-11-28T06:01:00.000Z', proof_ref: 'proof-done' },
     verification: undefined,
+    followup: { draft: null, eligible: true, reason: null, latestTurn: null },
   };
   const status = makeStatus({ configuredMode: 'LIMITED_AUTO', mode: 'LIMITED_AUTO' });
   const html = renderToStaticMarkup(
@@ -419,6 +482,12 @@ test('SystemSettingsView renders left section nav and emergency stop view withou
   expect(normalHtml).toContain('本机助手（16 工具）');
   expect(normalHtml).toContain('隐私与本地缓存');
   expect(normalHtml).not.toMatch(JARGON_PATTERN);
+
+  const mcpHtml = renderToStaticMarkup(
+    createElement(SystemSettingsView, { ...baseProps, initialSection: 'mcp' }),
+  );
+  expect(mcpHtml).toContain('inbora_send_reply');
+  expect(mcpHtml).not.toMatch(JARGON_PATTERN);
 
   const stoppedHtml = renderToStaticMarkup(
     createElement(SystemSettingsView, {

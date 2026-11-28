@@ -215,7 +215,6 @@ export function ReplyComposer(props: ReplyViewProps & { thread: Thread }) {
     !hasHumanOwnership &&
     !readOnly &&
     canFollowup &&
-    !completed &&
     status.configuredMode === 'LIMITED_AUTO';
   const originLabel = thread.draft ? draftOrigins.get(thread.draft.origin) : null;
   const activeModalKb = modalKbItems.filter(item => item.state === 'ACTIVE');

@@ -112,7 +112,9 @@ export function TopBar({
     : securityHoldCount > 0
       ? `${securityHoldCount} 项待核验`
       : onlineAccountsCount && onlineAccountsCount > 1
-        ? `${onlineAccountsCount} 个账号在线`
+        ? browserOpen
+          ? `主号在线 · 共 ${onlineAccountsCount} 个启用账号`
+          : `已启用 ${onlineAccountsCount} 个账号`
         : status.account?.identity && browserOpen
           ? "本地账号在线"
           : browserOpen
