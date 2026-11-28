@@ -1,5 +1,12 @@
 export type BrowserMode = 'headed' | 'headless';
-export interface BrowserStatus { state: string; mode: BrowserMode; loginRecovery?: boolean; version: string | null }
+export interface BrowserStatus {
+  state: string;
+  mode: BrowserMode;
+  loginRecovery?: boolean | undefined;
+  version: string | null;
+  hibernating?: boolean | undefined;
+  nextPollAt?: number | null | undefined;
+}
 export interface BrowserResourceIdentity { open: boolean; epoch: number; mode: BrowserMode; pageCount: number }
 
 export const browserResourceReasons=[
@@ -18,4 +25,30 @@ export interface BrowserResourceWindow {
 export interface BrowserResourcesSnapshot {
   state:BrowserResourceState;reason:BrowserResourceReason|null;intervalMs:number;sampledAt:number|null;
   segmentStartedAt:number|null;latest:BrowserResourceLatest|null;hour:BrowserResourceWindow|null;run:BrowserResourceWindow|null;
+}
+
+export interface FleetSlotSummary {
+  readonly activeResidentCount:number;
+  readonly activeRotatingSlots:number;
+  readonly hibernatingCount:number;
+}
+
+export interface FleetBrowserResourceLatest {
+  treeCount:number;
+  processCount:number;
+  workingSetBytes:number;
+  privateBytes:number;
+  cpuSeconds:number;
+  elapsedMs:number;
+}
+
+export interface FleetBrowserResourcesSnapshot {
+  state:BrowserResourceState;
+  reason:BrowserResourceReason|null;
+  intervalMs:number;
+  sampledAt:number|null;
+  latest:FleetBrowserResourceLatest|null;
+  hour:BrowserResourceWindow|null;
+  run:BrowserResourceWindow|null;
+  slots:FleetSlotSummary|null;
 }

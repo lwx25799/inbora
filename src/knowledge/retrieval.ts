@@ -547,13 +547,13 @@ function executeRetrieval(
   const minScore=options.minScore??DEFAULT_MIN_SCORE;
   const analysis=analyzeQuery(query);
   const onnxStatus=options.embeddingManager
-    ?options.embeddingManager.inspectStatus()
+    ?options.embeddingManager.inspectStatus(accountId)
     :defaultFallbackEmbeddingStatus(options.now);
 
   const queryVector=options.queryVector!==undefined
     ?options.queryVector
     :(onnxStatus.engineMode==='HYBRID_ONNX'&&options.embeddingManager
-      ?options.embeddingManager.embedQuerySync(query)
+      ?options.embeddingManager.embedQuerySync(query,accountId)
       :null);
   const canUseVectors=Boolean(queryVector&&queryVector.length>0);
 

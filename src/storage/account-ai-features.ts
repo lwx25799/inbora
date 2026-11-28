@@ -2,7 +2,10 @@ import type Database from "better-sqlite3";
 import {
   accountAiFeaturesSchema,
   DEFAULT_ACCOUNT_AI_FEATURES,
+  retrievalPolicySchema,
   type AccountAiFeatures,
+  type AccountAiFeaturesInput,
+  type RetrievalPolicy,
 } from "../contracts/ai-runtime.js";
 import { Blocked } from "../core/contracts.js";
 
@@ -22,6 +25,7 @@ function cloneDefaults(): AccountAiFeatures {
     enabledBusinessTools: [],
     toolEndpoints: {},
     syncCustomerAvatars: DEFAULT_ACCOUNT_AI_FEATURES.syncCustomerAvatars,
+    retrievalPolicy: DEFAULT_ACCOUNT_AI_FEATURES.retrievalPolicy,
   };
 }
 
@@ -38,7 +42,30 @@ function normalizeFeatures(input: AccountAiFeatures): AccountAiFeatures {
     enabledBusinessTools: [...new Set(input.enabledBusinessTools)],
     toolEndpoints,
     syncCustomerAvatars: input.syncCustomerAvatars,
+    retrievalPolicy: input.retrievalPolicy,
   };
+}
+
+/** 纯只读检查是否存在任意账号显式启用了 LOCAL_ONNX 检索策略。 */
+export function hasAnyLocalOnnxRetrievalPolicy(db: Database.Database): boolean {
+  const hasTable = Boolean(
+    db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?").get(TABLE),
+  );
+  if (!hasTable) return false;
+  const rows = db.prepare("SELECT features_json FROM account_ai_features").all() as {
+    features_json: string;
+  }[];
+  for (const row of rows) {
+    try {
+      const parsed = accountAiFeaturesSchema.safeParse(JSON.parse(row.features_json));
+      if (parsed.success && parsed.data.retrievalPolicy === "LOCAL_ONNX") {
+        return true;
+      }
+    } catch {
+      /* 忽略损坏记录，不阻塞其余账号判定 */
+    }
+  }
+  return false;
 }
 
 /** Per-account AI capability flags stored lazily in `account_ai_features`. */
@@ -70,7 +97,7 @@ export class AccountAiFeaturesStore {
     }
   }
 
-  save(input: AccountAiFeatures): AccountAiFeatures {
+  save(input: AccountAiFeaturesInput): AccountAiFeatures {
     const parsed = accountAiFeaturesSchema.safeParse(input);
     if (!parsed.success) {
       throw new Blocked("INVALID_ACCOUNT_AI_FEATURES");
@@ -92,8 +119,7 @@ export class AccountAiFeaturesStore {
     return normalized;
   }
 
-  /** Atomically patches only `syncCustomerAvatars`, preserving all other account AI flags. */
-  setSyncCustomerAvatars(enabled: boolean): AccountAiFeatures {
+  private patchFeatures(mutate: (current: AccountAiFeatures) => AccountAiFeatures): AccountAiFeatures {
     const updatedAt = this.now();
     let saved = cloneDefaults();
     this.db.transaction(() => {
@@ -110,7 +136,7 @@ export class AccountAiFeaturesStore {
           current = cloneDefaults();
         }
       }
-      saved = { ...current, syncCustomerAvatars: Boolean(enabled) };
+      saved = mutate(current);
       this.db
         .prepare(
           `INSERT INTO account_ai_features (account_id, features_json, updated_at)
@@ -122,5 +148,19 @@ export class AccountAiFeaturesStore {
         .run(this.accountId, JSON.stringify(saved), updatedAt);
     }).immediate();
     return saved;
+  }
+
+  /** Atomically patches only `syncCustomerAvatars`, preserving all other account AI flags. */
+  setSyncCustomerAvatars(enabled: boolean): AccountAiFeatures {
+    return this.patchFeatures((current) => ({ ...current, syncCustomerAvatars: Boolean(enabled) }));
+  }
+
+  /** 原子更新当前账号的检索策略（retrievalPolicy），保留其余 AI 开关配置。 */
+  setRetrievalPolicy(policy: RetrievalPolicy): AccountAiFeatures {
+    const parsedPolicy = retrievalPolicySchema.safeParse(policy);
+    if (!parsedPolicy.success) {
+      throw new Blocked("INVALID_ACCOUNT_AI_FEATURES");
+    }
+    return this.patchFeatures((current) => ({ ...current, retrievalPolicy: parsedPolicy.data }));
   }
 }

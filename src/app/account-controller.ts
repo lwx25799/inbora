@@ -36,6 +36,8 @@ import {
 } from './isolated-douyin-connector.js';
 import { MockAccountRuntime, type SharedMockModels } from './mock-account-runtime.js';
 import { OfficialChannelManager, type OfficialChannelManagerOptions } from './official-channel-manager.js';
+import { type BrowserSlotScheduler, createAccountSlotScheduler, mergeAccountSlotStatus, startAccountSlotLifecycle, syncAccountControllerSlots } from './browser-slot-scheduler.js';
+import { attachFleetBrowserResources, detachFleetBrowserResources, type FleetBrowserResources } from '../observability/fleet-browser-resources.js';
 import { readAccountAvatarPreview, readAnalyticsSummary } from './service-guards.js';
 import { WebAccountRuntime } from './web-account-runtime.js';
 
@@ -127,11 +129,23 @@ export class AccountController {
   private globalRecover?: (parentToken: string) => Promise<void>;
   private officialManager: OfficialChannelManager | null = null;
   private officialOptions: OfficialChannelManagerOptions = {};
+  readonly slotScheduler: BrowserSlotScheduler;
+  private fleet: FleetBrowserResources | null = null;
+  private closing: Promise<void> | null = null;
+  private readonly isSlotExcluded = (accountId: AccountId): boolean =>
+    this.closingWebAccounts.has(accountId) || this.deletingAccounts.has(accountId);
+  private readonly syncActiveSlots = (): void => {
+    if (!this.closing && this.events.db.open) {
+      syncAccountControllerSlots(this.slotScheduler, this.events.db, this.now, this.primary, this.webRuntimes, this.isSlotExcluded);
+    }
+  };
 
   constructor(private readonly events: EventStore, private readonly primary: PlatformConnector,
     private readonly now: () => number, private readonly primaryAuthority: WorkbenchAuthority,
     private readonly sharedModels: () => SharedMockModels) {
     this.registry.register(primary);
+    this.slotScheduler = createAccountSlotScheduler(events, now,
+      id => this.updates.emit('update', id, { event: 'status_updated' }), () => this.abortWorkerSends());
   }
 
   configurePrimaryLifecycle(hooks: { isIdle: () => boolean; prepareDelete: () => Promise<void> }): void {
@@ -155,6 +169,7 @@ export class AccountController {
   }
 
   onGlobalEmergencyResumed(): void {
+    this.slotScheduler.setEmergencyStopped(false);
     for (const [accountId, runtime] of this.webRuntimes) {
       if (this.recoveringWebAccounts.has(accountId)) continue;
       if (readAccountHolds({ accountId, db: this.events.db }).length > 0) continue;
@@ -216,6 +231,8 @@ export class AccountController {
     if (this.storage) {
       void flushPendingAccountCleanups(runtimeRoot, this.protectedAccountPaths(this.storage)).catch(() => {});
     }
+    startAccountSlotLifecycle(this.slotScheduler, this.events, this.now, this.primary, this.webRuntimes, this.isSlotExcluded, this.syncActiveSlots);
+    this.fleet = attachFleetBrowserResources(this.events.db, runtimeRoot, this.now, this.slotScheduler, this.fleet, this.syncActiveSlots);
   }
 
   getMockConnector(accountId: AccountId): MockPlatformConnector | undefined {
@@ -318,6 +335,7 @@ export class AccountController {
   }
 
   abortWorkerSends(): void {
+    this.slotScheduler.setEmergencyStopped(true);
     if (this.primary instanceof IsolatedDouyinConnector) this.primary.abortInFlight();
     this.officialManager?.onEmergencyStop();
     for (const runtime of this.webRuntimes.values()) runtime.abortInFlight();
@@ -437,9 +455,11 @@ export class AccountController {
               this.webOptions.allowFixture !== undefined ? { allowFixture: this.webOptions.allowFixture } : undefined,
             ))
           : undefined;
-        return { ...this.withCapabilities(account, connector), connected, connectorState,
+        return mergeAccountSlotStatus(this.slotScheduler, account.id, this.usesWebBrowser(account), {
+          ...this.withCapabilities(account, connector), connected, connectorState,
           ...(calibrated !== undefined ? { calibrated } : {}),
-          ...(transport?.transport === 'official_api' ? { transportStatus: transport } : {}) };
+          ...(transport?.transport === 'official_api' ? { transportStatus: transport } : {}),
+        });
       }
       case 'getOfficialChannelConfig': {
         const account = storage.getAccount(command.accountRef);
@@ -477,6 +497,7 @@ export class AccountController {
               requireSafe((!connector || connector.isIdle()) && (!runtime || runtime.isIdle())
                 && (!webRuntime || webRuntime.isIdle() || existing?.status === 'DISCONNECTED')
                 && !this.closingWebAccounts.has(command.accountRef)
+                && !this.slotScheduler.isBusy(command.accountRef)
                 && (!this.officialManager || this.officialManager.isIdle(command.accountRef))
                 && !this.hasInFlightIntent(command.accountRef), 'ACCOUNT_OPERATION_IN_PROGRESS');
             }
@@ -491,9 +512,11 @@ export class AccountController {
             }
             if (webRuntime) {
               this.closingWebAccounts.add(account.id);
+              this.slotScheduler.unregister(account.id);
               try {
                 await webRuntime.close();
                 this.webRuntimes.delete(account.id);
+                syncAccountControllerSlots(this.slotScheduler, this.events.db, this.now, this.primary, this.webRuntimes, this.isSlotExcluded);
                 this.rebuildRegistry();
               } finally {
                 this.closingWebAccounts.delete(account.id);
@@ -557,10 +580,12 @@ export class AccountController {
               requireSafe(
                 this.primary.isIdle()
                 && (!this.primaryHooks || this.primaryHooks.isIdle())
+                && !this.slotScheduler.isBusy(command.accountRef)
                 && !hasActiveMediaUploads(command.accountRef, this.now())
                 && !this.hasInFlightIntent(command.accountRef),
                 'ACCOUNT_DELETE_BUSY',
               );
+              this.slotScheduler.unregister(command.accountRef);
               if (this.primaryHooks) await this.primaryHooks.prepareDelete();
               else await this.primary.close();
             } else {
@@ -569,6 +594,7 @@ export class AccountController {
                 && (!runtime || runtime.isIdle())
                 && (!webRuntime || webRuntime.isIdle())
                 && !this.closingWebAccounts.has(command.accountRef)
+                && !this.slotScheduler.isBusy(command.accountRef)
                 && (!this.officialManager || this.officialManager.isIdle(command.accountRef))
                 && !hasActiveMediaUploads(command.accountRef, this.now())
                 && !this.hasInFlightIntent(command.accountRef),
@@ -582,6 +608,7 @@ export class AccountController {
               }
               if (webRuntime) {
                 this.closingWebAccounts.add(command.accountRef);
+                this.slotScheduler.unregister(command.accountRef);
                 try {
                   await webRuntime.close();
                   this.webRuntimes.delete(command.accountRef);
@@ -621,6 +648,7 @@ export class AccountController {
             return account;
           } finally {
             this.deletingAccounts.delete(command.accountRef);
+            syncAccountControllerSlots(this.slotScheduler, this.events.db, this.now, this.primary, this.webRuntimes, this.isSlotExcluded);
           }
         });
       }
@@ -714,6 +742,7 @@ export class AccountController {
     });
     this.registry.register(runtime.connector);
     this.webRuntimes.set(account.id, runtime);
+    syncAccountControllerSlots(this.slotScheduler, this.events.db, this.now, this.primary, this.webRuntimes, this.isSlotExcluded);
   }
 
   private connectorFor(account: AccountSummary): PlatformConnector | undefined {
@@ -740,14 +769,22 @@ export class AccountController {
     for (const connector of this.officialManager?.activeConnectors() ?? []) this.registry.register(connector);
   }
 
-  async close(): Promise<void> {
-    const closing = [...this.temporary].map(([id, connector]) => this.mockRuntimes.get(id)?.close() ?? connector.close());
-    const closingWeb = [...this.webRuntimes.values()].map(runtime => runtime.close());
-    this.temporary.clear();
-    this.mockRuntimes.clear();
-    this.webRuntimes.clear();
-    const officialClose = this.officialManager?.close() ?? Promise.resolve();
-    this.rebuildRegistry();
-    await Promise.all([...closing, ...closingWeb, officialClose]);
+  close(): Promise<void> {
+    if (this.closing) return this.closing;
+    const task = (async () => {
+      await this.slotScheduler.close();
+      await detachFleetBrowserResources(this.events.db, this.fleet, this.slotScheduler);
+      const closing = [...this.temporary].map(([id, connector]) =>
+        (this.mockRuntimes.get(id)?.close() ?? connector.close()).then(() => {
+          this.temporary.delete(id); this.mockRuntimes.delete(id);
+        }));
+      const closingWeb = [...this.webRuntimes].map(([id, runtime]) =>
+        runtime.close().then(() => { this.webRuntimes.delete(id); }));
+      const results = await Promise.allSettled([...closing, ...closingWeb, this.officialManager?.close() ?? Promise.resolve()]);
+      this.rebuildRegistry();
+      const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+      if (failed) throw failed.reason;
+    })().finally(() => { if (this.closing === task) this.closing = null; });
+    return (this.closing = task);
   }
 }

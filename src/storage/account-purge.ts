@@ -168,8 +168,8 @@ export function purgeAccountDatabaseRows(
     'chat_messages', 'thread_ownership', 'legacy_target_aliases', 'account_pauses', 'account_cursors',
     'account_observations', 'account_channel_capabilities', 'account_client_state', 'account_collection_config',
     'account_audit_links', 'account_budget_ledger', 'account_model_routes', 'account_ai_features',
-    'local_media_assets', 'reply_pipeline_settings', 'rhythm_account_state', 'handoff_attributions',
-    'faq_suggestion_candidates',
+    'account_resource_tier', 'local_media_assets', 'reply_pipeline_settings', 'rhythm_account_state',
+    'handoff_attributions', 'faq_suggestion_candidates',
   ] as const) {
     deleteFromIfExists(db, table, 'account_id=?', accountId);
   }

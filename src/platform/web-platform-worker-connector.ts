@@ -154,6 +154,7 @@ export class WebPlatformWorkerConnector implements PlatformConnector {
   private opening: Promise<void> | undefined;
   private closing = false;
   private recoveringLogin = false;
+  private finishingRecovery = false;
   private activeBrowserMode: BrowserMode = 'headless';
   private readonly identities = new Map<Channel, CapabilityIdentity>();
   private activeSend: { intentId: string; validate: () => void } | undefined;
@@ -190,14 +191,14 @@ export class WebPlatformWorkerConnector implements PlatformConnector {
   }
 
   get loginRecovery(): boolean {
-    return this.recoveringLogin;
+    return this.recoveringLogin || this.finishingRecovery;
   }
 
   status() {
     const open = this.resourceIdentity().open;
     const state = !open
       ? 'CLOSED'
-      : this.recoveringLogin || this.activeBrowserMode === 'headed'
+      : this.loginRecovery || this.activeBrowserMode === 'headed'
         ? 'OPEN_UNVERIFIED'
         : this.identities.size > 0
           ? 'OPEN'
@@ -206,7 +207,7 @@ export class WebPlatformWorkerConnector implements PlatformConnector {
       state,
       mode: open ? this.activeBrowserMode : ('headless' as const),
       version: this.host.pid ? this.workerState?.version ?? null : null,
-      ...(this.recoveringLogin ? { loginRecovery: true } : {}),
+      ...(this.loginRecovery ? { loginRecovery: true } : {}),
     };
   }
 
@@ -327,10 +328,15 @@ export class WebPlatformWorkerConnector implements PlatformConnector {
 
   async finishLoginRecovery(): Promise<boolean> {
     if (!this.recoveringLogin) return false;
+    this.finishingRecovery = true;
     this.recoveringLogin = false;
-    await this.close();
-    await this.open('headless');
-    return true;
+    try {
+      await this.close();
+      await this.open('headless');
+      return true;
+    } finally {
+      this.finishingRecovery = false;
+    }
   }
   async completeLoginIfVerified(): Promise<boolean> { return false; }
   async openStoredMessage(): Promise<never> { throw new Blocked('WORKER_MANUAL_RECOVERY_UNAVAILABLE'); }
@@ -434,7 +440,7 @@ export class WebPlatformWorkerConnector implements PlatformConnector {
   }
 
   identity(channel: Channel): CapabilityIdentity | null {
-    return this.recoveringLogin || this.activeBrowserMode !== 'headless'
+    return this.loginRecovery || this.activeBrowserMode !== 'headless'
       ? null
       : this.resourceIdentity().open
         ? this.identities.get(channel) ?? null
@@ -442,7 +448,7 @@ export class WebPlatformWorkerConnector implements PlatformConnector {
   }
 
   async refreshIdentity(channel: Channel): Promise<CapabilityIdentity | null> {
-    if (this.recoveringLogin || this.activeBrowserMode !== 'headless') return null;
+    if (this.loginRecovery || this.activeBrowserMode !== 'headless') return null;
     if (!this.resourceIdentity().open) return null;
     this.identities.delete(channel);
     const identity = await this.invoke(channel, () => this.host.identity(channel, this.store.accountOwnId() || undefined));

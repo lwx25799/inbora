@@ -258,7 +258,9 @@ export class BrowserService {
   }
   async finishLoginRecovery(generation=this.loginGeneration):Promise<boolean>{
     if(generation!==this.loginGeneration)return false;
-    await this.changeMode('headless');
+    try{await this.changeMode('headless');}catch(error){
+      if(generation===this.loginGeneration&&!this.owner){this.recoveringLogin=false;this.autoFinishLogin=true;}throw error;
+    }
     if(generation!==this.loginGeneration)return false;
     for(const channel of ['COMMENT_NOTIFICATION','DIRECT_MESSAGE'] as const)await this.readIdentity(channel);
     if(generation!==this.loginGeneration)return false;
@@ -323,7 +325,7 @@ export class BrowserService {
     if(this.modeTransition)await this.modeTransition.catch(()=>{});
     const task=(async()=>{
       check?.();
-      if(this.opening)await this.opening;
+      if(this.opening)await this.opening.catch(()=>{});
       if(this.closing)await this.closing;
       check?.();
       const owner=this.owner;
@@ -407,6 +409,7 @@ export class BrowserService {
     if (owner) this.epoch++;
     this.currentIdentity.clear();
     this.state = "CLOSED";
+    this.recoveringLogin = false; this.autoFinishLogin = true;
     if (owner) {
       this.closing = owner.actor.run(async() => {
         // Preserve the authorized positions before the old holder releases its Profile.
