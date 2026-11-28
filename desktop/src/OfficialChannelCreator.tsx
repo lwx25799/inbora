@@ -19,16 +19,20 @@ const btnPrimaryCls = 'inline-flex h-8 shrink-0 cursor-pointer items-center just
 
 export interface OfficialChannelCreatorProps {
   disabled: boolean;
+  initialPlatform?: OfficialApiPlatformId;
   onRegistered: (notice: string, accountRef: string) => Promise<void>;
   onClose: () => void;
 }
 
 export function OfficialChannelCreator({
   disabled,
+  initialPlatform,
   onRegistered,
   onClose,
 }: OfficialChannelCreatorProps) {
-  const [platform, setPlatform] = useState<OfficialApiPlatformId>(WECOM_AIBOT_PLATFORM_ID);
+  const [platform, setPlatform] = useState<OfficialApiPlatformId>(
+    initialPlatform ?? WECOM_AIBOT_PLATFORM_ID,
+  );
   const [displayLabel, setDisplayLabel] = useState('');
   const [botId, setBotId] = useState('');
   const [wecomSecret, setWecomSecret] = useState('');

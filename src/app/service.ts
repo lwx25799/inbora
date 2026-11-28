@@ -125,6 +125,10 @@ export class ClientService {
       state: this.suggestionState(), signal: this.modelAbort.signal,
     }));
     this.accounts.configureGlobalRecovery(t => this.dispatch(t, { command: "resume", eventId: null }).then(() => undefined));
+    this.accounts.configurePrimaryLifecycle({
+      isIdle: () => !this.autoTask && !this.onlineKeeper.busy && !this.syncRunner.busy && !this.modelPending.size && !this.collector?.status().running && this.browser.isIdle(),
+      prepareDelete: async () => { this.suspendForVisible(true); this.dialogs.clear(); this.maintenance.cancel(); await this.browser.close(); },
+    });
     this.authority.recover();
     this.knowledge = new ReplyKnowledgeService(store, this.authority, browser.root, () => ({
       settings: this.projectedSettings(),
@@ -468,6 +472,7 @@ export class ClientService {
     const c = commandSchema.parse(raw);
     if (c.command === "getAnalytics" || c.command === "getAvatarPreview") this.authority.checkReadOnlyOperator(token); else if (c.command !== "accounts") this.authority.operator(token);
     if (accountRef !== this.accountId) return this.accounts.dispatchMock(accountRef, token, c);
+    this.accounts.assertPrimaryDispatchAllowed(c.command);
     if (c.command === "emergencyStop") {
       this.authority.operator(token, "CONTROL");
       this.accounts.abortWorkerSends();

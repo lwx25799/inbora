@@ -20,6 +20,7 @@ const nonRunningConnectorStates = new Set([
   'DISCONNECTED',
   'UNAVAILABLE',
   'OPEN_UNVERIFIED',
+  'OPEN_IDENTITY_UNVERIFIED',
   'ACCOUNT_CHANGED',
   'ERROR',
   'LOGIN_RECOVERY',
@@ -147,7 +148,7 @@ export function resolveWebChannelPresentation({
     };
   }
 
-  if (state === 'OPEN_UNVERIFIED') {
+  if (state === 'OPEN_UNVERIFIED' || state === 'OPEN_IDENTITY_UNVERIFIED') {
     return {
       badgeVariant: 'warning',
       stateLabel: '已打开 · 待身份核验',

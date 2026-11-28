@@ -280,6 +280,8 @@ test('WebChannelCreator registers Xiaohongshu and Bilibili accounts and reuses c
 
   const view = mount(WebChannelCreator, { runtime: 'rt-basic', disabled: false, onRegistered, onClose });
   try {
+    const xhsSwitch = findElements(view.tree(), el => el.type === 'button' && textOf(el).includes('小红书'))[0]!;
+    (xhsSwitch.props.onClick as () => void)();
     (findInputByLabel(view.tree(), '展示名称').props.onChange as (e: { target: { value: string } }) => void)({
       target: { value: '小红书客服主号' },
     });
@@ -336,7 +338,7 @@ test('WebChannelCreator registers Xiaohongshu and Bilibili accounts and reuses c
 test('WebChannelCreator retains unresolved registration across remounts and reconciles by deterministic accountRef', async () => {
   // Case A: registration committed on backend while IPC response was lost, then user closed and reopened form.
   let committedAccount: AccountSummary | null = null;
-  const onRegisteredCommitted = vi.fn<(notice: string, accountRef: string) => Promise<void>>(async () => {});
+  const onRegisteredCommitted = vi.fn<(notice: string, account: AccountSummary) => Promise<void>>(async () => {});
   const onClose = vi.fn();
   invokeMock.mockImplementation(async (_cmd, args) => {
     const body = (args as { body?: { action?: string; accountId?: string; displayLabel?: string } })?.body;
@@ -380,7 +382,7 @@ test('WebChannelCreator retains unresolved registration across remounts and reco
   });
   try {
     await vi.waitFor(() => expect(onRegisteredCommitted).toHaveBeenCalledTimes(1));
-    expect(onRegisteredCommitted.mock.calls[0]?.[1]).toBe(committedAccount!.accountRef);
+    expect(onRegisteredCommitted.mock.calls[0]?.[1]?.accountRef).toBe(committedAccount!.accountRef);
     const regCalls = invokeMock.mock.calls.filter(
       c => (c[1] as { body?: { action?: string } })?.body?.action === 'registerAccount',
     );
@@ -441,7 +443,7 @@ test('WebChannelCreator retains unresolved registration across remounts and reco
   // Case C: empty listAccounts on remount followed by delayed backend commit stays locked onto original commandId.
   invokeMock.mockReset();
   let delayedCommitted: AccountSummary | null = null;
-  const onRegisteredDelayed = vi.fn<(notice: string, accountRef: string) => Promise<void>>(async () => {});
+  const onRegisteredDelayed = vi.fn<(notice: string, account: AccountSummary) => Promise<void>>(async () => {});
   invokeMock.mockImplementation(async (_cmd, args) => {
     const body = (args as { body?: { action?: string; accountId?: string; displayLabel?: string } })?.body;
     if (body?.action === 'listAccounts') {
@@ -493,7 +495,7 @@ test('WebChannelCreator retains unresolved registration across remounts and reco
     };
     (findButton(delayed2.tree(), '添加账号').props.onClick as () => void)();
     await vi.waitFor(() => expect(onRegisteredDelayed).toHaveBeenCalledTimes(1));
-    expect(onRegisteredDelayed.mock.calls[0]?.[1]).toBe(originalArgs.body.accountId);
+    expect(onRegisteredDelayed.mock.calls[0]?.[1]?.accountRef).toBe(originalArgs.body.accountId);
     expect(invokeMock.mock.calls.filter(
       c => (c[1] as { body?: { action?: string } })?.body?.action === 'registerAccount',
     )).toHaveLength(1);
@@ -570,7 +572,7 @@ test('AccountPlatformPanel distinguishes calibrated running vs closed/unverified
     const html = panel.markup();
     expect(platformNames[XIAOHONGSHU_PLATFORM_ID]).toBe('小红书');
     expect(platformNames[BILIBILI_PLATFORM_ID]).toBe('B 站');
-    expect(html).toContain('添加小红书 / B 站账号');
+    expect(html).toContain('添加网页账号');
     expect(html).toContain('小红书客服主号 · 小红书');
     expect(html).toContain('B 站官方号 · B 站');
     expect(html).toContain('已打开 · 待身份核验');
@@ -611,7 +613,7 @@ test('AccountPlatformPanel distinguishes calibrated running vs closed/unverified
       expect(updated.slice(biliIdx, nextIdx)).not.toContain('后台静音运行');
     });
 
-    (findButton(panel.tree(), '添加小红书 / B 站账号').props.onClick as () => void)();
+    (findButton(panel.tree(), '添加网页账号').props.onClick as () => void)();
     expect(panel.markup()).toContain('选择网页渠道平台');
   } finally {
     panel.unmount();
@@ -637,7 +639,7 @@ test('Parent list refresh reconciles locked unresolved registration in sync with
     return {};
   });
 
-  const onReg = vi.fn<(notice: string, accountRef: string) => Promise<void>>(async () => {});
+  const onReg = vi.fn<(notice: string, account: AccountSummary) => Promise<void>>(async () => {});
   const creator = mount(WebChannelCreator, { runtime: 'rt-parent-sync', disabled: false, onRegistered: onReg, onClose: () => {} });
   try {
     (findInputByLabel(creator.tree(), '展示名称').props.onChange as (e: { target: { value: string } }) => void)({ target: { value: '小红书联动号' } });
@@ -764,7 +766,7 @@ test('AccountsView handles closed/unverified/unavailable/emergency-stopped/error
       if (scenario.forbidSuccessBadge) expect(cardHtml, scenario.label).not.toContain('bg-success');
       if (scenario.forbidUncalibrated) expect(fullHtml, scenario.label).not.toContain('未校准真实页');
       expect(fullHtml).not.toContain('同步顶部通知（独立来源）');
-      expect(fullHtml).not.toContain('打开登录窗口');
+      expect(fullHtml).toContain('打开登录窗口');
       expect(fullHtml).not.toContain('后台静音 Edge');
     } finally {
       view.unmount();

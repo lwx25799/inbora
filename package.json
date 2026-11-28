@@ -14,6 +14,7 @@
   "packageManager": "pnpm@11.25.0",
   "scripts": {
     "inbora": "tsx src/cli.ts",
+    "auth:server": "tsx src/auth-server/index.ts",
     "typecheck": "tsc --noEmit && tsc -p desktop/tsconfig.json",
     "test": "vitest run tests/unit && vitest run --config desktop/vite.config.ts desktop/src",
     "test:integration": "vitest run tests/integration",

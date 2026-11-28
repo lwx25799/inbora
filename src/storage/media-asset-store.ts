@@ -66,6 +66,26 @@ interface UploadSession {
 }
 
 const activeUploads = new Map<string, UploadSession>();
+const inFlightMediaWrites = new Map<string, number>();
+
+function beginMediaWrite(accountId: string): void {
+  inFlightMediaWrites.set(accountId, (inFlightMediaWrites.get(accountId) ?? 0) + 1);
+}
+
+function endMediaWrite(accountId: string): void {
+  const next = (inFlightMediaWrites.get(accountId) ?? 1) - 1;
+  if (next <= 0) inFlightMediaWrites.delete(accountId);
+  else inFlightMediaWrites.set(accountId, next);
+}
+
+/** Returns true while an account has an active upload session or in-flight local media commit. */
+export function hasActiveMediaUploads(accountId: string, nowMs = Date.now()): boolean {
+  if ((inFlightMediaWrites.get(accountId) ?? 0) > 0) return true;
+  for (const session of activeUploads.values()) {
+    if (session.accountId === accountId && session.expiresAt > nowMs) return true;
+  }
+  return false;
+}
 
 export interface VerifiedMediaAsset {
   summary: MediaAssetSummary;
@@ -145,6 +165,13 @@ export class MediaAssetStore {
     requireSafe(!dirStats.isSymbolicLink() && dirStats.isDirectory(), "MEDIA_ASSET_INVALID");
   }
 
+  private assertAccountExists(): void {
+    if (this.db.pragma("user_version", { simple: true }) === 4) {
+      const exists = this.db.prepare("SELECT 1 FROM accounts WHERE id=?").get(this.accountId);
+      requireSafe(exists, "ACCOUNT_NOT_FOUND");
+    }
+  }
+
   private insertAssetRecord(
     id: string,
     name: string,
@@ -155,6 +182,7 @@ export class MediaAssetStore {
     createdAt: number,
   ): void {
     this.db.transaction(() => {
+      this.assertAccountExists();
       this.db.exec(CREATE_TABLE_SQL);
       this.db
         .prepare(
@@ -245,9 +273,11 @@ export class MediaAssetStore {
     const sha256 = createHash("sha256").update(bytes).digest("hex");
     const createdAt = this.now();
 
-    await this.ensureMediaDir();
     const tempPath = join(this.mediaDir, `.tmp-${id}`);
+    beginMediaWrite(this.accountId);
     try {
+      this.assertAccountExists();
+      await this.ensureMediaDir();
       await writeFile(tempPath, bytes, { mode: 0o600 });
       await rename(tempPath, target);
       this.insertAssetRecord(id, cleanName, mimeType, bytes.byteLength, sha256, fileName, createdAt);
@@ -255,6 +285,7 @@ export class MediaAssetStore {
       await rm(target, { force: true }).catch(() => {});
       throw error;
     } finally {
+      endMediaWrite(this.accountId);
       await rm(tempPath, { force: true }).catch(() => {});
     }
 
@@ -276,35 +307,37 @@ export class MediaAssetStore {
     }
     requireSafe(SHA256_RE.test(input.sha256), "MEDIA_ASSET_INVALID");
 
-    await this.pruneExpiredUploads();
-    requireSafe(activeUploads.size < MAX_ACTIVE_UPLOADS, "MEDIA_ASSET_INVALID");
-    await this.ensureMediaDir();
-
     const uploadId = randomUUID();
     const tempPath = join(this.mediaDir, `.tmp-${uploadId}`);
+    beginMediaWrite(this.accountId);
     try {
+      this.assertAccountExists();
+      await this.pruneExpiredUploads();
+      requireSafe(activeUploads.size < MAX_ACTIVE_UPLOADS, "MEDIA_ASSET_INVALID");
+      await this.ensureMediaDir();
       await writeFile(tempPath, Buffer.alloc(0), { mode: 0o600 });
+      const createdAt = this.now();
+      activeUploads.set(uploadId, {
+        uploadId,
+        accountId: this.accountId,
+        mediaDir: this.mediaDir,
+        tempPath,
+        name: cleanName,
+        mimeType: input.mimeType,
+        expectedBytes: input.bytes,
+        expectedSha256: input.sha256,
+        nextIndex: 0,
+        receivedBytes: 0,
+        hasher: createHash("sha256"),
+        createdAt,
+        expiresAt: createdAt + UPLOAD_TTL_MS,
+      });
     } catch (error) {
       await rm(tempPath, { force: true }).catch(() => {});
       throw error;
+    } finally {
+      endMediaWrite(this.accountId);
     }
-
-    const createdAt = this.now();
-    activeUploads.set(uploadId, {
-      uploadId,
-      accountId: this.accountId,
-      mediaDir: this.mediaDir,
-      tempPath,
-      name: cleanName,
-      mimeType: input.mimeType,
-      expectedBytes: input.bytes,
-      expectedSha256: input.sha256,
-      nextIndex: 0,
-      receivedBytes: 0,
-      hasher: createHash("sha256"),
-      createdAt,
-      expiresAt: createdAt + UPLOAD_TTL_MS,
-    });
     return { uploadId, chunkLimit: MAX_MEDIA_CHUNK_CHARS };
   }
 
@@ -377,6 +410,7 @@ export class MediaAssetStore {
     const target = this.safeAssetPath(fileName);
     const createdAt = this.now();
 
+    beginMediaWrite(this.accountId);
     try {
       requireSafe(createdAt <= session.expiresAt, "MEDIA_UPLOAD_EXPIRED");
       requireSafe(session.receivedBytes === session.expectedBytes, "MEDIA_ASSET_INVALID");
@@ -413,6 +447,7 @@ export class MediaAssetStore {
         createdAt,
       };
     } finally {
+      endMediaWrite(this.accountId);
       await rm(session.tempPath, { force: true }).catch(() => {});
     }
   }

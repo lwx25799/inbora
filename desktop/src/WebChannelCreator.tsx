@@ -2,11 +2,13 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import {
   accountRegistrationUnconfirmed,
   BILIBILI_PLATFORM_ID,
+  DOUYIN_PLATFORM_ID,
   listAccountsV2,
   mockRegistrationAccountRef,
   registerWebAccountV2,
   XIAOHONGSHU_PLATFORM_ID,
-  type WebBrowserPlatformId,
+  type AccountSummary,
+  type AddableWebPlatformId,
 } from './api';
 import { explainSafe, extractErrorCode } from './error-messages';
 
@@ -20,7 +22,7 @@ export interface PendingWebRegistration {
   key: string;
   commandId: string;
   accountRef: string;
-  platform: WebBrowserPlatformId;
+  platform: AddableWebPlatformId;
   displayLabel: string;
   ownId: string;
 }
@@ -41,23 +43,26 @@ export function clearPendingWebRegistration(runtime: string): void {
 export interface WebChannelCreatorProps {
   runtime?: string;
   disabled: boolean;
-  onRegistered: (notice: string, accountRef: string) => Promise<void>;
+  initialPlatform?: AddableWebPlatformId | undefined;
+  onRegistered: (notice: string, account: AccountSummary) => Promise<void>;
   onClose: () => void;
 }
 
-function platformDisplayName(platform: WebBrowserPlatformId): string {
+function platformDisplayName(platform: AddableWebPlatformId): string {
+  if (platform === DOUYIN_PLATFORM_ID) return '个人抖音';
   return platform === XIAOHONGSHU_PLATFORM_ID ? '小红书' : 'B 站';
 }
 
 export function WebChannelCreator({
   runtime = 'default',
   disabled,
+  initialPlatform,
   onRegistered,
   onClose,
 }: WebChannelCreatorProps) {
   const initialPending = pendingWebRegistrations.get(runtime) ?? null;
-  const [platform, setPlatform] = useState<WebBrowserPlatformId>(
-    initialPending?.platform ?? XIAOHONGSHU_PLATFORM_ID,
+  const [platform, setPlatform] = useState<AddableWebPlatformId>(
+    initialPending?.platform ?? initialPlatform ?? DOUYIN_PLATFORM_ID,
   );
   const [displayLabel, setDisplayLabel] = useState(initialPending?.displayLabel ?? '');
   const [ownId, setOwnId] = useState(initialPending?.ownId ?? '');
@@ -65,6 +70,12 @@ export function WebChannelCreator({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const mounted = useRef(true);
+
+  useLayoutEffect(() => {
+    if (!pendingWebRegistrations.get(runtime) && initialPlatform) {
+      setPlatform(initialPlatform);
+    }
+  }, [initialPlatform, runtime]);
 
   useLayoutEffect(() => {
     mounted.current = true;
@@ -95,7 +106,7 @@ export function WebChannelCreator({
           const title = platformDisplayName(unresolved.platform);
           void onRegistered(
             `已确认${title}账号「${existing.displayLabel}」注册成功，新账号默认关闭自动回复。真实页面完成安全校准前仅支持本地离线验证。`,
-            existing.accountRef,
+            existing,
           );
         })
         .catch(() => {
@@ -108,9 +119,7 @@ export function WebChannelCreator({
     };
   }, [runtime]);
 
-  const isXiaohongshu = platform === XIAOHONGSHU_PLATFORM_ID;
-
-  function switchPlatform(next: WebBrowserPlatformId) {
+  function switchPlatform(next: AddableWebPlatformId) {
     if (next === platform) return;
     setPlatform(next);
     setError('');
@@ -149,7 +158,7 @@ export function WebChannelCreator({
             setOwnId('');
             await onRegistered(
               `已确认${platformDisplayName(existingPending.platform)}账号「${committed.displayLabel}」注册成功，新账号默认关闭自动回复。真实页面完成安全校准前仅支持本地离线验证。`,
-              committed.accountRef,
+              committed,
             );
           }
           return;
@@ -197,7 +206,7 @@ export function WebChannelCreator({
         setOwnId('');
         await onRegistered(
           `已添加${activePlatformTitle}账号「${activeLabel}」，新账号默认关闭自动回复。真实页面完成安全校准前仅支持本地离线验证。`,
-          account.accountRef,
+          account,
         );
       }
     } catch (cause) {
@@ -216,7 +225,7 @@ export function WebChannelCreator({
           setOwnId('');
           await onRegistered(
             `已确认${activePlatformTitle}账号「${existing.displayLabel}」注册成功，新账号默认关闭自动回复。真实页面完成安全校准前仅支持本地离线验证。`,
-            existing.accountRef,
+            existing,
           );
           return;
         }
@@ -237,8 +246,8 @@ export function WebChannelCreator({
     <div className="flex flex-col gap-3.5 rounded-xl border border-primary/25 bg-primary/[0.03] p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-col gap-0.5">
-          <h3 className="text-[13.5px] font-semibold text-foreground">添加小红书 / B 站账号</h3>
-          <p className={hintCls}>每个网页账号使用独立专属浏览器目录运行，互不干扰。</p>
+          <h3 className="text-[13.5px] font-semibold text-foreground">添加网页渠道账号</h3>
+          <p className={hintCls}>支持个人抖音、小红书与 B 站，每个网页账号使用独立专属浏览器目录运行，互不干扰。</p>
         </div>
         <button type="button" className={btnOutlineCls} disabled={submitting} onClick={closePanel}>
           收起
@@ -251,33 +260,29 @@ export function WebChannelCreator({
         </p>
       )}
 
-      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2" role="radiogroup" aria-label="选择网页渠道平台">
-        <button
-          type="button"
-          className={`flex cursor-pointer flex-col items-start gap-0.5 rounded-xl border px-3.5 py-2.5 text-left transition-colors ${
-            isXiaohongshu
-              ? 'border-primary bg-primary/8 text-foreground'
-              : 'border-border/80 bg-background text-muted-foreground hover:border-input hover:text-foreground'
-          }`}
-          disabled={submitting || lockedPending}
-          onClick={() => switchPlatform(XIAOHONGSHU_PLATFORM_ID)}
-        >
-          <span className="text-xs font-semibold text-foreground">小红书</span>
-          <span className="text-[11px] text-muted-foreground">独立浏览器目录运行，支持私信与评论</span>
-        </button>
-        <button
-          type="button"
-          className={`flex cursor-pointer flex-col items-start gap-0.5 rounded-xl border px-3.5 py-2.5 text-left transition-colors ${
-            !isXiaohongshu
-              ? 'border-primary bg-primary/8 text-foreground'
-              : 'border-border/80 bg-background text-muted-foreground hover:border-input hover:text-foreground'
-          }`}
-          disabled={submitting || lockedPending}
-          onClick={() => switchPlatform(BILIBILI_PLATFORM_ID)}
-        >
-          <span className="text-xs font-semibold text-foreground">B 站</span>
-          <span className="text-[11px] text-muted-foreground">独立浏览器目录运行，支持私信与评论</span>
-        </button>
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3" role="radiogroup" aria-label="选择网页渠道平台">
+        {(
+          [
+            { id: DOUYIN_PLATFORM_ID, name: '个人抖音', desc: '独立浏览器目录运行，支持私信与评论' },
+            { id: XIAOHONGSHU_PLATFORM_ID, name: '小红书', desc: '独立浏览器目录运行，支持私信与评论' },
+            { id: BILIBILI_PLATFORM_ID, name: 'B 站', desc: '独立浏览器目录运行，支持私信与评论' },
+          ] as const
+        ).map(item => (
+          <button
+            key={item.id}
+            type="button"
+            className={`flex cursor-pointer flex-col items-start gap-0.5 rounded-xl border px-3.5 py-2.5 text-left transition-colors ${
+              platform === item.id
+                ? 'border-primary bg-primary/8 text-foreground'
+                : 'border-border/80 bg-background text-muted-foreground hover:border-input hover:text-foreground'
+            }`}
+            disabled={submitting || lockedPending}
+            onClick={() => switchPlatform(item.id)}
+          >
+            <span className="text-xs font-semibold text-foreground">{item.name}</span>
+            <span className="text-[11px] text-muted-foreground">{item.desc}</span>
+          </button>
+        ))}
       </div>
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -288,7 +293,13 @@ export function WebChannelCreator({
             className={inputCls}
             value={displayLabel}
             maxLength={128}
-            placeholder={isXiaohongshu ? '如：小红书客服主号' : '如：B 站官方号'}
+            placeholder={
+              platform === DOUYIN_PLATFORM_ID
+                ? '如：抖音主运营号'
+                : platform === XIAOHONGSHU_PLATFORM_ID
+                  ? '如：小红书客服主号'
+                  : '如：B 站官方号'
+            }
             disabled={submitting || lockedPending}
             onChange={event => setDisplayLabel(event.target.value)}
           />
@@ -300,7 +311,13 @@ export function WebChannelCreator({
             className={`${inputCls} font-mono text-xs`}
             value={ownId}
             maxLength={128}
-            placeholder={isXiaohongshu ? '如：小红书号或主页 ID' : '如：B 站 UID'}
+            placeholder={
+              platform === DOUYIN_PLATFORM_ID
+                ? '如：抖音 UID 或主页 ID'
+                : platform === XIAOHONGSHU_PLATFORM_ID
+                  ? '如：小红书号或主页 ID'
+                  : '如：B 站 UID'
+            }
             disabled={submitting || lockedPending}
             onChange={event => setOwnId(event.target.value)}
           />

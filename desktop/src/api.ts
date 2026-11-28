@@ -1,9 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import {
-  accountSummarySchema, BILIBILI_PLATFORM_ID, DEFAULT_ACCOUNT_ID, DOUYIN_PLATFORM_ID,
-  isOfficialApiPlatform, isWebBrowserPlatform, MOCK_PLATFORM_ID, officialChannelPublicConfigSchema,
+  accountSummarySchema, ADDABLE_WEB_PLATFORM_IDS, BILIBILI_PLATFORM_ID, DEFAULT_ACCOUNT_ID, DOUYIN_PLATFORM_ID,
+  isOfficialApiPlatform, isSecondaryWebBrowserAccount, isWebBrowserPlatform, MOCK_PLATFORM_ID, officialChannelPublicConfigSchema,
   WECHAT_KF_PLATFORM_ID, WECOM_AIBOT_PLATFORM_ID, XIAOHONGSHU_PLATFORM_ID,
-  type AccountId, type AccountSummary, type AccountsCommand, type ChannelCredentialStorage,
+  type AccountId, type AccountSummary, type AccountsCommand, type AddableWebPlatformId, type ChannelCredentialStorage,
   type ConfigureOfficialChannelCommand, type OfficialApiPlatformId, type OfficialChannelCredentialMode,
   type OfficialChannelPublicConfig, type WebBrowserPlatformId,
 } from "../../src/contracts/account.js";
@@ -46,13 +46,13 @@ import {
 } from '../../src/contracts/model-providers.js';
 export type { ReplyStatus, TimelineItem };
 export type {
-  AccountSummary, AccountsCommand, ChannelCredentialStorage, ConfigureOfficialChannelCommand,
+  AccountSummary, AccountsCommand, AddableWebPlatformId, ChannelCredentialStorage, ConfigureOfficialChannelCommand,
   OfficialApiPlatformId, OfficialChannelCredentialMode, OfficialChannelPublicConfig, ProtocolScope,
   WebBrowserPlatformId,
 };
 export {
-  BILIBILI_PLATFORM_ID, DOUYIN_PLATFORM_ID, MOCK_PLATFORM_ID, WECHAT_KF_PLATFORM_ID,
-  WECOM_AIBOT_PLATFORM_ID, XIAOHONGSHU_PLATFORM_ID, isOfficialApiPlatform, isWebBrowserPlatform,
+  ADDABLE_WEB_PLATFORM_IDS, BILIBILI_PLATFORM_ID, DOUYIN_PLATFORM_ID, MOCK_PLATFORM_ID, WECHAT_KF_PLATFORM_ID,
+  WECOM_AIBOT_PLATFORM_ID, XIAOHONGSHU_PLATFORM_ID, isOfficialApiPlatform, isSecondaryWebBrowserAccount, isWebBrowserPlatform,
 };
 
 export type { SendParams, AiSettings, BrowserDraftChoice };
@@ -447,7 +447,7 @@ async function changeAccount(scope: ProtocolScope, body: Extract<AccountsCommand
     const account = await requestV2<AccountSummary>(scope, body, body.commandId);
     if (routing) {
       routing.loading = null; // A list started before the write can describe the old account set.
-      if (body.action === 'disconnectAccount') routing.active?.delete(account.accountRef);
+      if (body.action === 'disconnectAccount' || body.action === 'deleteAccount') routing.active?.delete(account.accountRef);
       else if (account.status === 'ACTIVE') routing.active?.add(account.accountRef);
     }
     return account;
@@ -491,7 +491,7 @@ export function registerOfficialAccountV2({
 
 export interface WebAccountRegistration {
   commandId: string;
-  platform: WebBrowserPlatformId;
+  platform: AddableWebPlatformId;
   displayLabel: string;
   ownId?: string;
 }
@@ -570,7 +570,15 @@ export function reactivateAccountV2(accountRef: AccountSummary['accountRef']): P
   });
 }
 
-export function desktopInfo(): Promise<{ runtime: string; version: string; rememberedRuntime?: string|null; features?:{replyKnowledge?:boolean} }> {
+export type AccountDeleteResult = AccountSummary & { cleanupPending?: boolean };
+
+export function deleteAccountV2(accountRef: AccountSummary['accountRef']): Promise<AccountDeleteResult> {
+  return changeAccount({ kind: 'ACCOUNT', accountRef }, {
+    command: 'accounts', action: 'deleteAccount', commandId: crypto.randomUUID(), accountRef, confirmed: true,
+  }) as Promise<AccountDeleteResult>;
+}
+
+export function desktopInfo(): Promise<{ runtime: string; version: string; rememberedRuntime?: string|null; authEnforced?: boolean; features?:{replyKnowledge?:boolean} }> {
   return invoke("desktop_info");
 }
 export async function restoreDesktop() {

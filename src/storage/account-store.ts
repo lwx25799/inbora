@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { win32 } from 'node:path';
 import {
   accountIdSchema, accountSummarySchema, accountsCommandSchema, DEFAULT_ACCOUNT_ID, DOUYIN_PLATFORM_ID,
-  isOfficialApiPlatform, isWebBrowserPlatform, legacyTargetAliasSchema, WECHAT_KF_PLATFORM_ID, WECOM_AIBOT_PLATFORM_ID,
+  isOfficialApiPlatform, isSecondaryWebBrowserAccount, isWebBrowserPlatform, legacyTargetAliasSchema, WECHAT_KF_PLATFORM_ID, WECOM_AIBOT_PLATFORM_ID,
   type AccountId, type AccountSummary, type AccountsCommand, type LegacyTargetAlias,
 } from '../contracts/account.js';
 import { Blocked, digest, requireSafe, type Channel } from '../core/contracts.js';
@@ -11,11 +11,13 @@ import { douyinCapabilities } from '../platform/douyin-platform-connector.js';
 import { webPlatformCapabilities } from '../platform/web-platform-worker-connector.js';
 import { wechatKfCapabilities } from '../platform/wechat-kf/connector.js';
 import { wecomAibotCapabilities } from '../platform/wecom-aibot/connector.js';
+import { hasUnresolvedAccountSends, purgeAccountDatabaseRows } from './account-purge.js';
 import { parseStoredModelGrant } from './model-grant-binding.js';
 
 type RegisterAccount = Omit<Extract<AccountsCommand, { action: 'registerAccount' }>, 'command' | 'action'>;
 type DisconnectAccount = Omit<Extract<AccountsCommand, { action: 'disconnectAccount' }>, 'command' | 'action'>;
 type ReactivateAccount = Omit<Extract<AccountsCommand, { action: 'reactivateAccount' }>, 'command' | 'action'>;
+type DeleteAccount = Omit<Extract<AccountsCommand, { action: 'deleteAccount' }>, 'command' | 'action'>;
 type AccountRow = Pick<AccountSummary, 'id' | 'platform' | 'connector' | 'status' | 'createdAt' | 'updatedAt'> & {
   ownId: string; displayLabel: string; profileRef: string;
 };
@@ -50,6 +52,33 @@ export function legacyTargetRef(accountId: AccountId, channel: Channel, legacyTa
 
 const VIRTUAL_RUNTIME_ROOT = 'C:\\__inbora_root__';
 
+function normalizeWinPath(value: string): string {
+  return win32.normalize(value.replace(/\//gu, '\\')).replace(/\\+$/u, '').toLowerCase();
+}
+
+function runtimeBasePath(runtimeRoot?: string): string {
+  return runtimeRoot
+    ? normalizeWinPath(runtimeRoot)
+    : VIRTUAL_RUNTIME_ROOT.toLowerCase();
+}
+
+export function pathsOverlap(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  const na = normalizeWinPath(a);
+  const nb = normalizeWinPath(b);
+  return na === nb || na.startsWith(`${nb}\\`) || nb.startsWith(`${na}\\`);
+}
+
+function isStrictChildPath(parent: string, child: string): boolean {
+  const np = normalizeWinPath(parent);
+  const nc = normalizeWinPath(child);
+  return nc.startsWith(`${np}\\`) && nc.length > np.length + 1;
+}
+
+export function canonicalAccountDataPath(runtimeRoot: string | undefined, accountId: string): string {
+  return normalizeWinPath(win32.resolve(runtimeBasePath(runtimeRoot), 'accounts', accountId));
+}
+
 export function canonicalizeProfileRef(ref: string, runtimeRoot?: string): string {
   const trimmed = ref.trim();
   if (!trimmed) return '';
@@ -82,14 +111,18 @@ export function canonicalResolvedProfilePath(
     ? win32.normalize(runtimeRoot.replace(/\//gu, '\\'))
     : VIRTUAL_RUNTIME_ROOT;
   const raw = profileRef?.trim();
-  if (isWebBrowserPlatform(platform)) {
+  if (isSecondaryWebBrowserAccount(accountId, platform)) {
     const resolved = !raw || raw === accountId
       ? win32.resolve(base, 'profiles', accountId)
       : win32.resolve(base, win32.normalize(raw.replace(/\//gu, '\\')));
     return resolved.replace(/\\+$/u, '').toLowerCase();
   }
   if (raw) {
-    return win32.resolve(base, win32.normalize(raw.replace(/\//gu, '\\'))).replace(/\\+$/u, '').toLowerCase();
+    const resolved = win32.resolve(base, win32.normalize(raw.replace(/\//gu, '\\'))).replace(/\\+$/u, '').toLowerCase();
+    if (accountId === DEFAULT_ACCOUNT_ID && resolved === runtimeBasePath(runtimeRoot)) {
+      return normalizeWinPath(win32.resolve(base, 'profile'));
+    }
+    return resolved;
   }
   if (accountId === DEFAULT_ACCOUNT_ID || platform === DOUYIN_PLATFORM_ID) {
     return win32.resolve(base, 'profile').replace(/\\+$/u, '').toLowerCase();
@@ -172,6 +205,14 @@ export class AccountStore {
       requireSafe(!ownId || !this.db.prepare('SELECT 1 FROM accounts WHERE platform=? AND own_id=?').get(platform, ownId),
         'ACCOUNT_IDENTITY_CONFLICT');
       const candidateProfile = canonicalResolvedProfilePath(this.runtimeRoot, id, platform, profileRef);
+      const candidateAccountDir = canonicalAccountDataPath(this.runtimeRoot, id);
+      const profilesBase = win32.resolve(runtimeBasePath(this.runtimeRoot), 'profiles');
+      if (isSecondaryWebBrowserAccount(id, platform)) {
+        requireSafe(
+          Boolean(candidateProfile) && (isStrictChildPath(profilesBase, candidateProfile) || isStrictChildPath(candidateAccountDir, candidateProfile)),
+          'ACCOUNT_PROFILE_CONFLICT',
+        );
+      }
       const existingRows = this.db.prepare('SELECT id, platform, profile_ref FROM accounts').all() as {
         id: string;
         platform: string;
@@ -182,15 +223,17 @@ export class AccountStore {
         && !existingRows.some(row => row.id.toLowerCase() === id.toLowerCase()),
         'ACCOUNT_ID_CONFLICT',
       );
-      if (candidateProfile) {
-        requireSafe(
-          !existingRows.some(row => {
-            const existingProfile = canonicalResolvedProfilePath(this.runtimeRoot, row.id, row.platform, row.profile_ref);
-            return existingProfile !== '' && existingProfile === candidateProfile;
-          }),
-          'ACCOUNT_PROFILE_CONFLICT',
-        );
-      }
+      requireSafe(
+        !existingRows.some(row => {
+          const existingProfile = canonicalResolvedProfilePath(this.runtimeRoot, row.id, row.platform, row.profile_ref);
+          const existingAccountDir = canonicalAccountDataPath(this.runtimeRoot, row.id);
+          return pathsOverlap(candidateProfile, existingProfile)
+            || pathsOverlap(candidateProfile, existingAccountDir)
+            || pathsOverlap(candidateAccountDir, existingProfile)
+            || pathsOverlap(candidateAccountDir, existingAccountDir);
+        }),
+        'ACCOUNT_PROFILE_CONFLICT',
+      );
       this.db.prepare(`INSERT INTO accounts (id, own_id, platform, connector, display_label, profile_ref, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(id, ownId ?? '', platform, connector, displayLabel ?? '', profileRef ?? '', now, now);
       return id;
@@ -222,7 +265,7 @@ export class AccountStore {
       const existing = this.getAccount(accountRef);
       requireSafe(existing, 'ACCOUNT_NOT_FOUND');
       requireSafe(
-        (isOfficialApiPlatform(existing.platform) || isWebBrowserPlatform(existing.platform))
+        (isOfficialApiPlatform(existing.platform) || isSecondaryWebBrowserAccount(existing.id, existing.platform))
         && existing.connector === existing.platform,
         'ACCOUNT_COMMAND_NOT_SUPPORTED',
       );
@@ -231,6 +274,55 @@ export class AccountStore {
         .run(now, accountRef).changes === 1, 'ACCOUNT_NOT_FOUND');
       return accountRef;
     });
+  }
+
+  deleteAccount(input: DeleteAccount): { account: AccountSummary; mediaFileNames: string[]; fresh: boolean } {
+    const parsed = accountsCommandSchema.safeParse({ ...input, command: 'accounts', action: 'deleteAccount' });
+    requireSafe(parsed.success, 'INVALID_ACCOUNT_COMMAND');
+    const { commandId, accountRef, confirmed } = input;
+    const command: Omit<ProtocolCommandInput, 'status'> = {
+      commandId,
+      scopeKind: 'ACCOUNT',
+      accountRef,
+      command: 'accounts',
+      action: 'deleteAccount',
+      requestDigest: digest([accountRef, confirmed]),
+    };
+    const outcome = this.db.transaction(() => {
+      const existing = this.matchCommand(command);
+      if (existing) {
+        if (existing.errorCode) return new Blocked(existing.errorCode);
+        requireSafe(existing.status === 'COMPLETED' && existing.resultJson !== null, 'COMMAND_IN_PROGRESS');
+        return {
+          account: accountSummarySchema.parse(JSON.parse(existing.resultJson)),
+          mediaFileNames: [] as string[],
+          fresh: false,
+        };
+      }
+      const account = this.getAccount(accountRef);
+      if (!account) {
+        this.recordProtocolCommand({ ...command, status: 'FAILED', errorCode: 'ACCOUNT_NOT_FOUND' });
+        return new Blocked('ACCOUNT_NOT_FOUND');
+      }
+      if (hasUnresolvedAccountSends(this.db, accountRef)) {
+        this.recordProtocolCommand({ ...command, status: 'FAILED', errorCode: 'ACCOUNT_DELETE_BLOCKED_UNRESOLVED_SEND' });
+        return new Blocked('ACCOUNT_DELETE_BLOCKED_UNRESOLVED_SEND');
+      }
+      let mediaFileNames: string[];
+      try {
+        ({ mediaFileNames } = this.db.transaction(() =>
+          purgeAccountDatabaseRows(this.db, account, new Date(this.now()).toISOString(), this.now())
+        )());
+      } catch (error) {
+        if (!(error instanceof Blocked)) throw error;
+        this.recordProtocolCommand({ ...command, status: 'FAILED', errorCode: error.code });
+        return error;
+      }
+      this.recordProtocolCommand({ ...command, status: 'COMPLETED', resultJson: JSON.stringify(account) });
+      return { account, mediaFileNames, fresh: true };
+    }).immediate();
+    if (outcome instanceof Blocked) throw outcome;
+    return outcome;
   }
 
   private runAccountCommand(command: Omit<ProtocolCommandInput, 'status'>, change: (now: string) => AccountId): AccountSummary {

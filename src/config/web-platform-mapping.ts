@@ -3,10 +3,12 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import {
   BILIBILI_PLATFORM_ID,
+  DOUYIN_PLATFORM_ID,
   XIAOHONGSHU_PLATFORM_ID,
   webBrowserPlatformIdSchema,
   type WebBrowserPlatformId,
 } from '../contracts/account.js';
+import type { WorkerPlatformId } from '../contracts/browser-worker.js';
 import { Blocked, requireSafe } from '../core/contracts.js';
 
 const selector = z.string().min(1).max(2000);
@@ -24,6 +26,25 @@ export const WEB_PLATFORM_ORIGIN_WHITELIST: Record<WebBrowserPlatformId, readonl
     'https://member.bilibili.com',
   ],
 };
+
+export const WEB_PLATFORM_LOGIN_URLS: Record<WebBrowserPlatformId, string> = {
+  [XIAOHONGSHU_PLATFORM_ID]: 'https://www.xiaohongshu.com/',
+  [BILIBILI_PLATFORM_ID]: 'https://www.bilibili.com/',
+};
+
+export function isAllowedWorkerLoginUrl(platformId: WorkerPlatformId, rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:' || !parsed.origin || parsed.username || parsed.password) return false;
+  if (platformId === DOUYIN_PLATFORM_ID) {
+    return parsed.origin === 'https://www.douyin.com';
+  }
+  return WEB_PLATFORM_ORIGIN_WHITELIST[platformId].includes(parsed.origin);
+}
 
 export const webPlatformCommentObservationSelectorsSchema = z.object({
   entry: selector.optional(),

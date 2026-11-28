@@ -4,15 +4,21 @@ import { resolveWebProfileDir } from '../storage/account-store.js';
 import { readAccountHolds } from './isolated-douyin-connector.js';
 import { hasCalibratedWebReplyMapping } from '../config/web-platform-mapping.js';
 import {
+  DOUYIN_PLATFORM_ID,
   XIAOHONGSHU_PLATFORM_ID,
   type AccountSummary,
-  type WebBrowserPlatformId,
+  type AddableWebPlatformId,
 } from '../contracts/account.js';
 import { Blocked, requireSafe, type Channel } from '../core/contracts.js';
 import { SendCoordinator } from '../core/send-coordinator.js';
+import { BrowserProfileOwner } from '../browser/profile-owner.js';
 import { BilibiliPlatformConnector } from '../platform/bilibili/connector.js';
+import { DouyinPlatformConnector } from '../platform/douyin-platform-connector.js';
 import type { PlatformConnector } from '../platform/platform-connector.js';
 import { XiaohongshuPlatformConnector } from '../platform/xiaohongshu/connector.js';
+import { hasCalibratedDouyinMapping } from './account-cleanup.js';
+import { handleBrowserCommand } from './browser-command.js';
+import { BrowserService } from './browser-service.js';
 import { AutomationStore } from '../storage/automation-store.js';
 import { isEmergencyStopped } from '../storage/emergency-stop.js';
 import { ModelProviderStore } from '../storage/model-provider-store.js';
@@ -59,6 +65,7 @@ export interface WebAccountRuntimeOptions {
   readonly workerMode?: WorkerMode | undefined;
   readonly allowFixture?: boolean | undefined;
   readonly entryScript?: string | undefined;
+  readonly douyinLaunch?: typeof BrowserProfileOwner.launch | undefined;
 }
 
 function accountStartBoundaryMs(account: AccountSummary, fallbackNow: () => number): number {
@@ -74,16 +81,15 @@ function assertNoCaseInsensitiveDirCollision(parentDir: string, name: string): v
   requireSafe(!collision, 'ACCOUNT_PROFILE_CONFLICT');
 }
 
-/** Account-scoped Core runtime for isolated web browser connectors (小红书 / B 站). */
+/** Account-scoped Core runtime for isolated web browser connectors (个人抖音 / 小红书 / B 站). */
 export class WebAccountRuntime {
   readonly connector: PlatformConnector;
   readonly profileDir: string;
   readonly accountRoot: string;
-  readonly platformId: WebBrowserPlatformId;
+  readonly platformId: AddableWebPlatformId;
   private readonly store: EventStore;
   private readonly authority: WorkbenchAuthority;
   private readonly automation: AutomationStore;
-  private readonly coordinator: SendCoordinator;
   private readonly queries: WorkbenchQueries;
   private readonly followups: HumanFollowups;
   private readonly humanReplies: HumanReplyWorkflow;
@@ -108,28 +114,40 @@ export class WebAccountRuntime {
     assertNoCaseInsensitiveDirCollision(dirname(resolvedProfile), basename(resolvedProfile));
     this.accountRoot = join(this.runtimeRoot, 'accounts', options.account.id);
     this.profileDir = resolvedProfile;
-    this.platformId = options.account.platform as WebBrowserPlatformId;
+    this.platformId = options.account.platform as AddableWebPlatformId;
     this.allowFixture = options.allowFixture ?? false;
     const store = this.store = new EventStore(options.file, false, undefined, options.account.id);
     try {
       this.authority = new WorkbenchAuthority(store, options.now, options.account.id);
       this.authority.recover();
-      const connectorOptions = {
-        accountId: options.account.id,
-        root: this.accountRoot,
-        profileDir: this.profileDir,
-        store,
-        mode: options.workerMode ?? 'browser',
-        allowFixture: this.allowFixture,
-        firstRunAt: accountStartBoundaryMs(options.account, options.now),
-        ...(options.entryScript ? { entryScript: options.entryScript } : {}),
+      if (this.platformId === DOUYIN_PLATFORM_ID) {
+        this.connector = new DouyinPlatformConnector(new BrowserService(
+          this.accountRoot,
+          options.douyinLaunch,
+          options.account.id,
+          this.profileDir,
+        ));
+      } else {
+        const connectorOptions = {
+          accountId: options.account.id,
+          root: this.accountRoot,
+          profileDir: this.profileDir,
+          store,
+          mode: options.workerMode ?? 'browser',
+          allowFixture: this.allowFixture,
+          firstRunAt: accountStartBoundaryMs(options.account, options.now),
+          ...(options.entryScript ? { entryScript: options.entryScript } : {}),
+        };
+        this.connector = this.platformId === XIAOHONGSHU_PLATFORM_ID
+          ? new XiaohongshuPlatformConnector(connectorOptions)
+          : new BilibiliPlatformConnector(connectorOptions);
+      }
+      this.connector.onManualRecoveryClosed = () => {
+        this.resumeLoginAbortIfSafe();
+        this.emit('status_updated');
       };
-      this.connector = this.platformId === XIAOHONGSHU_PLATFORM_ID
-        ? new XiaohongshuPlatformConnector(connectorOptions)
-        : new BilibiliPlatformConnector(connectorOptions);
       this.connector.bindStore(store);
       this.automation = new AutomationStore(store, options.now);
-      this.coordinator = new SendCoordinator(store, this.connector.actor);
       this.queries = new WorkbenchQueries(store, this.authority, this.connector);
       this.followups = new HumanFollowups(
         store,
@@ -178,6 +196,9 @@ export class WebAccountRuntime {
   }
 
   async isCalibrated(): Promise<boolean> {
+    if (this.platformId === DOUYIN_PLATFORM_ID) {
+      return hasCalibratedDouyinMapping(this.accountRoot);
+    }
     return hasCalibratedWebReplyMapping(
       this.accountRoot,
       this.platformId,
@@ -199,6 +220,24 @@ export class WebAccountRuntime {
   recheckInFlight(): void {
     if ('recheckInFlight' in this.connector && typeof this.connector.recheckInFlight === 'function') {
       this.connector.recheckInFlight();
+    }
+  }
+
+  private resumeLoginAbortIfSafe(): void {
+    if (this.closing || isEmergencyStopped(this.store)) return;
+    const reason = this.stopAbort.signal.reason;
+    if (this.stopAbort.signal.aborted && reason instanceof Blocked && reason.code === 'LOGIN_RECOVERY_IN_PROGRESS') {
+      this.stopAbort = new AbortController();
+    }
+  }
+
+  async syncLiveStatus(): Promise<void> {
+    if (this.closing) return;
+    if ('syncWorkerStatus' in this.connector && typeof this.connector.syncWorkerStatus === 'function') {
+      await this.connector.syncWorkerStatus();
+    }
+    if (!this.connector.loginRecovery) {
+      this.resumeLoginAbortIfSafe();
     }
   }
 
@@ -288,7 +327,7 @@ export class WebAccountRuntime {
   private modelState(shared = this.sharedModels()): SuggestionState {
     return {
       ...shared.state,
-      recovering: false,
+      recovering: this.connector.loginRecovery,
       modelBusy: this.modelPending.size > 0,
       modelRoute: this.scopedModels(shared.models)?.guard ?? null,
     };
@@ -343,12 +382,17 @@ export class WebAccountRuntime {
       getAutomation: () => this.automation,
       getVerification: () => null,
       isClosing: () => this.closing,
-      suspendForVisible: () => { throw new Blocked('WORKER_MANUAL_RECOVERY_UNAVAILABLE'); },
+      suspendForVisible: () => {
+        if (!this.stopAbort.signal.aborted) this.stopAbort.abort(new Blocked('LOGIN_RECOVERY_IN_PROGRESS'));
+        this.sync.stop();
+      },
       resetOnlineAbort: () => {
         if (this.stopAbort.signal.aborted) this.stopAbort = new AbortController();
         return this.stopAbort.signal;
       },
-      resumeAfterLogin: () => {},
+      resumeAfterLogin: () => {
+        if (this.stopAbort.signal.aborted) this.stopAbort = new AbortController();
+      },
       bumpInboxRevision: () => { this.inboxRevision++; },
       emit: this.emit,
       errorCode: clientError,
@@ -366,22 +410,37 @@ export class WebAccountRuntime {
     authority.operator(token);
     switch (c.command) {
       case 'getStatus':
-        if (connector.resourceIdentity().open) {
+        await this.syncLiveStatus();
+        if (connector.resourceIdentity().open && !connector.loginRecovery) {
           for (const channel of connector.capabilities.channels) await this.refreshCapability(channel);
         }
         return this.status(token);
       case 'browser': {
         authority.requireGuiControl(token);
-        requireSafe(!('action' in c), 'WORKER_MANUAL_RECOVERY_UNAVAILABLE');
-        if (c.open) {
-          requireSafe(c.mode !== 'headed' && !c.loginRecovery, 'WORKER_MANUAL_RECOVERY_UNAVAILABLE');
-          await connector.open('headless', this.stopAbort.signal);
+        const result = await handleBrowserCommand({
+          command: c,
+          token,
+          store,
+          authority,
+          browser: connector,
+          suspend: () => {
+            if (!this.stopAbort.signal.aborted) this.stopAbort.abort(new Blocked('LOGIN_RECOVERY_IN_PROGRESS'));
+            this.sync.stop();
+          },
+          resume: () => {
+            this.resumeLoginAbortIfSafe();
+          },
+          cancel: () => {
+            this.sync.stop();
+          },
+          resetRetry: () => {},
+        });
+        if (!connector.loginRecovery) this.resumeLoginAbortIfSafe();
+        if (result.status && connector.resourceIdentity().open && !connector.loginRecovery) {
           for (const channel of connector.capabilities.channels) await this.refreshCapability(channel);
-        } else {
-          await connector.close();
         }
         this.emit('status_updated');
-        return this.status(token);
+        return result.status ? this.status(token) : result.value;
       }
       case 'securityRecovery': {
         const check = () => {
@@ -395,11 +454,13 @@ export class WebAccountRuntime {
       }
       case 'observe':
         requireSafe(!isEmergencyStopped(store), 'EMERGENCY_STOPPED');
+        await this.syncLiveStatus();
         await this.sync.observe(token, c.source, this.stopAbort.signal);
         return this.status(token);
       case 'syncInbox':
         requireSafe(!isEmergencyStopped(store), 'EMERGENCY_STOPPED');
         authority.operator(token, 'CONTROL');
+        await this.syncLiveStatus();
         await connector.open('headless', this.stopAbort.signal);
         for (const channel of connector.capabilities.channels) await this.refreshCapability(channel);
         this.sync.start(token);
@@ -621,7 +682,7 @@ export class WebAccountRuntime {
         requireSafe(!isEmergencyStopped(store), 'EMERGENCY_STOPPED');
         requireSafe(connector.ownerEpoch === epoch, 'BROWSER_CLOSED');
       };
-      const outcome = await this.coordinator.send(p.draftId, handle.adapter, true, {
+      const outcome = await new SendCoordinator(store, connector.actor, connector.accountId).send(p.draftId, handle.adapter, true, {
         ...guard,
         check: () => {
           active();

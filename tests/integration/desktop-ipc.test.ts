@@ -29,7 +29,7 @@ test('native request allowlist matches the complete application command contract
   expect(commands.length).toBeGreaterThan(30);expect(commands).toContain('enableReplyPolicy');
   expect(commands).toContain('securityRecovery');expect(commands).toContain('modelProviders');expect(allowed).toBeDefined();
   const names=[...allowed!.matchAll(/"([A-Za-z][A-Za-z0-9]+)"/gu)].map(m=>m[1]!);
-  expect(new Set(names)).toEqual(new Set(['connect','disconnect',...commands]));
+  expect(new Set(names)).toEqual(new Set(['auth','connect','disconnect',...commands]));
 });
 
 test('desktop status projects the persistent selection without key or credential handles',async()=>{

@@ -24,14 +24,14 @@ function PlatformGlyph({ platform, size = 12 }: { platform: PlatformId; size?: n
           <path d="M9.5 3.2c.8 1.5 2 2.3 3.5 2.4" />
         </svg>
       );
-    case "wecom_aibot":
+    case "wecom-aibot":
       return (
         <svg viewBox="0 0 16 16" width={size} height={size} fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
           <rect x="2.5" y="3" width="11" height="9" rx="2.5" />
           <path d="M5.5 7.5h5M8 5.5v4" />
         </svg>
       );
-    case "wechat_kf":
+    case "wechat-kf":
       return (
         <svg viewBox="0 0 16 16" width={size} height={size} fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
           <path d="M3.5 9V7.8a4.5 4.5 0 0 1 9 0V9" />
@@ -54,13 +54,14 @@ function PlatformGlyph({ platform, size = 12 }: { platform: PlatformId; size?: n
           <path d="M6 8.3v1.4M10 8.3v1.4" />
         </svg>
       );
-    case "wechat_personal":
+    case "wechat-personal":
       return (
         <svg viewBox="0 0 16 16" width={size} height={size} fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
           <path d="M13 8.2c0 2.1-2.2 3.8-5 3.8-.7 0-1.4-.1-2-.3L3.2 13l.7-2.2A3.6 3.6 0 0 1 3 8.2c0-2.1 2.2-3.8 5-3.8s5 1.7 5 3.8Z" />
         </svg>
       );
-    case "mock":
+    case "mock-platform":
+    case "unknown":
       return (
         <svg viewBox="0 0 16 16" width={size} height={size} fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
           <circle cx="8" cy="8" r="5" />

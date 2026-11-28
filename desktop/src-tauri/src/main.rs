@@ -210,21 +210,30 @@ fn valid_window(window: &WebviewWindow) -> Result<(), String> {
     Ok(())
 }
 
+fn dev_bypass_auth() -> bool {
+    cfg!(debug_assertions)
+        && std::env::var("INBORA_DEV_BYPASS_AUTH").ok().as_deref() == Some("1")
+}
+
 #[tauri::command]
 fn desktop_info(window: WebviewWindow) -> Result<Value, String> {
     valid_window(&window)?;
     let root = std::env::var("LOCALAPPDATA").map_err(|_| "LOCALAPPDATA_REQUIRED")?;
-    let remembered_runtime = if cfg!(debug_assertions) {
+    let bypass = dev_bypass_auth();
+    let remembered_runtime = if bypass {
         std::env::var("INBORA_DEV_RUNTIME")
             .ok()
             .filter(|value| std::path::Path::new(value).is_absolute())
     } else {
         None
     };
-    Ok(
-        json!({"runtime":std::path::Path::new(&root).join("inbora"),"version":env!("CARGO_PKG_VERSION"),
-            "rememberedRuntime":remembered_runtime,"features":{"replyKnowledge":true}}),
-    )
+    Ok(json!({
+        "runtime": std::path::Path::new(&root).join("inbora"),
+        "version": env!("CARGO_PKG_VERSION"),
+        "rememberedRuntime": remembered_runtime,
+        "authEnforced": !bypass,
+        "features": {"replyKnowledge": true}
+    }))
 }
 #[tauri::command]
 fn desktop_exit(window: WebviewWindow, handle: tauri::AppHandle) -> Result<(), String> {
@@ -239,6 +248,7 @@ fn validate_command(body: &Value) -> Result<(), String> {
         .and_then(Value::as_str)
         .ok_or("INVALID_COMMAND")?;
     const ALLOWED: &[&str] = &[
+        "auth",
         "accounts",
         "replyKnowledge",
         "replyPipeline",
@@ -407,6 +417,9 @@ fn configure_sidecar_env<'a>(command: &'a mut Command, secret: &str) -> &'a mut 
     command
         .env("INBORA_PIPE_NONCE", secret)
         .env("INBORA_NATIVE_BRIDGE", "1");
+    if !dev_bypass_auth() {
+        command.env("INBORA_DESKTOP_AUTH_ENFORCED", "1");
+    }
     for name in STRIPPED_SIDECAR_ENV_VARS {
         command.env_remove(name);
     }

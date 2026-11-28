@@ -128,7 +128,13 @@ export class EventStore {
       if (this.schemaVersion() >= 4) {
         const account = this.db.prepare('SELECT own_id, platform, status FROM accounts WHERE id=?').get(accountId) as
           { own_id: string; platform: string; status: string } | undefined;
-        requireSafe(account || accountId === DEFAULT_ACCOUNT_ID, 'ACCOUNT_NOT_FOUND');
+        if (!account) {
+          const deleted = this.db.prepare(
+            "SELECT 1 FROM audit_events WHERE event_type='ACCOUNT_DELETED' AND entity_id=? LIMIT 1",
+          ).get(accountId);
+          const otherExists = this.db.prepare('SELECT 1 FROM accounts WHERE id<>? LIMIT 1').get(accountId);
+          requireSafe(!deleted && !otherExists && accountId === DEFAULT_ACCOUNT_ID, 'ACCOUNT_NOT_FOUND');
+        }
         requireSafe(!account || account.status === 'ACTIVE', 'ACCOUNT_NOT_ACTIVE');
         requireSafe(!account?.own_id || account.own_id === ownId, 'ACCOUNT_CHANGED');
         requireSafe(!this.db.prepare('SELECT 1 FROM accounts WHERE platform=? AND own_id=? AND id<>?')

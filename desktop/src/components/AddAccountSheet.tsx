@@ -2,12 +2,17 @@ import { useState } from "react";
 import { GlobeIcon, LockKeyholeIcon, PlusCircleIcon } from "lucide-react";
 import {
   DOUYIN_PLATFORM_ID,
+  WECHAT_KF_PLATFORM_ID,
+  WECOM_AIBOT_PLATFORM_ID,
   isOfficialApiPlatform,
   platformNames,
   type AccountSummary,
+  type AddableWebPlatformId,
+  type OfficialApiPlatformId,
 } from "../api";
 import { OfficialChannelCreator } from "../OfficialChannelCreator";
 import { WebChannelCreator } from "../WebChannelCreator";
+import { browserState as formatBrowserState } from "../presentation";
 import { PLATFORM_META, PlatformMedallion, type PlatformId } from "./PlatformBadge";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
@@ -26,18 +31,20 @@ export interface AddAccountSheetProps {
   onOpenChange: (open: boolean) => void;
   runtime: string;
   disabled: boolean;
+  emergencyStopped?: boolean;
   browserState?: string;
-  onOpenDouyinLogin?: (() => Promise<void>) | undefined;
+  accounts?: AccountSummary[] | undefined;
+  onOpenDouyinLogin?: ((account: AccountSummary) => Promise<boolean | void>) | undefined;
   onAccountCreated?: ((notice: string, account?: AccountSummary) => Promise<void>) | undefined;
 }
 
 const SELECTABLE_PLATFORMS: PlatformId[] = [
   "douyin",
-  "wecom_aibot",
-  "wechat_kf",
+  "wecom-aibot",
+  "wechat-kf",
   "xiaohongshu",
   "bilibili",
-  "wechat_personal",
+  "wechat-personal",
 ];
 
 export function AddAccountSheet({
@@ -45,7 +52,9 @@ export function AddAccountSheet({
   onOpenChange,
   runtime,
   disabled,
+  emergencyStopped = false,
   browserState,
+  accounts,
   onOpenDouyinLogin,
   onAccountCreated,
 }: AddAccountSheetProps) {
@@ -54,10 +63,20 @@ export function AddAccountSheet({
 
   const selectedMeta = PLATFORM_META[selectedPlatform];
   const isOfficial = isOfficialApiPlatform(selectedPlatform);
+  const activeDouyinAccount = accounts?.find(
+    account => account.platform === DOUYIN_PLATFORM_ID && account.status === "ACTIVE",
+  );
+  const needsNewDouyinAccount = Boolean(accounts && !activeDouyinAccount);
   const isWebExtra =
     selectedPlatform === "xiaohongshu" ||
     selectedPlatform === "bilibili" ||
-    (selectedPlatform === "douyin" && douyinManualForm);
+    (selectedPlatform === "douyin" && (douyinManualForm || needsNewDouyinAccount));
+  const creatorPlatform: AddableWebPlatformId | undefined =
+    selectedPlatform === "xiaohongshu" ||
+    selectedPlatform === "bilibili" ||
+    selectedPlatform === "douyin"
+      ? selectedPlatform
+      : undefined;
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -77,7 +96,7 @@ export function AddAccountSheet({
             {SELECTABLE_PLATFORMS.map(id => {
               const meta = PLATFORM_META[id];
               const active = selectedPlatform === id;
-              const isWechatPersonal = id === "wechat_personal";
+              const isWechatPersonal = id === "wechat-personal";
               return (
                 <button
                   key={id}
@@ -131,13 +150,14 @@ export function AddAccountSheet({
               </Badge>
             </div>
 
-            {selectedPlatform === DOUYIN_PLATFORM_ID && !douyinManualForm && (
+            {selectedPlatform === DOUYIN_PLATFORM_ID && !douyinManualForm && activeDouyinAccount && (
               <div className="space-y-3 text-xs leading-relaxed text-muted-foreground">
                 <p>
-                  抖音主工作台支持一键拉起本地隔离登录窗口完成扫码授权；如需补充多抖音号独立通道，也可展开账号登记表单。
+                  已接入抖音账号支持一键拉起本地隔离登录窗口完成扫码授权；如需补充多抖音号独立通道，也可展开账号登记表单。
                 </p>
                 <div className="rounded-lg border border-border/75 bg-muted/35 px-3 py-2 text-[11.5px] text-foreground/85">
-                  当前默认主页面状态：{browserState || "未开启"}
+                  当前可用抖音账号：{activeDouyinAccount.displayLabel} · 页面状态：
+                  {browserState ? formatBrowserState(browserState, emergencyStopped) : "尚未开启"}
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   {onOpenDouyinLogin && (
@@ -145,7 +165,9 @@ export function AddAccountSheet({
                       size="sm"
                       disabled={disabled}
                       onClick={() =>
-                        void onOpenDouyinLogin().then(() => onOpenChange(false))
+                        void onOpenDouyinLogin(activeDouyinAccount).then(ok => {
+                          if (ok !== false) onOpenChange(false);
+                        })
                       }
                     >
                       <GlobeIcon className="size-3.5" />
@@ -165,32 +187,43 @@ export function AddAccountSheet({
             )}
 
             {isWebExtra && (
-              <WebChannelCreator
-                runtime={runtime}
-                disabled={disabled}
-                onRegistered={async (notice, account) => {
-                  await onAccountCreated?.(notice, account);
-                  onOpenChange(false);
-                }}
-                onClose={() => {
-                  if (selectedPlatform === DOUYIN_PLATFORM_ID) {
-                    setDouyinManualForm(false);
-                  } else {
+              <>
+                {selectedPlatform === DOUYIN_PLATFORM_ID && needsNewDouyinAccount && (
+                  <p className="text-xs leading-relaxed text-muted-foreground">
+                    当前工作区尚未接入个人抖音账号，请先登记独立抖音账号，完成后即可打开扫码登录窗口。
+                  </p>
+                )}
+                <WebChannelCreator
+                  key={selectedPlatform}
+                  runtime={runtime}
+                  disabled={disabled}
+                  initialPlatform={creatorPlatform}
+                  onRegistered={async (notice, account) => {
+                    await onAccountCreated?.(notice, account);
                     onOpenChange(false);
-                  }
-                }}
-              />
+                  }}
+                  onClose={() => {
+                    if (selectedPlatform === DOUYIN_PLATFORM_ID && !needsNewDouyinAccount) {
+                      setDouyinManualForm(false);
+                    } else {
+                      onOpenChange(false);
+                    }
+                  }}
+                />
+              </>
             )}
 
             {isOfficial && (
               <div className="space-y-2.5">
                 <p className="text-[11.5px] text-muted-foreground">
-                  官方通道免浏览器稳定运行；请在下方表单内选择「
-                  {selectedPlatform === "wecom_aibot" ? "企业微信" : "微信客服"}
-                  」并填写官方凭据。
+                  官方通道免浏览器稳定运行；已预选「
+                  {selectedPlatform === WECOM_AIBOT_PLATFORM_ID ? "企业微信" : selectedPlatform === WECHAT_KF_PLATFORM_ID ? "微信客服" : selectedMeta.name}
+                  」，请填写官方凭据并保存。
                 </p>
                 <OfficialChannelCreator
+                  key={selectedPlatform}
                   disabled={disabled}
+                  initialPlatform={selectedPlatform as OfficialApiPlatformId}
                   onRegistered={async (notice, _accountRef) => {
                     await onAccountCreated?.(notice);
                     onOpenChange(false);
@@ -200,7 +233,7 @@ export function AddAccountSheet({
               </div>
             )}
 
-            {selectedPlatform === "wechat_personal" && (
+            {selectedPlatform === "wechat-personal" && (
               <div className="space-y-2.5 rounded-lg border border-dashed border-border bg-muted/30 p-3.5 text-xs">
                 <div className="flex items-center justify-between">
                   <span className="inline-flex items-center gap-1.5 font-semibold text-foreground">

@@ -13,6 +13,14 @@ export const webBrowserPlatformIdSchema = z.enum(WEB_BROWSER_PLATFORM_IDS);
 export function isWebBrowserPlatform(platform: string): platform is WebBrowserPlatformId {
   return platform === XIAOHONGSHU_PLATFORM_ID || platform === BILIBILI_PLATFORM_ID;
 }
+export const ADDABLE_WEB_PLATFORM_IDS = [DOUYIN_PLATFORM_ID, XIAOHONGSHU_PLATFORM_ID, BILIBILI_PLATFORM_ID] as const;
+export type AddableWebPlatformId = typeof ADDABLE_WEB_PLATFORM_IDS[number];
+export function isDouyinSecondaryAccount(accountId: string, platform: string): boolean {
+  return platform === DOUYIN_PLATFORM_ID && accountId !== DEFAULT_ACCOUNT_ID;
+}
+export function isSecondaryWebBrowserAccount(accountId: string, platform: string): boolean {
+  return isWebBrowserPlatform(platform) || isDouyinSecondaryAccount(accountId, platform);
+}
 export const MOCK_PLATFORM_ID = 'mock-platform';
 export const WECOM_AIBOT_PLATFORM_ID = 'wecom-aibot';
 export const WECHAT_KF_PLATFORM_ID = 'wechat-kf';
@@ -204,6 +212,13 @@ export const accountsCommandSchema = z.union([
     z.object({
       command,
       action: z.literal('reactivateAccount'),
+      commandId: z.uuid(),
+      accountRef: accountRefSchema,
+      confirmed: z.literal(true),
+    }).strict(),
+    z.object({
+      command,
+      action: z.literal('deleteAccount'),
       commandId: z.uuid(),
       accountRef: accountRefSchema,
       confirmed: z.literal(true),

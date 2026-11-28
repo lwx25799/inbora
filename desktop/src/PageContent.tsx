@@ -12,6 +12,7 @@ import { RuntimeView, type RuntimeTabId } from "@/views/RuntimeView";
 import { SystemSettingsView } from "@/views/SystemSettingsView";
 import type { useBusinessPrompts } from "@/useBusinessPrompts";
 import type { AuditRow } from "@/useWorkbenchRefresh";
+import type { AuthSessionState } from "@/auth-client";
 import type { AccountSummary, ActiveWorkbenchAccount, Inbox, Status } from "@/api";
 
 export interface PageContentProps {
@@ -27,6 +28,7 @@ export interface PageContentProps {
   pendingAutoReply: boolean | null;
   hasUnsavedDraft: boolean;
   activeAccount: ActiveWorkbenchAccount | null;
+  accounts?: AccountSummary[];
   promptsState: ReturnType<typeof useBusinessPrompts>;
   audit: AuditRow[];
   auditPage: number;
@@ -40,10 +42,17 @@ export interface PageContentProps {
   onSync: () => void;
   onSelectEvent: (eventId: string) => void;
   onToggleAuto: (enabled: boolean) => Promise<void>;
-  onSelectWorkbenchAccount: (account: AccountSummary | null) => void;
+  onSelectWorkbenchAccount: (account: AccountSummary | null, options?: { stayOnPage?: boolean }) => void;
+  onAccountsChanged?: ((accounts: AccountSummary[]) => void) | undefined;
+  onOpenAddAccount?: (() => void) | undefined;
+  onOpenAccountDetail?: ((account: AccountSummary) => void) | undefined;
   onToggleTheme: () => void;
   onEmergencyStop: () => void;
   onReconnect: () => Promise<void>;
+  authState?: AuthSessionState | null | undefined;
+  onLogout?: (() => Promise<void>) | undefined;
+  onChangePassword?: ((currentPassword: string, newPassword: string) => Promise<void>) | undefined;
+  onBindWorkspace?: ((runtime: string | null) => Promise<void>) | undefined;
 }
 
 export function PageContent({
@@ -59,6 +68,7 @@ export function PageContent({
   pendingAutoReply,
   hasUnsavedDraft,
   activeAccount,
+  accounts = [],
   promptsState,
   audit,
   auditPage,
@@ -73,9 +83,16 @@ export function PageContent({
   onSelectEvent,
   onToggleAuto,
   onSelectWorkbenchAccount,
+  onAccountsChanged,
+  onOpenAddAccount,
+  onOpenAccountDetail,
   onToggleTheme,
   onEmergencyStop,
   onReconnect,
+  authState,
+  onLogout,
+  onChangePassword,
+  onBindWorkspace,
 }: PageContentProps): React.ReactElement | null {
   switch (page) {
     case "overview":
@@ -85,10 +102,15 @@ export function PageContent({
           inbox={inboxSummary}
           busy={busy}
           pendingAutoReply={pendingAutoReply}
+          activeAccountRef={activeAccount?.accountRef ?? DEFAULT_ACCOUNT_ID}
+          accounts={accounts}
+          audit={audit}
           onNavigate={onNavigate}
           onSync={onSync}
           onSelectEvent={onSelectEvent}
           onToggleAuto={(enabled) => act("更新自动回复", () => onToggleAuto(enabled))}
+          onOpenAddAccount={onOpenAddAccount}
+          onOpenAccountDetail={onOpenAccountDetail}
         />
       );
     case "accounts":
@@ -101,7 +123,12 @@ export function PageContent({
           update={updateStatus}
           activeAccount={activeAccount}
           activeAccountRef={activeAccount?.accountRef}
+          accounts={accounts}
+          onAccountsChanged={onAccountsChanged}
+          onOpenAddAccount={onOpenAddAccount}
+          onOpenAccountDetail={onOpenAccountDetail}
           onSelectWorkbenchAccount={onSelectWorkbenchAccount}
+          onNavigate={onNavigate}
         />
       );
     case "automation":
@@ -138,6 +165,7 @@ export function PageContent({
           setAuditPage={setAuditPage}
           tab={runtimeTab}
           onTabChange={onRuntimeTabChange}
+          accounts={accounts}
         />
       );
     case "analytics":
@@ -161,6 +189,10 @@ export function PageContent({
           update={updateStatus}
           stop={onEmergencyStop}
           reconnect={onReconnect}
+          authState={authState}
+          onLogout={onLogout}
+          onChangePassword={onChangePassword}
+          onBindWorkspace={onBindWorkspace}
         />
       );
     default:

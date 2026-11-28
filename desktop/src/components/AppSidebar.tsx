@@ -6,17 +6,21 @@ import {
   CpuIcon,
   InboxIcon,
   LayoutDashboardIcon,
+  LogOutIcon,
   PanelLeftIcon,
   RefreshCwIcon,
+  SearchIcon,
   SettingsIcon,
   SlidersHorizontalIcon,
   UsersIcon,
 } from "lucide-react";
-import type { ActiveWorkbenchAccount, Status } from "@/api";
+import type { AccountSummary, ActiveWorkbenchAccount, Status } from "@/api";
+import type { AuthUser } from "@/auth-client";
 import { DEFAULT_ACCOUNT_ID } from "../../../src/contracts/account.js";
 import { AutoReplySwitch } from "@/components/AutoReplySwitch";
 import { BrandTile, BrandWordmark } from "@/components/BrandLogo";
 import { CachedAvatar } from "@/components/CachedAvatar";
+import { SidebarAccountDock } from "@/components/SidebarAccountDock";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -92,10 +96,17 @@ export interface AppSidebarProps {
   pendingCount: number;
   pendingAutoReply: boolean | null;
   activeAccount?: ActiveWorkbenchAccount | null | undefined;
+  accounts?: AccountSummary[];
+  knowledgeConflictCount?: number;
+  authUser?: AuthUser | null | undefined;
   onSelectPage: (page: DesktopPageId) => void;
   onSetCollapsed: (collapsed: boolean) => void;
   onToggleAutoReply: (enabled: boolean) => void;
   onReconnect: () => void;
+  onOpenPalette?: (() => void) | undefined;
+  onOpenAddAccount?: (() => void) | undefined;
+  onQuickSelectAccount?: ((account: AccountSummary | null) => void) | undefined;
+  onLogout?: (() => void) | undefined;
 }
 
 type BudgetEntry = Status["budgets"][number];
@@ -129,10 +140,17 @@ export function AppSidebar({
   pendingCount,
   pendingAutoReply,
   activeAccount,
+  accounts = [],
+  knowledgeConflictCount = 0,
+  authUser,
   onSelectPage,
   onSetCollapsed,
   onToggleAutoReply,
   onReconnect,
+  onOpenPalette,
+  onOpenAddAccount,
+  onQuickSelectAccount,
+  onLogout,
 }: AppSidebarProps): React.ReactElement {
   const collapsedRef = React.useRef(collapsed);
   collapsedRef.current = collapsed;
@@ -273,7 +291,7 @@ export function AppSidebar({
           </small>
         </div>
       ) : (
-        <div className="px-3 pb-2">
+        <div className="space-y-2 px-3 pb-2">
           <button
             type="button"
             onClick={() => onSelectPage("accounts")}
@@ -335,6 +353,21 @@ export function AppSidebar({
               )}
             </div>
           </button>
+          {onOpenPalette && (
+            <button
+              type="button"
+              onClick={onOpenPalette}
+              className="flex h-8 w-full cursor-pointer items-center justify-between rounded-lg border border-sidebar-border bg-card/85 px-2.5 text-xs text-muted-foreground shadow-xs/5 transition-colors hover:border-input hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <SearchIcon aria-hidden="true" className="size-3.5 shrink-0" />
+                <span className="truncate">搜索会话、知识或命令…</span>
+              </span>
+              <kbd className="shrink-0 rounded border border-border bg-sidebar px-1 font-mono text-[10px]">
+                Ctrl+K
+              </kbd>
+            </button>
+          )}
         </div>
       )}
 
@@ -357,17 +390,27 @@ export function AppSidebar({
                 const badgeCount =
                   item.id === "inbox"
                     ? pendingCount
-                    : item.id === "runtime"
-                      ? securityHoldCount
-                      : 0;
+                    : item.id === "accounts"
+                      ? accounts.length
+                      : item.id === "knowledge"
+                        ? knowledgeConflictCount
+                        : item.id === "runtime"
+                          ? securityHoldCount
+                          : 0;
                 const badgeText = badgeCount > 99 ? "99+" : String(badgeCount);
+                const badgeLabel =
+                  item.id === "knowledge"
+                    ? `${badgeText} 冲突`
+                    : item.id === "inbox"
+                      ? `${badgeText} 待办`
+                      : badgeText;
 
                 return (
                   <button
                     key={item.id}
                     type="button"
                     aria-label={item.label}
-                    title={badgeCount > 0 ? `${item.label} (${badgeText})` : item.label}
+                    title={badgeCount > 0 ? `${item.label} (${badgeLabel})` : item.label}
                     aria-current={active ? "page" : undefined}
                     onClick={() => onSelectPage(item.id)}
                     className={cn(
@@ -393,7 +436,7 @@ export function AppSidebar({
                             aria-hidden="true"
                             className={cn(
                               "absolute -top-0.5 -right-0.5 size-2 rounded-full ring-2 ring-sidebar",
-                              item.id === "runtime" ? "bg-warning" : "bg-primary",
+                              item.id === "runtime" || item.id === "knowledge" ? "bg-warning" : "bg-primary",
                             )}
                           />
                         )}
@@ -405,14 +448,14 @@ export function AppSidebar({
                       <span
                         className={cn(
                           "rounded-md px-1.5 py-0.5 text-[10.5px] font-semibold tabular-nums",
-                          item.id === "runtime"
+                          item.id === "runtime" || item.id === "knowledge"
                             ? "bg-warning/18 text-warning-foreground"
                             : active
                               ? "bg-primary/14 text-primary"
                               : "bg-black/[0.055] text-muted-foreground dark:bg-white/[0.08]",
                         )}
                       >
-                        {badgeText}
+                        {badgeLabel}
                       </span>
                     )}
                   </button>
@@ -421,6 +464,15 @@ export function AppSidebar({
             </div>
           </div>
         ))}
+        <SidebarAccountDock
+          collapsed={collapsed}
+          accounts={accounts}
+          status={status}
+          activeAccount={activeAccount}
+          onQuickSelectAccount={onQuickSelectAccount}
+          onOpenAddAccount={onOpenAddAccount}
+          onOpenAccountsPage={() => onSelectPage("accounts")}
+        />
       </nav>
 
       {/* Bottom Real Budget, Auto-Reply Switch & Reconnect */}
@@ -557,23 +609,37 @@ export function AppSidebar({
             </div>
 
             {/* Reconnect & Version Footer */}
-            <Button
-              variant="outline"
-              size="xs"
-              className="w-full justify-center"
-              title="重新同步本地服务状态（保留草稿，不重发消息）"
-              disabled={Boolean(busy)}
-              onClick={onReconnect}
-            >
-              <RefreshCwIcon
-                aria-hidden="true"
-                className={reconnecting ? "animate-spin" : ""}
-              />
-              <span>{reconnecting ? "正在重连…" : "重新连接内核"}</span>
-            </Button>
+            <div className="flex items-center gap-1.5">
+              <Button
+                variant="outline"
+                size="xs"
+                className="flex-1 justify-center"
+                title="重新同步本地服务状态（保留草稿，不重发消息）"
+                disabled={Boolean(busy)}
+                onClick={onReconnect}
+              >
+                <RefreshCwIcon
+                  aria-hidden="true"
+                  className={reconnecting ? "animate-spin" : ""}
+                />
+                <span>{reconnecting ? "正在重连…" : "重新连接内核"}</span>
+              </Button>
+              {authUser && onLogout && (
+                <Button
+                  variant="outline"
+                  size="icon-xs"
+                  aria-label="退出登录"
+                  title={`退出登录（${authUser.username}）`}
+                  disabled={Boolean(busy)}
+                  onClick={onLogout}
+                >
+                  <LogOutIcon aria-hidden="true" />
+                </Button>
+              )}
+            </div>
             <div className="flex items-center justify-between px-1 text-[10.5px] text-muted-foreground tabular-nums">
-              <span>版本 {version || "读取中"}</span>
-              <span>本机运行</span>
+              <span className="truncate">{authUser ? `用户 ${authUser.username}` : `版本 ${version || "读取中"}`}</span>
+              <span>{authUser ? `v${version || "..."}` : "本机运行"}</span>
             </div>
           </>
         )}

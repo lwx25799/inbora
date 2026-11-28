@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { accountRefSchema } from './account.js';
+import { authCommandSchema } from './auth.js';
 import { commandSchema, protocolVersion, protocolVersionV2 } from './client.js';
 
 export const PROTOCOL_V1 = protocolVersion;
@@ -46,6 +47,7 @@ const lifecycleCommandSchema = z.discriminatedUnion('command', [
     consent: z.literal(true),
   }).strict(),
   z.object({ command: z.literal('disconnect') }).strict(),
+  authCommandSchema,
 ]);
 const protocolCommandSchema = z.union([lifecycleCommandSchema, commandSchema]);
 
@@ -57,6 +59,7 @@ export function requiredScopeForCommand(body: unknown): 'GLOBAL' | 'ACCOUNT' | n
   switch (command.command) {
     case 'connect':
     case 'disconnect':
+    case 'auth':
     case 'emergencyStop':
     case 'modelProviders':
       return 'GLOBAL';
@@ -73,6 +76,8 @@ export function isMutatingClientCommand(body: unknown): boolean {
   const command = parsed.data;
 
   switch (command.command) {
+    case 'auth':
+      return command.action !== 'getState' && command.action !== 'checkHealth';
     case 'getStatus':
     case 'getDiagnostics':
     case 'getInbox':

@@ -1,19 +1,33 @@
+import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, readdirSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
+import type { BrowserProfileOwner } from '../browser/profile-owner.js';
 import { hasCalibratedWebReplyMapping } from '../config/web-platform-mapping.js';
-import { isOfficialApiPlatform, isWebBrowserPlatform, type WebBrowserPlatformId } from '../contracts/account.js';
+import {
+  DOUYIN_PLATFORM_ID, isOfficialApiPlatform, isSecondaryWebBrowserAccount,
+  type AddableWebPlatformId,
+} from '../contracts/account.js';
 import {
   Blocked, DEFAULT_ACCOUNT_ID, MOCK_PLATFORM_ID, digest, requireSafe,
   type AccountId, type AccountsCommand, type AccountSummary,
 } from '../core/contracts.js';
+import { douyinCapabilities } from '../platform/douyin-platform-connector.js';
 import { MockPlatformConnector, mockCapabilities } from '../platform/mock-platform-connector.js';
 import { PlatformConnectorRegistry } from '../platform/platform-connector-registry.js';
 import type { PlatformConnector } from '../platform/platform-connector.js';
 import { webPlatformCapabilities } from '../platform/web-platform-worker-connector.js';
-import { AccountStore, canonicalResolvedProfilePath, resolveWebProfileDir } from '../storage/account-store.js';
+import { hasUnresolvedAccountSends } from '../storage/account-purge.js';
+import {
+  AccountStore, canonicalAccountDataPath, canonicalResolvedProfilePath, pathsOverlap, resolveWebProfileDir,
+} from '../storage/account-store.js';
+import { hasActiveMediaUploads } from '../storage/media-asset-store.js';
 import type { EventStore } from '../storage/store.js';
 import type { WorkerMode } from '../workers/worker-protocol.js';
+import {
+  cleanupDeletedAccountFiles, collectAccountCleanupTargets, flushPendingAccountCleanups,
+  hasCalibratedDouyinMapping, hasPendingCleanupOverlap,
+} from './account-cleanup.js';
 import type { WorkbenchAuthority } from './authority.js';
 import type { ClientCommand } from './contracts.js';
 import {
@@ -30,6 +44,7 @@ export { createRuntimeConnector, createWorkerDispatchLedger, runtimeWorkerMode }
 type RegisterAccount = Extract<AccountsCommand, { action: 'registerAccount' }>;
 type DisconnectAccount = Extract<AccountsCommand, { action: 'disconnectAccount' }>;
 type ReactivateAccount = Extract<AccountsCommand, { action: 'reactivateAccount' }>;
+type DeleteAccount = Extract<AccountsCommand, { action: 'deleteAccount' }>;
 
 function copyCapabilities(capabilities: PlatformConnector['capabilities']): AccountSummary['capabilities'] {
   return { ...capabilities, channels: [...capabilities.channels] };
@@ -41,10 +56,11 @@ export function isAccountWrite(command: AccountsCommand): boolean {
     && command.action !== 'getOfficialChannelConfig';
 }
 
-function isAccountLifecycleWrite(command: AccountsCommand): command is RegisterAccount | DisconnectAccount | ReactivateAccount {
+function isAccountLifecycleWrite(command: AccountsCommand): command is RegisterAccount | DisconnectAccount | ReactivateAccount | DeleteAccount {
   return command.action === 'registerAccount'
     || command.action === 'disconnectAccount'
-    || command.action === 'reactivateAccount';
+    || command.action === 'reactivateAccount'
+    || command.action === 'deleteAccount';
 }
 
 function hasTable(store: EventStore, table: string): boolean {
@@ -84,6 +100,7 @@ export function auditPage(store: EventStore, page: number) {
       NOT EXISTS (SELECT 1 FROM subjects WHERE entity=a.entity_id AND account<>@account)
       AND COALESCE(CASE WHEN json_valid(a.detail_redacted) THEN json_extract(a.detail_redacted,'$.accountId') END,@account)=@account
       AND (EXISTS (SELECT 1 FROM subjects WHERE entity=a.entity_id AND account=@account)
+        OR a.entity_id=@account
         OR (CASE WHEN json_valid(a.detail_redacted) THEN json_extract(a.detail_redacted,'$.accountId') END)=@account
         ${legacy ? 'OR a.time < (SELECT upgraded_at FROM schema4_migration_meta WHERE id=1)' : ''})
     ${explicit ? '))' : ''}
@@ -100,9 +117,13 @@ export class AccountController {
   private readonly mockRuntimes = new Map<AccountId, MockAccountRuntime>();
   private readonly webRuntimes = new Map<AccountId, WebAccountRuntime>();
   private readonly closingWebAccounts = new Set<AccountId>();
+  private readonly deletingAccounts = new Set<AccountId>();
   private readonly webTransitions = new Map<AccountId, Promise<unknown>>();
   private readonly recoveringWebAccounts = new Set<AccountId>();
-  private webOptions: { workerMode?: WorkerMode; allowFixture?: boolean; entryScript?: string } = {};
+  private webOptions: {
+    workerMode?: WorkerMode; allowFixture?: boolean; entryScript?: string; douyinLaunch?: typeof BrowserProfileOwner.launch;
+  } = {};
+  private primaryHooks?: { isIdle: () => boolean; prepareDelete: () => Promise<void> };
   private globalRecover?: (parentToken: string) => Promise<void>;
   private officialManager: OfficialChannelManager | null = null;
   private officialOptions: OfficialChannelManagerOptions = {};
@@ -113,12 +134,18 @@ export class AccountController {
     this.registry.register(primary);
   }
 
+  configurePrimaryLifecycle(hooks: { isIdle: () => boolean; prepareDelete: () => Promise<void> }): void {
+    this.primaryHooks = hooks;
+  }
+
   configureOfficialOptions(options: OfficialChannelManagerOptions): void {
     requireSafe(!this.officialManager, 'OFFICIAL_CHANNEL_ALREADY_INITIALIZED');
     this.officialOptions = options;
   }
 
-  configureWebOptions(options: { workerMode?: WorkerMode; allowFixture?: boolean; entryScript?: string }): void {
+  configureWebOptions(options: {
+    workerMode?: WorkerMode; allowFixture?: boolean; entryScript?: string; douyinLaunch?: typeof BrowserProfileOwner.launch;
+  }): void {
     requireSafe(this.webRuntimes.size === 0, 'WEB_RUNTIME_ALREADY_INITIALIZED');
     this.webOptions = options;
   }
@@ -162,17 +189,18 @@ export class AccountController {
   initialize(): void {
     const disconnectedOfficial: AccountId[] = [];
     const runtimeRoot = dirname(this.events.db.name);
-    const seenProfiles = new Set<string>([
+    const seenPaths: string[] = [
       canonicalResolvedProfilePath(runtimeRoot, this.primary.accountId, this.primary.platformId, ''),
-    ]);
+    ];
     for (const account of this.storage?.listAccounts() ?? []) {
       this.attachMock(account);
       if (account.status === 'ACTIVE' && this.usesWebBrowser(account)) {
         const profileCanon = canonicalResolvedProfilePath(runtimeRoot, account.id, account.platform, account.profileRef);
-        if (!profileCanon || !seenProfiles.has(profileCanon)) {
+        const accountDirCanon = canonicalAccountDataPath(runtimeRoot, account.id);
+        if (profileCanon && !seenPaths.some(item => pathsOverlap(item, profileCanon) || pathsOverlap(item, accountDirCanon))) {
           try {
             this.attachWeb(account);
-            if (profileCanon) seenProfiles.add(profileCanon);
+            seenPaths.push(profileCanon, accountDirCanon);
           } catch {
             /* Leave colliding or invalid secondary web runtime unavailable without aborting startup. */
           }
@@ -184,6 +212,9 @@ export class AccountController {
     }
     if (disconnectedOfficial.length > 0) {
       void this.official.cleanupDisconnectedCredentials(disconnectedOfficial);
+    }
+    if (this.storage) {
+      void flushPendingAccountCleanups(runtimeRoot, this.protectedAccountPaths(this.storage)).catch(() => {});
     }
   }
 
@@ -223,10 +254,30 @@ export class AccountController {
       : readAccountAvatarPreview(scopedStore, command.role, command.key);
   }
 
+  isDeleting(accountId: AccountId): boolean {
+    return this.deletingAccounts.has(accountId);
+  }
+
+  assertPrimaryDispatchAllowed(command: ClientCommand['command']): void {
+    if (command === 'accounts' || command === 'emergencyStop') return;
+    requireSafe(!this.deletingAccounts.has(this.primary.accountId), 'ACCOUNT_DELETE_BUSY');
+    const activePrimaryCommands = new Set<ClientCommand['command']>([
+      'browser', 'observe', 'syncInbox', 'openHumanDialog', 'submitManualSend',
+      'sendHumanReply', 'sendHumanFollowup', 'setAutomaticReply', 'setMode',
+      'setReplyPolicy', 'enableReplyPolicy', 'configureCollection',
+    ]);
+    if (!activePrimaryCommands.has(command) || !this.storage || this.storage.getAccount(this.primary.accountId)) return;
+    const deleted = this.events.db.prepare(
+      "SELECT 1 FROM audit_events WHERE event_type='ACCOUNT_DELETED' AND entity_id=? LIMIT 1",
+    ).get(this.primary.accountId);
+    requireSafe(!deleted && this.storage.listAccounts().length === 0, 'ACCOUNT_NOT_FOUND');
+  }
+
   async dispatchMock(accountId: AccountId, parentToken: string, command: ClientCommand): Promise<unknown> {
     if (command.command === 'getAnalytics' || command.command === 'getAvatarPreview') {
       return this.dispatchPureRead(accountId, parentToken, command);
     }
+    requireSafe(!this.deletingAccounts.has(accountId), 'ACCOUNT_DELETE_BUSY');
     const account = this.storage?.getAccount(accountId);
     requireSafe(account, 'ACCOUNT_NOT_FOUND');
     requireSafe(account.status === 'ACTIVE', account.status === 'DISCONNECTED' ? 'ACCOUNT_DISCONNECTED' : 'ACCOUNT_NOT_ACTIVE');
@@ -303,40 +354,58 @@ export class AccountController {
     switch (command.action) {
       case 'registerAccount': {
         const runtimeRoot = dirname(this.events.db.name);
-        if (isWebBrowserPlatform(command.platform) && !findProtocolCommand(storage, command.commandId)) {
-          const candidateId = command.accountId ?? `account_${command.commandId}`;
-          if (command.accountId) {
-            this.assertNoDirCollision(join(runtimeRoot, 'accounts'), command.accountId);
-          }
-          if (command.accountId || command.profileRef?.trim()) {
+        const candidateId = command.accountId ?? `account_${command.commandId}`;
+        if (!findProtocolCommand(storage, command.commandId)) {
+          await flushPendingAccountCleanups(runtimeRoot, this.protectedAccountPaths(storage)).catch(() => {});
+          const candidateDirs = [resolve(runtimeRoot, 'accounts', candidateId)];
+          if (isSecondaryWebBrowserAccount(candidateId, command.platform)) {
             const profileDir = resolveWebProfileDir(runtimeRoot, candidateId, command.profileRef);
-            this.assertNoDirCollision(dirname(profileDir), basename(profileDir));
-            const primaryProfile = canonicalResolvedProfilePath(runtimeRoot, this.primary.accountId, this.primary.platformId, '');
-            const candidateCanon = canonicalResolvedProfilePath(runtimeRoot, candidateId, command.platform, command.profileRef);
-            requireSafe(candidateCanon !== primaryProfile, 'ACCOUNT_PROFILE_CONFLICT');
+            candidateDirs.push(profileDir);
+            if (command.accountId) {
+              this.assertNoDirCollision(join(runtimeRoot, 'accounts'), command.accountId);
+            }
+            if (command.accountId || command.profileRef?.trim()) {
+              this.assertNoDirCollision(dirname(profileDir), basename(profileDir));
+              const primaryProfile = canonicalResolvedProfilePath(runtimeRoot, this.primary.accountId, this.primary.platformId, '');
+              const candidateCanon = canonicalResolvedProfilePath(runtimeRoot, candidateId, command.platform, command.profileRef);
+              requireSafe(!pathsOverlap(candidateCanon, primaryProfile), 'ACCOUNT_PROFILE_CONFLICT');
+            }
           }
+          requireSafe(!hasPendingCleanupOverlap(runtimeRoot, candidateDirs), 'ACCOUNT_PROFILE_CONFLICT');
         }
         const account = this.change(storage, command, (_fresh, commandId) => {
           requireSafe(command.ownId === undefined || command.ownId.trim(), 'ACCOUNT_REQUIRED');
           return storage.registerAccount({ ...command, commandId });
         }, 'ACCOUNT_REGISTERED');
-        const current = storage.getAccount(account.id)!;
-        this.attachMock(current);
-        this.attachWeb(current);
+        const current = storage.getAccount(account.id);
+        if (current) {
+          this.attachMock(current);
+          this.attachWeb(current);
+        }
         // Registration replays describe the original registration, even after a later disconnect.
         return this.usesMock(account)
           ? { ...account, capabilities: copyCapabilities(mockCapabilities) }
           : this.usesWebBrowser(account)
-            ? { ...account, capabilities: copyCapabilities(webPlatformCapabilities) }
+            ? {
+              ...account,
+              capabilities: copyCapabilities(account.platform === DOUYIN_PLATFORM_ID ? douyinCapabilities : webPlatformCapabilities),
+            }
             : account;
       }
       case 'getAccountStatus': {
         const account = storage.getAccount(command.accountRef);
         requireSafe(account, 'ACCOUNT_NOT_FOUND');
+        if (this.usesWebBrowser(account)) {
+          const webRuntime = this.webRuntimes.get(account.id);
+          if (webRuntime && !this.closingWebAccounts.has(account.id)) {
+            await webRuntime.syncLiveStatus();
+          }
+        }
         const connector = this.connectorFor(account);
         const transport = connector?.transportStatus?.();
         const pendingWebClose = this.usesWebBrowser(account)
           && (this.closingWebAccounts.has(account.id) || (account.status === 'DISCONNECTED' && this.webRuntimes.has(account.id)));
+        const rawConnectorState = connector?.status().state;
         const connectorState = transport?.transport === 'official_api'
           ? transport.state
           : this.usesWebBrowser(account)
@@ -345,20 +414,28 @@ export class AccountController {
               : account.status === 'DISCONNECTED'
                 ? 'DISCONNECTED'
                 : connector
-                  ? connector.status().state
+                  ? (connector.loginRecovery
+                    ? (rawConnectorState === 'MANUAL_VISIBLE' ? 'MANUAL_VISIBLE' : 'LOGIN_RECOVERY')
+                    : rawConnectorState === 'OPEN_IDENTITY_UNVERIFIED'
+                      ? 'OPEN_UNVERIFIED'
+                      : rawConnectorState)
                   : 'UNAVAILABLE')
-            : connector?.status().state ?? (account.status === 'DISCONNECTED' ? 'DISCONNECTED' : 'UNAVAILABLE');
+            : rawConnectorState ?? (account.status === 'DISCONNECTED' ? 'DISCONNECTED' : 'UNAVAILABLE');
         const connected = transport?.transport === 'official_api'
           ? transport.state === 'CONNECTED'
           : this.usesWebBrowser(account)
-            ? !pendingWebClose && connectorState === 'OPEN' && (connector?.resourceIdentity().open ?? false)
+            ? !pendingWebClose
+              && (connectorState === 'OPEN' || connectorState === 'OPEN_LAST_READ_VERIFIED')
+              && (connector?.resourceIdentity().open ?? false)
             : connectorState !== 'ACCOUNT_CHANGED' && (connector?.resourceIdentity().open ?? false);
         const calibrated = this.usesWebBrowser(account)
-          ? await hasCalibratedWebReplyMapping(
-            join(this.primary.root, 'accounts', account.id),
-            account.platform as WebBrowserPlatformId,
-            this.webOptions.allowFixture !== undefined ? { allowFixture: this.webOptions.allowFixture } : undefined,
-          )
+          ? (account.platform === DOUYIN_PLATFORM_ID
+            ? await hasCalibratedDouyinMapping(join(this.primary.root, 'accounts', account.id))
+            : await hasCalibratedWebReplyMapping(
+              join(this.primary.root, 'accounts', account.id),
+              account.platform as Exclude<AddableWebPlatformId, typeof DOUYIN_PLATFORM_ID>,
+              this.webOptions.allowFixture !== undefined ? { allowFixture: this.webOptions.allowFixture } : undefined,
+            ))
           : undefined;
         return { ...this.withCapabilities(account, connector), connected, connectorState,
           ...(calibrated !== undefined ? { calibrated } : {}),
@@ -451,6 +528,102 @@ export class AccountController {
           return current ? this.withCapabilities(current) : reactivated;
         });
       }
+      case 'deleteAccount': {
+        return this.sequenceWebAccount(command.accountRef, async () => {
+          requireSafe(command.confirmed === true, 'ACCOUNT_DISCONNECT_CONFIRMATION_REQUIRED');
+          const runtimeRoot = dirname(this.events.db.name);
+          const commandId = command.commandId;
+          if (findProtocolCommand(storage, commandId)) {
+            const replayed = storage.deleteAccount({ ...command, commandId }).account;
+            const fallbackEntry = collectAccountCleanupTargets({
+              runtimeRoot,
+              account: replayed,
+              primaryAccountId: this.primary.accountId,
+              mediaFileNames: [],
+            });
+            const flushed = await flushPendingAccountCleanups(runtimeRoot, this.protectedAccountPaths(storage), fallbackEntry);
+            return flushed.pendingAccounts.includes(replayed.id) ? { ...replayed, cleanupPending: true } : replayed;
+          }
+          const existing = storage.getAccount(command.accountRef);
+          if (!existing || hasUnresolvedAccountSends(this.events.db, command.accountRef)) {
+            return storage.deleteAccount({ ...command, commandId }).account;
+          }
+          this.deletingAccounts.add(command.accountRef);
+          try {
+            const connector = this.temporary.get(command.accountRef);
+            const runtime = this.mockRuntimes.get(command.accountRef);
+            const webRuntime = this.webRuntimes.get(command.accountRef);
+            if (command.accountRef === this.primary.accountId) {
+              requireSafe(
+                this.primary.isIdle()
+                && (!this.primaryHooks || this.primaryHooks.isIdle())
+                && !hasActiveMediaUploads(command.accountRef, this.now())
+                && !this.hasInFlightIntent(command.accountRef),
+                'ACCOUNT_DELETE_BUSY',
+              );
+              if (this.primaryHooks) await this.primaryHooks.prepareDelete();
+              else await this.primary.close();
+            } else {
+              requireSafe(
+                (!connector || connector.isIdle())
+                && (!runtime || runtime.isIdle())
+                && (!webRuntime || webRuntime.isIdle())
+                && !this.closingWebAccounts.has(command.accountRef)
+                && (!this.officialManager || this.officialManager.isIdle(command.accountRef))
+                && !hasActiveMediaUploads(command.accountRef, this.now())
+                && !this.hasInFlightIntent(command.accountRef),
+                'ACCOUNT_DELETE_BUSY',
+              );
+              if (connector) {
+                await (runtime?.close() ?? connector.close());
+                this.temporary.delete(command.accountRef);
+                this.mockRuntimes.delete(command.accountRef);
+                this.rebuildRegistry();
+              }
+              if (webRuntime) {
+                this.closingWebAccounts.add(command.accountRef);
+                try {
+                  await webRuntime.close();
+                  this.webRuntimes.delete(command.accountRef);
+                  this.rebuildRegistry();
+                } finally {
+                  this.closingWebAccounts.delete(command.accountRef);
+                }
+              }
+              if (isOfficialApiPlatform(existing.platform)) {
+                await this.official.onAccountDisconnected(command.accountRef);
+              }
+            }
+            const { account, mediaFileNames, fresh } = storage.deleteAccount({ ...command, commandId });
+            if (fresh) {
+              if (isOfficialApiPlatform(account.platform)) {
+                await this.official.purgeDisconnectedCredentials(account.id).catch(() => {});
+              }
+              const cleanup = await cleanupDeletedAccountFiles({
+                runtimeRoot,
+                account,
+                primaryAccountId: this.primary.accountId,
+                mediaFileNames,
+                protectedPaths: this.protectedAccountPaths(storage),
+              });
+              if (cleanup.cleanupPending) {
+                this.events.db.prepare('INSERT INTO audit_events VALUES (?,?,?,?,?)').run(
+                  randomUUID(),
+                  new Date(this.now()).toISOString(),
+                  'ACCOUNT_CLEANUP_PENDING',
+                  account.id,
+                  JSON.stringify({ accountId: account.id }),
+                );
+              }
+              this.updates.emit('update', account.id, { event: 'accounts_updated' });
+              return cleanup.cleanupPending ? { ...account, cleanupPending: true } : account;
+            }
+            return account;
+          } finally {
+            this.deletingAccounts.delete(command.accountRef);
+          }
+        });
+      }
     }
   }
 
@@ -487,7 +660,7 @@ export class AccountController {
   }
 
   private usesWebBrowser(account: AccountSummary): boolean {
-    return isWebBrowserPlatform(account.platform) && account.connector === account.platform;
+    return isSecondaryWebBrowserAccount(account.id, account.platform) && account.connector === account.platform;
   }
 
   private attachMock(account: AccountSummary): void {
@@ -496,6 +669,17 @@ export class AccountController {
     const connector = new MockPlatformConnector({ accountId: account.id, ownId: account.ownId ?? account.id });
     this.registry.register(connector);
     this.temporary.set(account.id, connector);
+  }
+
+  private protectedAccountPaths(storage: AccountStore): string[] {
+    const runtimeRoot = dirname(this.events.db.name);
+    const paths: string[] = [];
+    for (const item of storage.listAccounts()) {
+      paths.push(resolve(runtimeRoot, 'accounts', item.id));
+      if (item.id === this.primary.accountId) paths.push(resolve(runtimeRoot, 'profile'));
+      else if (this.usesWebBrowser(item)) paths.push(resolveWebProfileDir(runtimeRoot, item.id, item.profileRef));
+    }
+    return paths;
   }
 
   private assertNoDirCollision(parentDir: string, name: string): void {

@@ -2,9 +2,10 @@ import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { DEFAULT_ACCOUNT_ID } from '../../src/contracts/account.js';
 import {
   accountRegistrationUnconfirmed,
+  deleteAccountV2,
   disconnectAccountV2,
   isOfficialApiPlatform,
-  isWebBrowserPlatform,
+  isSecondaryWebBrowserAccount,
   listAccountsV2,
   mockRegistrationAccountRef,
   MOCK_PLATFORM_ID,
@@ -17,6 +18,7 @@ import {
   type MockRegistration,
   type Status,
 } from './api';
+import { renderAccountRowActions } from './components/AccountRowActions';
 import { explainSafe, extractErrorCode } from './error-messages';
 import { OfficialChannelCreator, OfficialChannelManagerPanel } from './OfficialChannelEditor';
 import { clearPendingWebRegistration, getPendingWebRegistration, WebChannelCreator } from './WebChannelCreator';
@@ -36,12 +38,11 @@ const headingCls = 'font-heading text-[15px] font-semibold tracking-tight text-f
 const hintCls = 'hint text-xs leading-relaxed text-muted-foreground';
 const btnOutlineCls = 'inline-flex h-8 shrink-0 cursor-pointer items-center justify-center whitespace-nowrap rounded-lg border border-input bg-popover px-3 text-xs font-medium text-foreground shadow-xs/5 transition-colors hover:bg-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-55 dark:bg-input/32 dark:hover:bg-input/64';
 const btnPrimaryCls = 'inline-flex h-8 shrink-0 cursor-pointer items-center justify-center whitespace-nowrap rounded-lg border border-primary bg-primary px-3 text-xs font-medium text-primary-foreground shadow-xs transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-55';
-const btnDangerCls = 'danger inline-flex h-8 shrink-0 cursor-pointer items-center justify-center whitespace-nowrap rounded-lg border border-destructive/35 bg-destructive/8 px-3 text-xs font-medium text-destructive-foreground shadow-xs/5 transition-colors hover:bg-destructive/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-55';
 const inputCls = 'h-8.5 w-full min-w-0 rounded-lg border border-input bg-background px-2.5 text-[13px] text-foreground shadow-xs/5 outline-none transition-shadow placeholder:text-muted-foreground/70 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-input/32';
 
 interface AccountMutation {
   request: () => Promise<AccountSummary>;
-  success: string;
+  success: string | ((result: AccountSummary) => string);
   failure: string;
   registration?: MockRegistration;
 }
@@ -54,11 +55,13 @@ export function AccountPlatformPanel({
   busy,
   activeAccountRef,
   onSelectWorkbenchAccount,
+  onAccountsChanged,
 }: {
   status: Status;
   busy: string;
   activeAccountRef?: string | undefined;
-  onSelectWorkbenchAccount?: ((account: AccountSummary | null) => void) | undefined;
+  onSelectWorkbenchAccount?: ((account: AccountSummary | null, options?: { stayOnPage?: boolean }) => void) | undefined;
+  onAccountsChanged?: ((accounts: AccountSummary[]) => void) | undefined;
 }) {
   if (status.schema < 4) {
     return (
@@ -75,6 +78,7 @@ export function AccountPlatformPanel({
       busy={busy}
       activeAccountRef={activeAccountRef}
       onSelectWorkbenchAccount={onSelectWorkbenchAccount}
+      onAccountsChanged={onAccountsChanged}
     />
   );
 }
@@ -84,17 +88,20 @@ function ConnectedAccounts({
   busy,
   activeAccountRef,
   onSelectWorkbenchAccount,
+  onAccountsChanged,
 }: {
   status: Status;
   busy: string;
   activeAccountRef?: string | undefined;
-  onSelectWorkbenchAccount?: ((account: AccountSummary | null) => void) | undefined;
+  onSelectWorkbenchAccount?: ((account: AccountSummary | null, options?: { stayOnPage?: boolean }) => void) | undefined;
+  onAccountsChanged?: ((accounts: AccountSummary[]) => void) | undefined;
 }) {
   const { runtime } = status;
   const [accounts, setAccounts] = useState<AccountSummary[] | null>(null);
   const [displayLabel, setDisplayLabel] = useState('');
   const [registration, setRegistration] = useState(pendingRegistrations.get(runtime) ?? null);
   const [confirmAccount, setConfirmAccount] = useState<string | null>(null);
+  const [confirmDeleteAccount, setConfirmDeleteAccount] = useState<string | null>(null);
   const [showOfficialCreator, setShowOfficialCreator] = useState(false);
   const [showWebCreator, setShowWebCreator] = useState(false);
   const [expandedOfficialRef, setExpandedOfficialRef] = useState<string | null>(null);
@@ -109,6 +116,8 @@ function ConnectedAccounts({
   latestStatus.current = status;
   const latestAccounts = useRef<AccountSummary[] | null>(null);
   latestAccounts.current = accounts;
+  const onAccountsChangedRef = useRef(onAccountsChanged);
+  onAccountsChangedRef.current = onAccountsChanged;
   const lifecycleKey = `${status.browser.state}:${status.browser.mode}:${Boolean(status.automation?.emergencyStopped)}`;
   const prevLifecycleKey = useRef(lifecycleKey);
   const disabled = !!busy || pending !== null;
@@ -120,7 +129,7 @@ function ConnectedAccounts({
     const webAccounts = list.filter(
       account =>
         (account.status === 'ACTIVE' || account.status === 'DISCONNECTED') &&
-        isWebBrowserPlatform(account.platform),
+        isSecondaryWebBrowserAccount(account.id, account.platform),
     );
     if (webAccounts.length === 0) {
       if (lifetime.current === current) setWebStatuses({});
@@ -161,17 +170,18 @@ function ConnectedAccounts({
     setError('');
     setNotice('');
     setConfirmAccount(null);
+    setConfirmDeleteAccount(null);
     let fallback = '暂时无法读取账号列表，请刷新后重试。';
     let awaitingRegistration = attempt;
     try {
       if (mutation) {
         fallback = mutation.failure;
-        await mutation.request();
+        const mutated = await mutation.request();
         awaitingRegistration = undefined;
         if (attempt) confirmRegistration(attempt);
         if (lifetime.current !== current) return;
         fallback = '账号已更新，暂时无法刷新账号列表。';
-        setNotice(mutation.success);
+        setNotice(typeof mutation.success === 'function' ? mutation.success(mutated) : mutation.success);
         setAccounts(null);
         setPending('list');
       }
@@ -180,6 +190,7 @@ function ConnectedAccounts({
       const next = await listAccountsV2(latestStatus.current);
       if (lifetime.current === current) {
         setAccounts(next);
+        onAccountsChangedRef.current?.(next);
         const committedWeb = unresolvedWeb
           ? next.find(account => account.accountRef === unresolvedWeb.accountRef)
           : undefined;
@@ -276,7 +287,7 @@ function ConnectedAccounts({
               setShowOfficialCreator(false);
             }}
           >
-            {showWebCreator ? '收起网页接入' : '添加小红书 / B 站账号'}
+            {showWebCreator ? '收起网页接入' : '添加网页账号'}
           </button>
           <button
             type="button"
@@ -309,12 +320,15 @@ function ConnectedAccounts({
           runtime={runtime}
           disabled={disabled}
           onClose={() => setShowWebCreator(false)}
-          onRegistered={async (message) => {
+          onRegistered={async (message, account) => {
             const current = lifetime.current;
             if (!current) return;
             setShowWebCreator(false);
             await run();
-            if (lifetime.current === current) setNotice(message);
+            if (lifetime.current === current) {
+              setNotice(message);
+              onSelectWorkbenchAccount?.(account, { stayOnPage: true });
+            }
           }}
         />
       )}
@@ -353,7 +367,7 @@ function ConnectedAccounts({
               <dd className="flex flex-col gap-2">
                 <div className="flex flex-wrap items-center gap-2 [&>code]:rounded [&>code]:bg-muted [&>code]:px-1.5 [&>code]:py-0.5 [&>code]:font-mono [&>code]:text-[11px] [&>code]:text-foreground">
                   <code>{account.id}</code>
-                  {isWebBrowserPlatform(account.platform) && (() => {
+                  {isSecondaryWebBrowserAccount(account.id, account.platform) && (() => {
                     const platformName = Object.hasOwn(platformNames, account.platform)
                       ? platformNames[account.platform]!
                       : account.platform;
@@ -415,119 +429,74 @@ function ConnectedAccounts({
                   {' · '}支持 {account.capabilities.channels.length} 个通道
                   {' · '}只读回读：{account.capabilities.readback ? '支持' : '不支持'}
                 </p>
-                {account.id !== DEFAULT_ACCOUNT_ID && account.status === 'ACTIVE' && (
-                  confirmAccount === account.accountRef ? (
-                    <div className="mt-1 flex flex-col gap-2 rounded-lg border border-destructive/25 bg-destructive/5 p-3">
-                      <p className={hintCls}>确认解绑？历史消息与发送收据将完整保留。</p>
-                      <div className="row flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          className={btnDangerCls}
-                          disabled={disabled}
-                          onClick={() =>
-                            void run({
-                              request: async () => {
-                                const result = await disconnectAccountV2(account.accountRef);
-                                if (activeAccountRef === account.accountRef) onSelectWorkbenchAccount?.(null);
-                                return result;
-                              },
-                              success: '账号已解绑。',
-                              failure: '账号解绑失败，请刷新账号列表后核对状态。',
-                            })
-                          }
-                        >
-                          确认解绑
-                        </button>
-                        <button
-                          type="button"
-                          className={btnOutlineCls}
-                          onClick={() => setConfirmAccount(null)}
-                        >
-                          取消
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="row flex flex-wrap items-center gap-2 pt-0.5">
-                      {isOfficialApiPlatform(account.platform) && (
-                        <button
-                          type="button"
-                          className={btnOutlineCls}
-                          disabled={disabled}
-                          onClick={() =>
-                            setExpandedOfficialRef(
-                              expandedOfficialRef === account.accountRef ? null : account.accountRef,
-                            )
-                          }
-                        >
-                          {expandedOfficialRef === account.accountRef ? '收起接入管理' : '管理接入'}
-                        </button>
-                      )}
-                      {(isOfficialApiPlatform(account.platform) || isWebBrowserPlatform(account.platform)) &&
-                        onSelectWorkbenchAccount && (
-                        <button
-                          type="button"
-                          className={activeAccountRef === account.accountRef ? btnPrimaryCls : btnOutlineCls}
-                          disabled={disabled}
-                          onClick={() =>
-                            onSelectWorkbenchAccount(
-                              activeAccountRef === account.accountRef ? null : account,
-                            )
-                          }
-                        >
-                          {activeAccountRef === account.accountRef ? '返回主账号工作台' : '切换工作台'}
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className={btnOutlineCls}
-                        disabled={disabled}
-                        onClick={() => setConfirmAccount(account.accountRef)}
-                      >
-                        解绑账号
-                      </button>
-                    </div>
-                  )
-                )}
-                {account.status === 'DISCONNECTED' &&
-                  (isOfficialApiPlatform(account.platform) || isWebBrowserPlatform(account.platform)) && (
-                  <div className="row flex flex-wrap items-center gap-2 pt-0.5">
-                    {isWebBrowserPlatform(account.platform) &&
-                    webStatuses[account.accountRef]?.status?.connectorState === 'CLOSING' ? (
-                      <button
-                        type="button"
-                        className={btnOutlineCls}
-                        disabled={disabled}
-                        onClick={() =>
-                          void run({
-                            request: () => disconnectAccountV2(account.accountRef),
-                            success: '已完成关闭并清理该账号运行实例。',
-                            failure: '关闭尚未完成，请稍后重试关闭。',
-                          })
+                {renderAccountRowActions({
+                  account,
+                  disabled,
+                  activeAccountRef,
+                  expandedOfficial: expandedOfficialRef === account.accountRef,
+                  webConnectorState: webStatuses[account.accountRef]?.status?.connectorState,
+                  confirmDisconnect: confirmAccount === account.accountRef,
+                  confirmDelete: confirmDeleteAccount === account.accountRef,
+                  onToggleExpandedOfficial: () =>
+                    setExpandedOfficialRef(
+                      expandedOfficialRef === account.accountRef ? null : account.accountRef,
+                    ),
+                  onSelectWorkbenchAccount,
+                  onRequestDisconnect: () => {
+                    setConfirmDeleteAccount(null);
+                    setConfirmAccount(account.accountRef);
+                  },
+                  onCancelDisconnect: () => setConfirmAccount(null),
+                  onConfirmDisconnect: () =>
+                    void run({
+                      request: async () => {
+                        const result = await disconnectAccountV2(account.accountRef);
+                        if (activeAccountRef === account.accountRef) {
+                          onSelectWorkbenchAccount?.(null, { stayOnPage: true });
                         }
-                      >
-                        重试关闭
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className={btnOutlineCls}
-                        disabled={disabled}
-                        onClick={() =>
-                          void run({
-                            request: () => reactivateAccountV2(account.accountRef),
-                            success: isOfficialApiPlatform(account.platform)
-                              ? '账号已重新启用，请点击“管理接入”重新保存凭据后连接。'
-                              : '账号已重新启用。',
-                            failure: '重新启用账号失败，请刷新列表后重试。',
-                          })
+                        return result;
+                      },
+                      success: '账号已解绑。',
+                      failure: '账号解绑失败，请刷新账号列表后核对状态。',
+                    }),
+                  onRequestDelete: () => {
+                    setConfirmAccount(null);
+                    setConfirmDeleteAccount(account.accountRef);
+                  },
+                  onCancelDelete: () => setConfirmDeleteAccount(null),
+                  onConfirmDelete: () =>
+                    void run({
+                      request: async () => {
+                        const result = await deleteAccountV2(account.accountRef);
+                        if (
+                          activeAccountRef === account.accountRef ||
+                          (account.id === DEFAULT_ACCOUNT_ID && !activeAccountRef)
+                        ) {
+                          onSelectWorkbenchAccount?.(null, { stayOnPage: true });
                         }
-                      >
-                        重新启用
-                      </button>
-                    )}
-                  </div>
-                )}
+                        return result;
+                      },
+                      success: result =>
+                        (result as AccountSummary & { cleanupPending?: boolean }).cleanupPending
+                          ? '账号记录已删除，但部分本地文件暂被占用，将在释放或下次启动时自动补清。'
+                          : '账号及其本地资料已彻底删除。',
+                      failure: '删除账号失败，请刷新列表后核对状态。',
+                    }),
+                  onRetryClose: () =>
+                    void run({
+                      request: () => disconnectAccountV2(account.accountRef),
+                      success: '已完成关闭并清理该账号运行实例。',
+                      failure: '关闭尚未完成，请稍后重试关闭。',
+                    }),
+                  onReactivate: () =>
+                    void run({
+                      request: () => reactivateAccountV2(account.accountRef),
+                      success: isOfficialApiPlatform(account.platform)
+                        ? '账号已重新启用，请点击“管理接入”重新保存凭据后连接。'
+                        : '账号已重新启用。',
+                      failure: '重新启用账号失败，请刷新列表后重试。',
+                    }),
+                })}
                 {account.status === 'ACTIVE' &&
                   isOfficialApiPlatform(account.platform) &&
                   expandedOfficialRef === account.accountRef && (

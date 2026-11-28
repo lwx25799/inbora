@@ -23,8 +23,8 @@ export interface AccountsOverviewHeaderProps {
 const FILTER_OPTIONS = [
   { id: "ALL", label: "全部平台" },
   { id: "douyin", label: "抖音" },
-  { id: "wecom_aibot", label: "企业微信" },
-  { id: "wechat_kf", label: "微信客服" },
+  { id: "wecom-aibot", label: "企业微信" },
+  { id: "wechat-kf", label: "微信客服" },
   { id: "xiaohongshu", label: "小红书" },
   { id: "bilibili", label: "B 站" },
 ];
@@ -78,23 +78,23 @@ export function AccountsOverviewHeader({
 
         <Card className="flex items-center justify-between gap-3 p-4">
           <div className="min-w-0">
-            <div className="text-xs font-medium text-muted-foreground">在线连接分布</div>
+            <div className="text-xs font-medium text-muted-foreground">账号启停分布</div>
             <div className="mt-1.5 text-sm font-semibold text-foreground tabular-nums">
-              {activeCount} 在线 / {offlineCount} 停用
+              {activeCount} 已启用 / {offlineCount} 停用
             </div>
             <p className="mt-1 text-[11px] text-muted-foreground">
-              按实时通道注册态统计
+              按账号注册启停态统计
             </p>
           </div>
           <DonutGauge
             size={64}
             stroke={7}
             centerValue={total > 0 ? `${activeCount}` : "0"}
-            centerLabel="在线"
+            centerLabel="已启用"
             segments={
               total > 0
                 ? [
-                    { label: "在线", value: activeCount, color: "var(--chart-1)" },
+                    { label: "已启用", value: activeCount, color: "var(--chart-1)" },
                     { label: "停用", value: offlineCount, color: "var(--border)" },
                   ]
                 : [{ label: "空", value: 1, color: "var(--border)" }]

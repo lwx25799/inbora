@@ -1,27 +1,42 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { XIcon } from "lucide-react";
-import { EmergencyStopNotice } from "./EmergencyStopNotice";
 import { InboxList } from "./InboxList";
 import { ReplyDetail } from "./ReplyDetail";
 import { DEFAULT_ACCOUNT_ID } from "../../src/contracts/account.js";
 import { AppSidebar, type DesktopPageId } from "./components/AppSidebar";
-import { CommandPalette } from "./components/CommandPalette";
+import { AuthScreen } from "./components/AuthScreen";
 import { ConnectScreen } from "./components/ConnectScreen";
 import { TopBar } from "./components/TopBar";
+import { WorkspaceBanners } from "./components/WorkspaceBanners";
+import { WorkspaceSheets } from "./components/WorkspaceSheets";
+import {
+  InboxRightPanel,
+  type InboxInspectorTab,
+} from "./components/InboxRightPanel";
 import { Spinner } from "./components/ui/spinner";
 import { PageContent } from "./PageContent";
 import type { RuntimeTabId } from "./views/RuntimeView";
-import { cn } from "./lib/utils";
 import { businessPrompts, samePrompts } from "./settings-form-sync";
 import { canContinueReply } from "./reply-editor-draft";
+import { useAuthSession } from "./useAuthSession";
 import { useBusinessPrompts } from "./useBusinessPrompts";
+import {
+  buildTopBarNotices,
+  focusMainHeading,
+  hasBlockingModalOpen,
+  isStickyNotice,
+  normalizeWorkbenchAccount,
+  readInitialTheme,
+  UNSAVED_DRAFT_SWITCH_ERROR,
+  UNSAVED_DRAFT_WORKSPACE_ERROR,
+  useAccountsDirectory,
+  usePaletteShortcut,
+} from "./useAccountsDirectory";
 import { useReplyWorkspace } from "./useReplyWorkspace";
 import { useWorkbenchRefresh, type AuditRow } from "./useWorkbenchRefresh";
 import {
   explain,
-  reasons,
   request,
-  restoreDesktop,
+  requestForAccount,
   runtimeSession,
   setActiveWorkbenchAccount,
   type AccountSummary,
@@ -31,54 +46,22 @@ import {
   type Status,
 } from "./api";
 
-const syncNames = { works: "评论", dm: "私信" };
-const syncStates = {
-  PENDING: "等待同步",
-  RUNNING: "同步中",
-  SUCCEEDED: "本轮同步完成",
-  DEFERRED: "后台继续收取",
-  FAILED: "同步失败",
-  SKIPPED: "未继续同步",
-  CANCELLED: "同步已停止",
-};
-
-function hasBlockingModalOpen(): boolean {
-  return Boolean(
-    document.querySelector(
-      'dialog[open]:not([data-command-palette="true"]), [role="dialog"][aria-modal="true"]:not([data-command-palette="true"])',
-    ),
-  );
-}
-
-function isStickyNotice(text: string): boolean {
-  return (
-    text.includes("未重放发送") ||
-    text.includes("全局急停") ||
-    text.includes("开发内核已恢复") ||
-    text.includes("恢复运行")
-  );
-}
-
-function readInitialTheme(): "light" | "dark" {
-  try {
-    return localStorage.getItem("inbora-theme") === "dark" ? "dark" : "light";
-  } catch {
-    return "light";
-  }
-}
-
 export function App() {
   const [runtime, setRuntime] = useState("");
   const [initialize, setInitialize] = useState(false);
   const [consent, setConsent] = useState(false);
   const [version, setVersion] = useState("");
   const [status, setStatus] = useState<Status | null>(null);
-  // Default to inbox so existing E2E flows and daily operators land straight on incoming conversations; overview sits 1 click away at top of sidebar.
-  const [page, setPage] = useState<DesktopPageId>("inbox");
+  // Default to overview to align with the formal 9-page workbench visual baseline.
+  const [page, setPage] = useState<DesktopPageId>("overview");
   const [theme, setTheme] = useState<"light" | "dark">(readInitialTheme);
   const [collapsed, setCollapsed] = useState(() =>
     typeof window !== "undefined" ? window.innerWidth <= 1024 : false,
   );
+  const [inspectorOpen, setInspectorOpen] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth >= 1120 : true,
+  );
+  const [inspectorTab, setInspectorTab] = useState<InboxInspectorTab>("customer");
   const [channel, setChannel] = useState<"ALL" | "COMMENT_NOTIFICATION" | "DIRECT_MESSAGE">("ALL");
   const [filter, setFilter] = useState<"ALL" | "UNREAD" | "PENDING" | "MANUAL_ONLY" | "CONFIRMED">(
     "UNREAD",
@@ -101,11 +84,18 @@ export function App() {
   const [recoveryModalActive, setRecoveryModalActive] = useState(false);
   const [dismissedSyncKey, setDismissedSyncKey] = useState("");
   const [audit, setAudit] = useState<AuditRow[]>([]);
+  const [overviewAudit, setOverviewAudit] = useState<AuditRow[]>([]);
   const [auditPage, setAuditPage] = useState(0);
   const [activeAccount, setActiveAccount] = useState<ActiveWorkbenchAccount | null>(null);
+  const [addAccountOpen, setAddAccountOpen] = useState(false);
+  const [detailAccount, setDetailAccount] = useState<AccountSummary | null>(null);
   const [pendingAutoReply, setPendingAutoReply] = useState<boolean | null>(null);
   const autoReplyUpdating = useRef(false);
   const accountSwitchSeq = useRef(0);
+  const pendingSwitchRef = useRef<string | null | undefined>(undefined);
+  const activeAccountRef = useRef<ActiveWorkbenchAccount | null>(null);
+  activeAccountRef.current = activeAccount;
+  const hasUnsavedDraftRef = useRef(false);
   const pendingPageFocusRef = useRef<DesktopPageId | null>(null);
   const connected = !!status;
 
@@ -137,6 +127,7 @@ export function App() {
     setError,
     setNotice: setAppNotice,
   });
+  hasUnsavedDraftRef.current = workspace.hasUnsavedDraft;
 
   function updatePrompts(session: string, prompts: BusinessPrompts) {
     setStatus((current) =>
@@ -172,8 +163,11 @@ export function App() {
     setInboxSummary,
     setUnreadCount,
     setAudit,
+    setOverviewAudit,
     setError,
   });
+
+  const { accounts, refreshAccounts, setAccounts } = useAccountsDirectory(connected, status);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");
@@ -194,58 +188,41 @@ export function App() {
     return () => media.removeEventListener("change", onChange);
   }, []);
 
-  useEffect(() => {
-    let ignore = false;
-    void restoreDesktop()
-      .then((result) => {
-        if (ignore) return;
-        setRuntime(result.runtime);
-        setVersion(result.version);
-        setStatus(result.status);
-        setError(result.error);
-      })
-      .catch(() => {
-        if (!ignore) setError("无法读取本地客户端信息，请重新连接。");
-      });
-    return () => {
-      ignore = true;
-    };
+  const resetWorkspaceUi = useCallback(() => {
+    setActiveAccount(null);
+    setPageNumber(0);
+    setInboxSummary({ items: [], total: 0, page: 0, pageSize: 20 });
+    setAudit([]);
+    setOverviewAudit([]);
+    setAuditPage(0);
+    setPage("overview");
   }, []);
 
-  useEffect(() => {
-    if (!connected) {
-      setPaletteOpen(false);
-      return;
+  const auth = useAuthSession({
+    setRuntime,
+    setVersion,
+    setStatus,
+    setError,
+    setNotice: setAppNotice,
+    setInbox,
+    setUnreadCount,
+    clearSelection: workspace.clearSelection,
+    onResetWorkspaceUi: resetWorkspaceUi,
+  });
+
+  const flushBeforeDisconnect = useCallback(async () => {
+    await workspace.flushDraftBeforeAutoToggle();
+    if (workspace.thread?.ownership.isMine && canContinueReply(workspace.thread)) {
+      await workspace.closeDialog();
     }
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (
-        (event.ctrlKey || event.metaKey) &&
-        !event.altKey &&
-        !event.shiftKey &&
-        event.key.toLowerCase() === "k"
-      ) {
-        if (recoveryModalActive || hasBlockingModalOpen()) return;
-        event.preventDefault();
-        setPaletteOpen((open) => !open);
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [connected, recoveryModalActive]);
+  }, [workspace]);
+
+  usePaletteShortcut(connected, recoveryModalActive, setPaletteOpen);
 
   useEffect(() => {
     if (pendingPageFocusRef.current !== page) return;
     pendingPageFocusRef.current = null;
-    const frame = requestAnimationFrame(() => {
-      const target =
-        document.querySelector<HTMLElement>("#main-content h1, #main-content h2") ??
-        document.getElementById("main-content");
-      if (target) {
-        if (!target.hasAttribute("tabindex")) target.setAttribute("tabindex", "-1");
-        target.focus({ preventScroll: true });
-      }
-    });
-    return () => cancelAnimationFrame(frame);
+    focusMainHeading();
   }, [page]);
 
   useEffect(() => {
@@ -275,10 +252,14 @@ export function App() {
     if (autoReplyUpdating.current) return;
     autoReplyUpdating.current = true;
     setPendingAutoReply(enabled);
+    const reqAccountKey = activeAccountRef.current?.accountRef ?? null;
     try {
       await workspace.flushDraftBeforeAutoToggle();
-      setStatus(await request<Status>({ command: "setAutomaticReply", enabled }));
-      await workspace.refreshThread();
+      const nextStatus = await request<Status>({ command: "setAutomaticReply", enabled });
+      if ((activeAccountRef.current?.accountRef ?? null) === reqAccountKey) {
+        setStatus(nextStatus);
+        await workspace.refreshThread();
+      }
     } finally {
       autoReplyUpdating.current = false;
       setPendingAutoReply(null);
@@ -325,42 +306,80 @@ export function App() {
     await workspace.refreshThread();
   }
 
-  async function selectWorkbenchAccount(account: AccountSummary | null) {
+  async function selectWorkbenchAccount(
+    account: AccountSummary | null,
+    options?: { stayOnPage?: boolean },
+  ): Promise<boolean> {
+    const next = normalizeWorkbenchAccount(account);
+    const nextKey = next?.accountRef ?? null;
+    const prevKey = activeAccountRef.current?.accountRef ?? null;
+    if (nextKey === prevKey && pendingSwitchRef.current === undefined) {
+      if (next && !options?.stayOnPage) setPage("inbox");
+      return true;
+    }
+    if (pendingSwitchRef.current === nextKey) return false;
+    if (hasUnsavedDraftRef.current) {
+      setError(UNSAVED_DRAFT_SWITCH_ERROR);
+      return false;
+    }
     const seq = ++accountSwitchSeq.current;
-    if (
-      workspace.thread?.ownership.isMine &&
-      canContinueReply(workspace.thread)
-    ) {
-      await workspace.closeDialog();
-    }
-    if (accountSwitchSeq.current !== seq) return;
-    const next = account
-      ? { accountRef: account.accountRef, displayLabel: account.displayLabel, platform: account.platform }
-      : null;
-    setActiveWorkbenchAccount(next);
-    setActiveAccount(next);
-    workspace.clearSelection();
-    setPageNumber(0);
-    setInbox({ items: [], total: 0, page: 0, pageSize: 20 });
-    setUnreadCount(0);
-    if (next) {
-      setPage("inbox");
-      setAppNotice(`已切换工作台至「${next.displayLabel}」。`);
-    } else {
-      setAppNotice("已返回主账号工作台。");
-    }
+    pendingSwitchRef.current = nextKey;
     try {
-      const nextStatus = await request<Status>({ command: "getStatus" });
-      if (accountSwitchSeq.current === seq) setStatus(nextStatus);
+      const nextStatus = await requestForAccount<Status>(nextKey ?? DEFAULT_ACCOUNT_ID, {
+        command: "getStatus",
+      });
+      if (accountSwitchSeq.current !== seq || hasUnsavedDraftRef.current) {
+        if (hasUnsavedDraftRef.current && accountSwitchSeq.current === seq) {
+          setError(UNSAVED_DRAFT_SWITCH_ERROR);
+        }
+        return false;
+      }
+      if (workspace.thread?.ownership.isMine && canContinueReply(workspace.thread)) {
+        await workspace.closeDialog();
+        if (accountSwitchSeq.current !== seq || hasUnsavedDraftRef.current) {
+          if (hasUnsavedDraftRef.current && accountSwitchSeq.current === seq) {
+            setError(UNSAVED_DRAFT_SWITCH_ERROR);
+          }
+          return false;
+        }
+      }
+      setActiveWorkbenchAccount(next);
+      setActiveAccount(next);
+      activeAccountRef.current = next;
+      setStatus(nextStatus);
+      workspace.clearSelection();
+      setPageNumber(0);
+      setInbox({ items: [], total: 0, page: 0, pageSize: 20 });
+      setInboxSummary({ items: [], total: 0, page: 0, pageSize: 20 });
+      setUnreadCount(0);
+      setAudit([]);
+      setOverviewAudit([]);
+      setAuditPage(0);
+      if (next) {
+        if (!options?.stayOnPage) setPage("inbox");
+        setAppNotice(`已切换工作台至「${next.displayLabel}」。`);
+      } else if (!options?.stayOnPage) {
+        setAppNotice("已返回主账号工作台。");
+      }
+      return true;
     } catch (cause) {
       if (accountSwitchSeq.current === seq) setError(explain(cause));
+      return false;
+    } finally {
+      if (accountSwitchSeq.current === seq && pendingSwitchRef.current === nextKey) {
+        pendingSwitchRef.current = undefined;
+      }
     }
   }
 
   function syncInbox() {
     setDismissedSyncKey("");
+    const reqAccountKey = activeAccountRef.current?.accountRef ?? null;
     void act("正在同步收件箱…", async () => {
-      setStatus(await request<Status>({ command: "syncInbox" }));
+      const nextStatus = await request<Status>({ command: "syncInbox" });
+      if ((activeAccountRef.current?.accountRef ?? null) === reqAccountKey) {
+        setStatus(nextStatus);
+      }
     });
   }
 
@@ -396,6 +415,33 @@ export function App() {
   }
 
   if (!status) {
+    if (!auth.authReady) {
+      return (
+        <main className="flex min-h-screen w-full items-center justify-center bg-sidebar text-foreground">
+          <div className="flex items-center gap-2.5 text-xs text-muted-foreground">
+            <Spinner className="size-4 text-primary" />
+            <span>正在检查登录状态与工作区…</span>
+          </div>
+        </main>
+      );
+    }
+    if (auth.authEnforced) {
+      return (
+        <AuthScreen
+          serverUrl={auth.authState?.serverUrl ?? ""}
+          health={auth.health}
+          busy={busy}
+          error={error}
+          version={version}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          onLogin={(input) => void act("正在登录…", () => auth.login(input))}
+          onRegister={(input) => void act("正在注册并创建工作区…", () => auth.register(input))}
+          onSaveServerUrl={(url) => void act("保存认证服务端地址…", () => auth.saveServerUrl(url))}
+          onCheckHealth={(url) => void auth.refreshHealth(url)}
+        />
+      );
+    }
     return (
       <ConnectScreen
         runtime={runtime}
@@ -426,15 +472,10 @@ export function App() {
   }
 
   const block = workspace.sendDisabled();
-  const readOnly = workspace.devRecovery.restoring || status.mode === "OBSERVE";
+  const readOnly = workspace.devRecovery.restoring || status.mode === "OBSERVE" || busy === "退出登录";
   const pendingCount = unreadCount;
-  const syncFailed = status.sync.results.some((result) => result.state === "FAILED");
-  const syncSignature = status.sync.runId
-    ? `${status.sync.runId}:${status.sync.results.map((result) => `${result.source}:${result.state}:${result.error ?? ""}`).join("|")}`
-    : "";
-  const showSyncBar =
-    Boolean(status.sync.runId) &&
-    (status.sync.running || dismissedSyncKey !== syncSignature);
+  const onlineAccountsCount = accounts.filter((item) => item.status === "ACTIVE").length;
+  const topBarNotices = buildTopBarNotices(status, inboxSummary);
   const sessionKey = JSON.stringify([runtimeSession(status), workspace.devRecovery.generation]);
 
   return (
@@ -455,6 +496,8 @@ export function App() {
         pendingCount={pendingCount}
         pendingAutoReply={pendingAutoReply}
         activeAccount={activeAccount}
+        accounts={accounts}
+        authUser={auth.authState?.user ?? null}
         onSelectPage={(next) => {
           void navigatePage(next).catch((cause) => setError(explain(cause)));
         }}
@@ -465,6 +508,30 @@ export function App() {
         onReconnect={() => {
           void act("重新连接内核", workspace.reconnect);
         }}
+        onOpenPalette={() => {
+          if (!recoveryModalActive && !hasBlockingModalOpen()) setPaletteOpen(true);
+        }}
+        onOpenAddAccount={() => {
+          setAddAccountOpen(true);
+        }}
+        onQuickSelectAccount={(account) => {
+          void selectWorkbenchAccount(account);
+        }}
+        onLogout={
+          auth.authState?.authenticated
+            ? () => {
+                void act("退出登录", async () => {
+                  await flushBeforeDisconnect();
+                  if (hasUnsavedDraftRef.current) {
+                    setPage("settings");
+                    setAppNotice("检测到未保存的回复草稿，请在「系统设置」核对并确认退出登录。");
+                    return;
+                  }
+                  await auth.logout();
+                });
+              }
+            : undefined
+        }
       />
 
       <main
@@ -478,6 +545,16 @@ export function App() {
           status={status}
           busy={busy}
           activeAccount={activeAccount}
+          onlineAccountsCount={onlineAccountsCount}
+          notices={topBarNotices}
+          onSelectNotice={(item) => {
+            if (item.eventId) {
+              workspace.choose(item.eventId);
+              setPage("inbox");
+            } else {
+              void navigatePage(item.targetPage).catch((cause) => setError(explain(cause)));
+            }
+          }}
           onReturnPrimaryAccount={() => {
             void selectWorkbenchAccount(null);
           }}
@@ -491,92 +568,21 @@ export function App() {
           }}
         />
 
-        <EmergencyStopNotice
+        <WorkspaceBanners
           status={status}
           busy={busy}
+          error={error}
+          notice={notice}
+          safetyNotice={safetyNotice}
+          dismissedSyncKey={dismissedSyncKey}
           act={act}
-          update={setStatus}
+          updateStatus={setStatus}
+          onDismissSync={setDismissedSyncKey}
+          onClearSafetyNotice={() => setSafetyNotice("")}
+          onClearError={() => setError("")}
+          onClearNotice={() => setNotice("")}
           onRecoveryActiveChange={handleRecoveryActiveChange}
         />
-
-        {showSyncBar && (
-          <div
-            className={cn(
-              "message flex shrink-0 items-center justify-between gap-3 border-b px-5 py-2 text-xs leading-relaxed",
-              syncFailed
-                ? "error border-destructive/30 bg-destructive/8 text-destructive-foreground"
-                : "border-border/75 bg-muted/45 text-muted-foreground",
-            )}
-            role={syncFailed ? "alert" : "status"}
-            data-testid="inbox-sync-progress"
-          >
-            <span>
-              {status.sync.results
-                .map(
-                  (result) =>
-                    `${syncNames[result.source]}${syncStates[result.state]}${result.error ? "：" + (reasons[result.error] ?? result.error) : ""}`,
-                )
-                .join("；")}
-            </span>
-            {!status.sync.running && (
-              <button
-                type="button"
-                aria-label="关闭同步提示"
-                onClick={() => setDismissedSyncKey(syncSignature)}
-                className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              >
-                <XIcon aria-hidden="true" className="size-3.5" />
-              </button>
-            )}
-          </div>
-        )}
-
-        {safetyNotice && (
-          <div
-            className="message flex shrink-0 items-center justify-between gap-3 border-b border-primary/25 bg-primary/[0.06] px-5 py-2 text-xs leading-relaxed text-foreground"
-            role="status"
-          >
-            <span>{safetyNotice}</span>
-            <button
-              type="button"
-              aria-label="关闭安全回执"
-              onClick={() => setSafetyNotice("")}
-              className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-current/70 transition-colors hover:bg-black/5 hover:text-current focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:hover:bg-white/10"
-            >
-              <XIcon aria-hidden="true" className="size-3.5" />
-            </button>
-          </div>
-        )}
-
-        {(error || notice || busy) && (
-          <div
-            className={cn(
-              "message flex shrink-0 items-center justify-between gap-3 border-b px-5 py-2 text-xs leading-relaxed",
-              error
-                ? "error border-destructive/30 bg-destructive/8 font-medium text-destructive-foreground"
-                : "border-primary/20 bg-primary/[0.05] text-foreground",
-            )}
-            role={error ? "alert" : "status"}
-          >
-            <span className="flex min-w-0 items-center gap-2">
-              {!error && busy && <Spinner className="size-3.5 shrink-0 text-primary" />}
-              <span>{error || busy || notice}</span>
-            </span>
-            {(error || (!busy && notice)) && (
-              <button
-                type="button"
-                aria-label="关闭提示"
-                onClick={() => {
-                  if (error) setError("");
-                  else setNotice("");
-                }}
-                className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-current/70 transition-colors hover:bg-black/5 hover:text-current focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:hover:bg-white/10"
-              >
-                <XIcon aria-hidden="true" className="size-3.5" />
-              </button>
-            )}
-          </div>
-        )}
 
         {page === "inbox" ? (
           <div className="inbox-layout flex min-h-0 flex-1 overflow-hidden">
@@ -633,6 +639,36 @@ export function App() {
               block={block}
               send={workspace.send}
               sendCurrentText={workspace.sendCurrentText}
+              accountLabel={activeAccount?.displayLabel}
+              accountPlatform={activeAccount?.platform}
+              inspectorOpen={inspectorOpen}
+              onToggleInspector={() => setInspectorOpen(open => !open)}
+              onOpenKnowledgeTab={() => {
+                setInspectorTab("knowledge");
+                setInspectorOpen(true);
+              }}
+            />
+            <InboxRightPanel
+              open={inspectorOpen}
+              activeTab={inspectorTab}
+              onTabChange={setInspectorTab}
+              onClose={() => setInspectorOpen(false)}
+              thread={workspace.thread}
+              status={status}
+              activeAccountRef={activeAccount?.accountRef ?? DEFAULT_ACCOUNT_ID}
+              busy={Boolean(busy)}
+              accountLabel={activeAccount?.displayLabel}
+              accountPlatform={activeAccount?.platform}
+              readOnly={readOnly}
+              block={block}
+              send={workspace.send}
+              onInsertKnowledge={snippet => {
+                const next = workspace.text.trimEnd()
+                  ? `${workspace.text.trimEnd()}\n${snippet}`
+                  : snippet;
+                workspace.updateEditorText(next);
+                setAppNotice("已将知识片段插入当前编辑框。");
+              }}
             />
           </div>
         ) : (
@@ -650,10 +686,14 @@ export function App() {
               pendingAutoReply={pendingAutoReply}
               hasUnsavedDraft={workspace.hasUnsavedDraft}
               activeAccount={activeAccount}
+              accounts={accounts}
               promptsState={promptsState}
-              audit={audit}
+              audit={page === "overview" ? overviewAudit : audit}
               auditPage={auditPage}
-              setAuditPage={setAuditPage}
+              setAuditPage={(next) => {
+                setAudit([]);
+                setAuditPage(next);
+              }}
               runtimeTab={runtimeTab}
               onRuntimeTabChange={setRuntimeTab}
               act={act}
@@ -668,48 +708,86 @@ export function App() {
                 setPage("inbox");
               }}
               onToggleAuto={toggleAuto}
-              onSelectWorkbenchAccount={(account) => {
-                void selectWorkbenchAccount(account);
+              onSelectWorkbenchAccount={(account, options) => {
+                void selectWorkbenchAccount(account, options);
+              }}
+              onAccountsChanged={setAccounts}
+              onOpenAddAccount={() => {
+                setAddAccountOpen(true);
+              }}
+              onOpenAccountDetail={(account) => {
+                setDetailAccount(account);
               }}
               onToggleTheme={toggleTheme}
               onEmergencyStop={() =>
                 void emergencyStop().catch((cause) => setError(explain(cause)))
               }
               onReconnect={workspace.reconnect}
+              authState={auth.authState}
+              onLogout={async () => {
+                await flushBeforeDisconnect();
+                if (hasUnsavedDraftRef.current) {
+                  setError(UNSAVED_DRAFT_WORKSPACE_ERROR);
+                  return;
+                }
+                await auth.logout();
+              }}
+              onChangePassword={auth.changePassword}
+              onBindWorkspace={async (dir) => {
+                await flushBeforeDisconnect();
+                if (hasUnsavedDraftRef.current) {
+                  setError(UNSAVED_DRAFT_WORKSPACE_ERROR);
+                  return;
+                }
+                await auth.bindWorkspace(dir);
+              }}
             />
           </div>
         )}
       </main>
 
-      <CommandPalette
-        open={paletteOpen}
-        theme={theme}
-        collapsed={collapsed}
-        syncDisabled={Boolean(busy) || status.sync.running}
-        onClose={() => setPaletteOpen(false)}
-        onNavigate={(next) => {
-          pendingPageFocusRef.current = next;
-          if (next === page) {
-            pendingPageFocusRef.current = null;
-            requestAnimationFrame(() => {
-              const target =
-                document.querySelector<HTMLElement>("#main-content h1, #main-content h2") ??
-                document.getElementById("main-content");
-              if (target) {
-                if (!target.hasAttribute("tabindex")) target.setAttribute("tabindex", "-1");
-                target.focus({ preventScroll: true });
-              }
-            });
-            return;
+      <WorkspaceSheets
+        addAccountOpen={addAccountOpen}
+        onAddAccountOpenChange={setAddAccountOpen}
+        detailAccount={detailAccount}
+        onDetailAccountChange={setDetailAccount}
+        accounts={accounts}
+        runtime={runtime}
+        status={status}
+        busy={busy}
+        onAct={act}
+        onStatusUpdated={setStatus}
+        onAccountCreated={async (createdNotice, createdAccount) => {
+          setAppNotice(createdNotice);
+          await refreshAccounts();
+          if (createdAccount) {
+            void selectWorkbenchAccount(createdAccount, { stayOnPage: true });
           }
-          void navigatePage(next).catch((cause) => {
-            if (pendingPageFocusRef.current === next) pendingPageFocusRef.current = null;
-            setError(explain(cause));
-          });
         }}
-        onSync={syncInbox}
-        onToggleTheme={toggleTheme}
-        onToggleCollapsed={() => setCollapsed((current) => !current)}
+        onAccountsChanged={refreshAccounts}
+        onFocusAccount={(account) => selectWorkbenchAccount(account, { stayOnPage: true })}
+        palette={{
+          open: paletteOpen,
+          theme,
+          collapsed,
+          syncDisabled: Boolean(busy) || status.sync.running,
+          onClose: () => setPaletteOpen(false),
+          onNavigate: (next) => {
+            pendingPageFocusRef.current = next;
+            if (next === page) {
+              pendingPageFocusRef.current = null;
+              focusMainHeading();
+              return;
+            }
+            void navigatePage(next).catch((cause) => {
+              if (pendingPageFocusRef.current === next) pendingPageFocusRef.current = null;
+              setError(explain(cause));
+            });
+          },
+          onSync: syncInbox,
+          onToggleTheme: toggleTheme,
+          onToggleCollapsed: () => setCollapsed((current) => !current),
+        }}
       />
     </div>
   );

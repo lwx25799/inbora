@@ -21,6 +21,7 @@ export interface WorkerHello {
 export interface WorkerStatus extends WorkerHello {
   state: 'OPEN' | 'CLOSED';
   executedCount: number;
+  browserMode?: 'headless' | 'headed';
   version?: string;
   pageCount?: number;
 }

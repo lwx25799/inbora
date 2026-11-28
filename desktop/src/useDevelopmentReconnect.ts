@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { request, explain, type Status, type Thread } from './api';
+import { extractErrorCode } from './error-messages';
 
 interface Editor {eventId:string|null;text:string;suggestionId:string|null}
 interface Ref<T> {current:T}
@@ -51,7 +52,7 @@ export function useDevelopmentReconnect(view:ReconnectView){
           target.setNotice('开发内核已恢复；人稿保留，未重放模型、保存或发送');
           return;
         }
-      }catch(error){if(alive())current.current.setError(explain(error));}
+      }catch(error){if(alive()){const code=extractErrorCode(error);if(code==='AUTH_REQUIRED'||code==='AUTH_SESSION_EXPIRED'){current.current.setStatus(null);}current.current.setError(explain(error));}}
       finally{if(alive())setRestoring(false);}
     };
     void Promise.resolve().then(()=>listen<{event?:string}>('inbora_status_updated',event=>{

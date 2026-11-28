@@ -206,6 +206,13 @@ export class DevelopmentSidecar {
       if (value.ok === true && item.command === 'connect' && value.result?.connected === true && typeof value.result.runtime === 'string')
         this.runtime = value.result.runtime;
       if (value.ok === true && item.command === 'disconnect' && value.result?.connected === false) this.runtime = undefined;
+      if (value.ok === true && item.command === 'auth') {
+        if (value.result?.status && typeof value.result.status.runtime === 'string') {
+          this.runtime = value.result.status.runtime;
+        } else if (value.result?.auth?.authenticated === false) {
+          this.runtime = undefined;
+        }
+      }
       this.output.write(line + '\n');
     } else if (value.event && !this.reloading && !this.closed) this.output.write(line + '\n');
   }
@@ -279,10 +286,18 @@ export class DevelopmentSidecar {
       if (restoring && this.runtime) {
         const id = randomUUID();
         const restored = new Promise(yes => this.pending.set(id, { generation: owner.generation, protocol: 1, internal: true, resolve: yes }));
-        child.stdin.write(JSON.stringify({ protocol: 1, requestId: id, secret: this.secret,
-          body: { command: 'connect', runtime: this.runtime, initialize: false, consent: true } }) + '\n');
+        const authEnforced = process.env.INBORA_DESKTOP_AUTH_ENFORCED === '1';
+        const body = authEnforced
+          ? { command: 'auth', action: 'restore' }
+          : { command: 'connect', runtime: this.runtime, initialize: false, consent: true };
+        child.stdin.write(JSON.stringify({ protocol: 1, requestId: id, secret: this.secret, body }) + '\n');
         const response = await restored;
-        if (response.ok !== true || response.result?.connected !== true) throw new Error('DEV_BACKEND_RECONNECT_FAILED');
+        if (authEnforced) {
+          if (response.ok !== true) throw new Error('DEV_BACKEND_RECONNECT_FAILED');
+          if (response.result?.auth?.authenticated !== true) this.runtime = undefined;
+        } else if (response.ok !== true || response.result?.connected !== true) {
+          throw new Error('DEV_BACKEND_RECONNECT_FAILED');
+        }
       }
       if (!this.closed && restoring) this.event('backend_restarted');
     } finally { this.starting = false; }
