@@ -1,7 +1,8 @@
 import { lstat, mkdir, rename, unlink, writeFile } from 'node:fs/promises';
-import { freemem } from 'node:os';
+import os from 'node:os';
 import { join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { MOCK_PLATFORM_ID } from '../contracts/account.js';
 import {
   browserResourceReasons,
   type BrowserResourceReason,
@@ -180,6 +181,7 @@ export class FleetBrowserResources {
   private readonly memoryPressureBytes: number;
   private timer: ReturnType<typeof setInterval> | null = null;
   private inflight: Promise<void> | null = null;
+  private closing: Promise<void> | null = null;
   private controller: AbortController | null = null;
   private closed = false;
   private started = false;
@@ -200,9 +202,13 @@ export class FleetBrowserResources {
     this.directory = join(resolve(options.root), 'reports');
     this.report = join(this.directory, 'fleet-browser-resources.json');
     this.temporary = `${this.report}.tmp`;
-    this.freeMemoryBytes = options.freeMemoryBytes ?? freemem;
+    this.freeMemoryBytes = options.freeMemoryBytes ?? (() => os.freemem());
     this.minFreeMemoryBytes = options.minFreeMemoryBytes ?? DEFAULT_MIN_FREE_MEMORY_BYTES;
     this.memoryPressureBytes = options.memoryPressureBytes ?? DEFAULT_MEMORY_PRESSURE_BYTES;
+  }
+
+  get isClosed(): boolean {
+    return this.closed;
   }
 
   start(): void {
@@ -241,7 +247,11 @@ export class FleetBrowserResources {
     try {
       freeBytes = this.freeMemoryBytes();
     } catch {
-      freeBytes = freemem();
+      try {
+        freeBytes = os.freemem();
+      } catch {
+        freeBytes = Number.POSITIVE_INFINITY;
+      }
     }
     if (Number.isFinite(freeBytes) && freeBytes >= 0 && freeBytes < this.minFreeMemoryBytes) {
       return true;
@@ -295,19 +305,19 @@ export class FleetBrowserResources {
   }
 
   async close(): Promise<void> {
-    if (this.closed) {
-      await this.inflight;
-      return;
-    }
-    this.closed = true;
-    if (this.timer !== null) {
-      clearInterval(this.timer);
-      this.timer = null;
-    }
-    this.samples = [];
-    this.latestSample = null;
-    this.controller?.abort();
-    await Promise.all([this.inflight, this.sampler.close()]);
+    if (this.closing) return this.closing;
+    this.closing = (async () => {
+      this.closed = true;
+      if (this.timer !== null) {
+        clearInterval(this.timer);
+        this.timer = null;
+      }
+      this.samples = [];
+      this.latestSample = null;
+      this.controller?.abort();
+      await Promise.all([this.inflight, this.sampler.close()]);
+    })();
+    return this.closing;
   }
 
   private safeHasActiveBrowser(): boolean {
@@ -472,4 +482,57 @@ export function unregisterFleetBrowserResources(db: object): void {
 
 export function getFleetBrowserResources(db: object): FleetBrowserResources | undefined {
   return fleetRegistry.get(db);
+}
+
+export interface FleetSlotSchedulerPort {
+  summary(): FleetSlotSummary;
+  registeredIds(): readonly string[];
+  getSlot(
+    accountId: string,
+  ): { platformId: string; connector: { platformId: string; resourceIdentity(): { open: boolean } } } | undefined;
+  setMemoryPressureProvider(provider: (() => boolean) | undefined): void;
+}
+
+export function attachFleetBrowserResources(
+  db: object,
+  root: string,
+  now: () => number,
+  scheduler: FleetSlotSchedulerPort,
+  existing?: FleetBrowserResources | null,
+): FleetBrowserResources {
+  if (existing && !existing.isClosed) {
+    registerFleetBrowserResources(db, existing);
+    scheduler.setMemoryPressureProvider(() => existing.isMemoryUnderPressure());
+    existing.start();
+    return existing;
+  }
+  const fleet = new FleetBrowserResources({
+    root,
+    now,
+    getSlotSummary: () => scheduler.summary(),
+    hasActiveBrowser: () =>
+      scheduler.registeredIds().some((id) => {
+        const slot = scheduler.getSlot(id);
+        return (
+          slot !== undefined &&
+          slot.platformId !== MOCK_PLATFORM_ID &&
+          slot.connector.platformId !== MOCK_PLATFORM_ID &&
+          slot.connector.resourceIdentity().open
+        );
+      }),
+  });
+  scheduler.setMemoryPressureProvider(() => fleet.isMemoryUnderPressure());
+  registerFleetBrowserResources(db, fleet);
+  fleet.start();
+  return fleet;
+}
+
+export async function detachFleetBrowserResources(
+  db: object,
+  fleet: FleetBrowserResources | null,
+  scheduler?: Pick<FleetSlotSchedulerPort, 'setMemoryPressureProvider'>,
+): Promise<void> {
+  unregisterFleetBrowserResources(db);
+  scheduler?.setMemoryPressureProvider(undefined);
+  await fleet?.close();
 }

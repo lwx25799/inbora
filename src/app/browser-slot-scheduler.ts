@@ -19,7 +19,13 @@ export const MEMORY_PRESSURE_SLOT_CAP = 1;
 export const MIN_RESIDENT_MS = 90_000;
 export const MIN_ROTATING_INTERVAL_MS = 120_000;
 const MAX_BACKOFF_MS = 3_600_000;
-const defaultMemoryPressure = () => os.freemem() < 1_073_741_824;
+const defaultMemoryPressure = () => {
+  try {
+    return os.freemem() < 1_073_741_824;
+  } catch {
+    return false;
+  }
+};
 const nextBackoffMs = (pollMs: number, failures: number) =>
   Math.min(MAX_BACKOFF_MS, Math.max(pollMs, MIN_ROTATING_INTERVAL_MS) * 2 ** Math.min(failures - 1, 5));
 
@@ -152,7 +158,13 @@ export class BrowserSlotScheduler {
       else if (!entry.turning) entry.openedAt = null;
     }
     if (this.closed || this.emergencyStopped) return;
-    const cap = this.getMemoryPressure() ? MEMORY_PRESSURE_SLOT_CAP : this.maxRotatingSlots;
+    let underPressure = false;
+    try {
+      underPressure = Boolean(this.getMemoryPressure());
+    } catch {
+      underPressure = false;
+    }
+    const cap = underPressure ? MEMORY_PRESSURE_SLOT_CAP : this.maxRotatingSlots;
     const isRotatingOpen = (e: SlotEntry) => e.slot.tier === 'ROTATING' && (e.turning || e.slot.connector.resourceIdentity().open);
     const dueEntries = (at: number, excluded: Set<AccountId>) => [...this.entries.values()]
       .filter(e => e.slot.tier === 'ROTATING' && !e.turning && !excluded.has(e.slot.accountId)

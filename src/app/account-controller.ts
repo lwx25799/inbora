@@ -23,6 +23,7 @@ import {
 import { MockAccountRuntime, type SharedMockModels } from './mock-account-runtime.js';
 import { OfficialChannelManager, type OfficialChannelManagerOptions } from './official-channel-manager.js';
 import { BrowserSlotScheduler, mergeAccountSlotStatus, syncAccountControllerSlots } from './browser-slot-scheduler.js';
+import { attachFleetBrowserResources, detachFleetBrowserResources, type FleetBrowserResources } from '../observability/fleet-browser-resources.js';
 import { readAccountAvatarPreview, readAnalyticsSummary } from './service-guards.js';
 import { WebAccountRuntime } from './web-account-runtime.js';
 
@@ -110,6 +111,8 @@ export class AccountController {
   readonly slotScheduler = new BrowserSlotScheduler({
     now: () => this.now(), onUpdated: id => this.updates.emit('update', id, { event: 'status_updated' }),
   });
+  private fleet: FleetBrowserResources | null = null;
+  private closing: Promise<void> | null = null;
 
   constructor(private readonly events: EventStore, private readonly primary: PlatformConnector,
     private readonly now: () => number, private readonly primaryAuthority: WorkbenchAuthority,
@@ -192,6 +195,7 @@ export class AccountController {
     }
     syncAccountControllerSlots(this.slotScheduler, this.events.db, this.now, this.primary, this.webRuntimes);
     this.slotScheduler.start();
+    this.fleet = attachFleetBrowserResources(this.events.db, runtimeRoot, this.now, this.slotScheduler, this.fleet);
   }
 
   getMockConnector(accountId: AccountId): MockPlatformConnector | undefined {
@@ -569,15 +573,22 @@ export class AccountController {
     for (const connector of this.officialManager?.activeConnectors() ?? []) this.registry.register(connector);
   }
 
-  async close(): Promise<void> {
-    await this.slotScheduler.close();
-    const closing = [...this.temporary].map(([id, connector]) => this.mockRuntimes.get(id)?.close() ?? connector.close());
-    const closingWeb = [...this.webRuntimes.values()].map(runtime => runtime.close());
-    this.temporary.clear();
-    this.mockRuntimes.clear();
-    this.webRuntimes.clear();
-    const officialClose = this.officialManager?.close() ?? Promise.resolve();
-    this.rebuildRegistry();
-    await Promise.all([...closing, ...closingWeb, officialClose]);
+  close(): Promise<void> {
+    if (this.closing) return this.closing;
+    const task = (async () => {
+      await this.slotScheduler.close();
+      await detachFleetBrowserResources(this.events.db, this.fleet, this.slotScheduler);
+      const closing = [...this.temporary].map(([id, connector]) =>
+        (this.mockRuntimes.get(id)?.close() ?? connector.close()).then(() => {
+          this.temporary.delete(id); this.mockRuntimes.delete(id);
+        }));
+      const closingWeb = [...this.webRuntimes].map(([id, runtime]) =>
+        runtime.close().then(() => { this.webRuntimes.delete(id); }));
+      const results = await Promise.allSettled([...closing, ...closingWeb, this.officialManager?.close() ?? Promise.resolve()]);
+      this.rebuildRegistry();
+      const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+      if (failed) throw failed.reason;
+    })().finally(() => { if (this.closing === task) this.closing = null; });
+    return (this.closing = task);
   }
 }
