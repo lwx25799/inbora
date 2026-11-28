@@ -1,5 +1,12 @@
 export type BrowserMode = 'headed' | 'headless';
-export interface BrowserStatus { state: string; mode: BrowserMode; loginRecovery?: boolean; version: string | null }
+export interface BrowserStatus {
+  state: string;
+  mode: BrowserMode;
+  loginRecovery?: boolean | undefined;
+  version: string | null;
+  hibernating?: boolean | undefined;
+  nextPollAt?: number | null | undefined;
+}
 export interface BrowserResourceIdentity { open: boolean; epoch: number; mode: BrowserMode; pageCount: number }
 
 export const browserResourceReasons=[

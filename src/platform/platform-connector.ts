@@ -22,6 +22,8 @@ export interface BrowserTransportStatus {
   readonly mode: BrowserMode;
   readonly version: string | null;
   readonly loginRecovery?: boolean | undefined;
+  readonly hibernating?: boolean | undefined;
+  readonly nextPollAt?: number | null | undefined;
 }
 
 export type OfficialApiTransportState = 'DISCONNECTED' | 'CONNECTING' | 'CONNECTED' | 'DEGRADED' | 'ERROR';

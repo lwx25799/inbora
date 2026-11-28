@@ -22,6 +22,7 @@ import {
 } from './isolated-douyin-connector.js';
 import { MockAccountRuntime, type SharedMockModels } from './mock-account-runtime.js';
 import { OfficialChannelManager, type OfficialChannelManagerOptions } from './official-channel-manager.js';
+import { BrowserSlotScheduler, mergeAccountSlotStatus, syncAccountControllerSlots } from './browser-slot-scheduler.js';
 import { readAccountAvatarPreview, readAnalyticsSummary } from './service-guards.js';
 import { WebAccountRuntime } from './web-account-runtime.js';
 
@@ -106,6 +107,9 @@ export class AccountController {
   private globalRecover?: (parentToken: string) => Promise<void>;
   private officialManager: OfficialChannelManager | null = null;
   private officialOptions: OfficialChannelManagerOptions = {};
+  readonly slotScheduler = new BrowserSlotScheduler({
+    now: () => this.now(), onUpdated: id => this.updates.emit('update', id, { event: 'status_updated' }),
+  });
 
   constructor(private readonly events: EventStore, private readonly primary: PlatformConnector,
     private readonly now: () => number, private readonly primaryAuthority: WorkbenchAuthority,
@@ -128,6 +132,7 @@ export class AccountController {
   }
 
   onGlobalEmergencyResumed(): void {
+    this.slotScheduler.setEmergencyStopped(false);
     for (const [accountId, runtime] of this.webRuntimes) {
       if (this.recoveringWebAccounts.has(accountId)) continue;
       if (readAccountHolds({ accountId, db: this.events.db }).length > 0) continue;
@@ -185,6 +190,8 @@ export class AccountController {
     if (disconnectedOfficial.length > 0) {
       void this.official.cleanupDisconnectedCredentials(disconnectedOfficial);
     }
+    syncAccountControllerSlots(this.slotScheduler, this.events.db, this.now, this.primary, this.webRuntimes);
+    this.slotScheduler.start();
   }
 
   getMockConnector(accountId: AccountId): MockPlatformConnector | undefined {
@@ -267,6 +274,7 @@ export class AccountController {
   }
 
   abortWorkerSends(): void {
+    this.slotScheduler.setEmergencyStopped(true);
     if (this.primary instanceof IsolatedDouyinConnector) this.primary.abortInFlight();
     this.officialManager?.onEmergencyStop();
     for (const runtime of this.webRuntimes.values()) runtime.abortInFlight();
@@ -360,9 +368,11 @@ export class AccountController {
             this.webOptions.allowFixture !== undefined ? { allowFixture: this.webOptions.allowFixture } : undefined,
           )
           : undefined;
-        return { ...this.withCapabilities(account, connector), connected, connectorState,
+        return mergeAccountSlotStatus(this.slotScheduler, account.id, this.usesWebBrowser(account), {
+          ...this.withCapabilities(account, connector), connected, connectorState,
           ...(calibrated !== undefined ? { calibrated } : {}),
-          ...(transport?.transport === 'official_api' ? { transportStatus: transport } : {}) };
+          ...(transport?.transport === 'official_api' ? { transportStatus: transport } : {}),
+        });
       }
       case 'getOfficialChannelConfig': {
         const account = storage.getAccount(command.accountRef);
@@ -417,6 +427,8 @@ export class AccountController {
               try {
                 await webRuntime.close();
                 this.webRuntimes.delete(account.id);
+                this.slotScheduler.unregister(account.id);
+                syncAccountControllerSlots(this.slotScheduler, this.events.db, this.now, this.primary, this.webRuntimes);
                 this.rebuildRegistry();
               } finally {
                 this.closingWebAccounts.delete(account.id);
@@ -530,6 +542,7 @@ export class AccountController {
     });
     this.registry.register(runtime.connector);
     this.webRuntimes.set(account.id, runtime);
+    syncAccountControllerSlots(this.slotScheduler, this.events.db, this.now, this.primary, this.webRuntimes);
   }
 
   private connectorFor(account: AccountSummary): PlatformConnector | undefined {
@@ -557,6 +570,7 @@ export class AccountController {
   }
 
   async close(): Promise<void> {
+    await this.slotScheduler.close();
     const closing = [...this.temporary].map(([id, connector]) => this.mockRuntimes.get(id)?.close() ?? connector.close());
     const closingWeb = [...this.webRuntimes.values()].map(runtime => runtime.close());
     this.temporary.clear();
