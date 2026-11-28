@@ -19,3 +19,29 @@ export interface BrowserResourcesSnapshot {
   state:BrowserResourceState;reason:BrowserResourceReason|null;intervalMs:number;sampledAt:number|null;
   segmentStartedAt:number|null;latest:BrowserResourceLatest|null;hour:BrowserResourceWindow|null;run:BrowserResourceWindow|null;
 }
+
+export interface FleetSlotSummary {
+  readonly activeResidentCount:number;
+  readonly activeRotatingSlots:number;
+  readonly hibernatingCount:number;
+}
+
+export interface FleetBrowserResourceLatest {
+  treeCount:number;
+  processCount:number;
+  workingSetBytes:number;
+  privateBytes:number;
+  cpuSeconds:number;
+  elapsedMs:number;
+}
+
+export interface FleetBrowserResourcesSnapshot {
+  state:BrowserResourceState;
+  reason:BrowserResourceReason|null;
+  intervalMs:number;
+  sampledAt:number|null;
+  latest:FleetBrowserResourceLatest|null;
+  hour:BrowserResourceWindow|null;
+  run:BrowserResourceWindow|null;
+  slots:FleetSlotSummary|null;
+}

@@ -16,6 +16,7 @@ export interface BrowserMetrics {browserProcesses:number;workingSetBytes:number;
 export interface BrowserProcessSample extends BrowserMetrics {privateBytes:number;rootPid:number;rootCreatedAt:number}
 export type BrowserProcessFailure='UNSUPPORTED_PLATFORM'|'PROCESS_UNAVAILABLE'|'PROCESS_AMBIGUOUS'|'ACCESS_DENIED'|'TIMEOUT'|'CANCELLED'|'INVALID_SAMPLE';
 export type BrowserProcessResult={ok:true;value:BrowserProcessSample}|{ok:false;reason:BrowserProcessFailure};
+export type BrowserProcessRowsResult={ok:true;rows:readonly BrowserProcessRow[];sidecarCreatedAt:number}|{ok:false;reason:BrowserProcessFailure};
 
 /** Pure attribution, shared by the Windows sampler and PID-reuse regression tests. */
 export function attributeBrowserProcesses(rows:readonly BrowserProcessRow[],sidecarPid:number,sidecarCreatedAt:number):BrowserProcessResult {
@@ -100,14 +101,20 @@ export class BrowserProcessSampler {
   private childClosed:Promise<void>|null=null;
   private nativeSample:AbortController|null=null;
 
-  private attribute(rows:readonly BrowserProcessRow[]):BrowserProcessResult {
-    const root=rows.find(row=>row.pid===process.pid);
+  private resolveSidecar(rows:readonly BrowserProcessRow[]):BrowserProcessRowsResult {
+    const pids=new Set<number>();
+    let root:BrowserProcessRow|undefined;
+    for(const row of rows){
+      if(pids.has(row.pid))return {ok:false,reason:'INVALID_SAMPLE'};
+      pids.add(row.pid);
+      if(row.pid===process.pid)root=row;
+    }
     if(!root)return {ok:false,reason:'PROCESS_UNAVAILABLE'};
     this.sidecarCreatedAt??=root.createdAt;
-    return attributeBrowserProcesses(rows,process.pid,this.sidecarCreatedAt);
+    return {ok:true,rows,sidecarCreatedAt:this.sidecarCreatedAt};
   }
 
-  async sample(signal:AbortSignal,{maxAgeMs=2000}:{maxAgeMs?:number}={}):Promise<BrowserProcessResult> {
+  async sampleRows(signal:AbortSignal,{maxAgeMs=2000}:{maxAgeMs?:number}={}):Promise<BrowserProcessRowsResult> {
     if(process.platform!=='win32')return {ok:false,reason:'UNSUPPORTED_PLATFORM'};
     if(signal.aborted)return {ok:false,reason:'CANCELLED'};
     if(this.child||this.nativeSample)return {ok:false,reason:'PROCESS_UNAVAILABLE'};
@@ -117,7 +124,7 @@ export class BrowserProcessSampler {
       const sampleSignal=AbortSignal.any([signal,controller.signal]);
       try{
         const sample=await bridge.sampleProcessTree(process.pid,{targetExe:'msedge.exe',maxAgeMs,signal:sampleSignal});
-        return this.attribute(sample.rows);
+        return this.resolveSidecar(sample.rows);
       }catch(error){
         const reason=sampleSignal.aborted?'CANCELLED':error instanceof Error?error.message:'';
         if(reason==='ACCESS_DENIED'||reason==='CANCELLED'||reason==='TIMEOUT')return {ok:false,reason};
@@ -141,7 +148,7 @@ export class BrowserProcessSampler {
       }
       const parsed=processListSchema.safeParse(raw);
       if(!parsed.success)return {ok:false,reason:'INVALID_SAMPLE'};
-      return this.attribute(parsed.data);
+      return this.resolveSidecar(parsed.data);
     }catch(error){
       if(signal.aborted)return {ok:false,reason:'CANCELLED'};
       const code=(error as NodeJS.ErrnoException).code;
@@ -149,6 +156,12 @@ export class BrowserProcessSampler {
       return {ok:false,reason:code==='EACCES'||code==='EPERM'?'ACCESS_DENIED':'PROCESS_UNAVAILABLE'};
     }
   }
+
+  async sample(signal:AbortSignal,options:{maxAgeMs?:number}={}):Promise<BrowserProcessResult> {
+    const raw=await this.sampleRows(signal,options);
+    return raw.ok?attributeBrowserProcesses(raw.rows,process.pid,raw.sidecarCreatedAt):raw;
+  }
+
   async close():Promise<void> {
     this.nativeSample?.abort();
     if(this.child&&this.child.exitCode===null)this.child.kill();
