@@ -1,27 +1,99 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/variants/inbora-horizontal-white-1200.png" />
+    <img src="assets/brand/variants/inbora-horizontal-black-1200.png" alt="inbora" width="320" />
+  </picture>
+</p>
+
+<p align="center">Windows 本地优先的智能客服桌面工作台</p>
+
 # inbora
 
-Windows 本地优先的智能客服桌面工作台（Tauri v2 + React + Node.js/TypeScript + Playwright + SQLite）。当前开发版仍维持版本号 **0.3.5**，在单账号抖音实机基线之上，已按 [架构决策与演进路线](docs/ARCHITECTURE-DECISIONS.md)（修订版路线 A+）合入 **阶段 0 ~ 阶段 3** 的底层架构演进代码（纯 `contracts` 契约层、`PlatformConnector`、多模型提供商 V1.0、显式 `schema4` 与 `legacy_target_aliases`、协议 v2、独立 Node Browser Worker 及 Tauri Rust Win32 能力桥），下一步待推进 **阶段 4（多平台分批接入）** 与 **阶段 5（9 页正式版工作台逐批替换）**。
+inbora 跑在你自己的 Windows 上，用来值守抖音评论和私信：收取消息、人工回复，以及在你打开开关后做受控的自动回复。知识库、浏览器配置、发送记录和模型密钥都留在本机。只有在你配置并启用某个模型时，才会向该模型服务发出请求。
 
-## 当前代码基线与验证边界（0.3.5 开发版）
+当前开发版 **0.3.5**。技术栈是 Tauri v2、React、Node.js / TypeScript、Playwright 与 SQLite。
 
-- **单账号抖音双通道自动化与安全发送（已有实机范围 GO）**：专属无头静音 Edge Profile、单持有者锁、持久运行起点、新作品自动发现、评论（含楼中楼）与私信增量补收及对象级公平退避；会话级人工接管与自动保稿、唯一 `SendCoordinator` 事务持久意图与单次提交、`UNCERTAIN` 与崩溃恢复严禁自动重发、网页未发送人稿零覆盖、原无头页内安全验证接管。
-- **本地知识库、回复人格与本机 MCP 助手**：内置本地知识库导入（TXT/MD/DOCX/文字 PDF/CSV/XLSX）、聊天样本筛选、人格草稿学习与试聊对比（见 [知识与回复人格](docs/KNOWLEDGE-PERSONA.zh-CN.md)）；内置 `@modelcontextprotocol/server` 2.4.0 stdio 入口与 16 个受控工具（DPAPI 鉴权，复用客户端授权与唯一发送协调器，见 [操作与恢复说明](docs/AUTOMATION-OPERATIONS.md)）。
-- **多模型提供商 V1.0（阶段 2 代码与离线/合成回归已合入；付费调用与原生 GUI 人工交互待本人实测）**：支持 DeepSeek、OpenAI、Claude、Gemini、通义千问、豆包、硅基流动、OpenRouter 与自定义云端连接，全应用维护唯一当前模型选择（SQLite `m_selection`），独立凭据存储于后端内存或 Windows CurrentUser DPAPI，禁止自动重试（见 [多模型提供商 V1.0 路由契约](docs/MODEL-CONTRACT.md)）。
-- **内核解耦与多账号隔离底座（阶段 1 与阶段 3 代码与离线/合成回归已合入）**：已抽离纯共享 `src/contracts/` 与 `src/platform/`（`PlatformConnector`），落地显式 `schema4` 迁移、`legacy_target_aliases`、鉴权 stdio 协议 v2、独立 Node Browser Worker（`src/workers/`，禁止直连 SQLite）、Tauri Rust Win32 能力桥（`src/native/`）及 3 页过渡界面内的最小账号面板；真实多平台接入留待阶段 4，9 页正式界面替换留待阶段 5。
+## 一眼看清现状
 
-## 启动入口与阶段 5 前端视觉基线区分
+| | |
+|---|---|
+| 已有实机范围 | 单账号抖音：评论（含楼中楼）与私信的收取、人工回复、受控自动回复 |
+| 当前桌面 | 八个工作区，Harbor Frame（归港方匣）暖白纸感 / 深松青，浅色与深色 |
+| 代码已合入，待本人实测 | 多模型切换的真实付费调用、本人语料上的知识库与回复人格、真实库升到 schema4 |
+| 尚未开始 | 企业微信、微信客服、小红书、B站、个人微信等真实平台接入 |
+| 离线视觉预览 | `ui-preview/` 用合成数据预览九页版式；其中「数据统计」还没有进入当前桌面 |
 
-- **当前开发启动入口（`启动inbora.cmd`）**：位于项目根目录。脚本优先使用当前 `PATH` 中的 `pnpm`（缺失时尝试开发机本地回退工具链目录）；若本机存在私有开发启动脚本则转交执行，否则直接调用 `pnpm desktop:dev` 启动当前过渡版 3 页 Tauri 开发壳与 Vite 热更新，由用户在连接页打开或恢复本机私有运行目录。该入口依赖本机 Node/pnpm 与 Rust/MSVC 开发环境，不是独立可分发安装包；仅在明确要求打包时才执行 `pnpm desktop:build`。
-- **阶段 5 正式版前端视觉与交互基线（`ui-preview/` 与 `assets/brand/`）**：采用已定稿的 **Harbor Frame（归港方匣）** 品牌套件、暖白纸感 + 深松青浅深双主题、`cosscom/ui` + `@base-ui/react@1.9.0` + Tailwind CSS v4 组件体系，以及全离线打包的可变字体栈（`MiSans VF` + `Plus Jakarta Sans Variable` + `Inter Variable` + `JetBrains Mono Variable`），完整覆盖 9 大业务工作区与 7 个核心抽屉/弹窗，落实用户体验第一准则与账号/客户头像本机采集展示规范。
-  - `ui-preview/` 使用离线合成数据与合成演示头像，完全独立于当前 `src/` 与 `desktop/`，不连接真实后端、数据库、浏览器或平台账号，不代表阶段 5 正式界面已完成真实后端接线。
-  - 7 张 2x 实渲染视觉参考图见 `assets/brand/screenshots/`，完整设计与阶段 5 迁移规范见 [品牌标识与阶段 5 前端视觉规范](assets/brand/BRAND-AND-UI-SPEC.md)，本地交互预览说明见 [阶段 5 前端交互基线说明](ui-preview/README.md)。
+实机基线是 Windows 10 专业版 x64 Build 19045。Windows 11 与安装包分发仍待正式验收。
 
-## 环境与常用开发命令
+## 工作台
 
-支持目标为 Windows 10 / Windows 11 x64（当前实机基线为 Windows 10 专业版 x64 Build 19045，Windows 11 列为正式版待验）。依赖锁定为 Node `24.22.1+` 或 `26.13.0+`、pnpm `11.25.0`、Microsoft Edge 与 `better-sqlite3@13.0.3` 预编译 Node-API 包（禁止隐式 `node-gyp` 构建）。
+侧栏按日常使用分成三组：
+
+- **日常运营**：工作台总览、会话中心
+- **资产与智能**：账号与通道、自动化规则、知识库与人格、多模型配置
+- **治理与系统**：调度与审计、系统设置
+
+会话中心同时处理评论和私信。自动回复有统一开关；关掉之后，账号仍在线收取，人工回复也还在。发送结果不明，或进程中断恢复时，系统只做有界的只读核对，不会自动重发。网页里尚未发出的人工草稿会保留。遇到安全验证时，在原来的无头页面里由人完成。
+
+知识库可以导入 TXT、MD、DOCX、文字 PDF、CSV、XLSX，也可以从已确认的聊天样本里整理回复人格，再做试聊对比。检索在本机 SQLite 里完成，不训练、不微调模型权重。本人真实语料上的质量，还需要你在开发窗口里自己看过。
+
+模型连接支持 DeepSeek、OpenAI、Claude、Gemini、通义千问、豆包、硅基流动、OpenRouter，以及自定义云端地址。全应用共用一个当前模型（SQLite `m_selection`）。密钥放在后端内存里；勾选本机保存时，使用 Windows 当前用户 DPAPI。生成请求不会自动重试。离线合成验证已经覆盖上述供应商，真实 Key 的付费调用还没有实测。
+
+本机另有一个 stdio MCP 入口（`@modelcontextprotocol/server` 2.4.0），提供 16 个受控工具，沿用同一套授权和唯一发送协调。
+
+底层已经抽离共享契约 `src/contracts/`、`PlatformConnector`（已落地抖音连接器，另有仅供测试的合成平台）、单库 schema4、鉴权协议 v2、独立的 Node Browser Worker，以及 Tauri Rust 的 Win32 能力桥。
+
+更细的操作、恢复和工具列表见 [操作与恢复手册](docs/AUTOMATION-OPERATIONS.md)。该手册里仍有按早期三页界面写的入口名称；当前桌面以侧栏这八个工作区为准，发送、人稿和急停的安全规则没有改。
+
+## 环境
+
+在 Windows 10 / Windows 11 x64 上开发。
+
+| 依赖 | 要求 |
+|---|---|
+| Node.js | `>=24.22.1 <25`，或 `>=26.13.0 <27` |
+| pnpm | `11.25.0` |
+| 浏览器 | Microsoft Edge |
+| SQLite | `better-sqlite3@13.0.3` 预编译 Node-API 包 |
+| 桌面壳 | Rust 与 MSVC（Tauri 开发窗口需要） |
+
+日常启动的是 Tauri 开发窗口。要做出可安装包时，再运行 `pnpm desktop:build`。
+
+## 启动
+
+在项目根目录安装依赖：
 
 ```powershell
 pnpm install --frozen-lockfile
+```
+
+然后用下面任一方式打开开发窗口：
+
+```powershell
+.\启动inbora.cmd
+```
+
+```powershell
+pnpm desktop:dev
+```
+
+`启动inbora.cmd` 使用当前 `PATH` 中的 `pnpm`；找不到时，会尝试开发机上已有的本地回退目录。若存在 `.local\start-development.cmd`，启动会交给该脚本；否则执行 `pnpm desktop:dev`。窗口打开后，在连接页打开或恢复本机私有运行目录。
+
+桌面前端热更新地址是 `http://127.0.0.1:1420`。
+
+只浏览版式、不连接后端、数据库或平台账号时，可以单独跑离线预览：
+
+```powershell
+cd ui-preview
+npm.cmd install
+npm.cmd run dev
+```
+
+浏览器打开 `http://127.0.0.1:4173`。预览里的数字、账号和头像都是合成的。
+
+## 常用命令
+
+```powershell
 pnpm typecheck
 pnpm test
 pnpm test:integration
@@ -32,35 +104,53 @@ pnpm check:privacy
 pnpm check:source-size
 ```
 
-桌面、CLI 与阶段 5 界面基线预览入口：
-
 ```powershell
-pnpm desktop:dev:web          # 启动当前桌面前端 Vite 开发服务
-pnpm desktop:dev              # 启动当前 Tauri 开发窗口 + Vite 热更新 + Node Sidecar
-pnpm inbora --help            # 源码 CLI 帮助（tsx 链）
-node dist/cli.js --help       # 编译后 CLI 帮助（普通 Node 链）
-
-# 独立浏览阶段 5 前端视觉与交互基线（不连接真实数据）
-cd ui-preview; npm.cmd install; npm.cmd run dev
+pnpm desktop:dev:web     # 只启动桌面前端 Vite
+pnpm desktop:dev         # Tauri 开发窗口、Vite 热更新与 Node Sidecar
+pnpm inbora --help       # 源码 CLI（tsx）
+node dist/cli.js --help  # 编译后的 CLI；需先执行 pnpm build
 ```
 
-CLI 默认数据目录为 `%LOCALAPPDATA%\inbora`，开发调试可通过 `--runtime <私有目录>` 指定独立私有运行目录。浏览器 Profile、Cookie、API Key、真实 SQLite 数据库、私人消息、本机缓存的真实头像与原始页面证据仅保存在本机私有运行目录，严禁提交到仓库；切勿通过删除数据库重新初始化来清除发送意图或预算记录。
+日常值守以桌面为准。CLI 仍保留内核操作入口，默认数据目录是 `%LOCALAPPDATA%\inbora`，可用 `--runtime <私有目录>` 改到别处。`compare-modes` 已停用。schema3 / schema4 上，草稿和发送以桌面客户端为准；帮助文本里仍列出的 `approve` 与 `retry-comment-once` 属于早期入口。
 
-## 现行文档导航（Git 追踪）
+## 数据放在哪里
 
-| 文档 | 用途 |
+浏览器 Profile、Cookie、API Key、SQLite 数据库、私人消息、本机缓存的真实头像，以及原始页面证据，都只放在私有运行目录。这些内容不要提交进仓库。
+
+发送意图和预算记录留在数据库里。需要备份或恢复时，按 [操作与恢复手册](docs/AUTOMATION-OPERATIONS.md) 做在线备份；已经发生过真实外发之后，不要用旧快照盖掉意图、回执或已用额度。
+
+## 界面参考
+
+下面两张图来自 `assets/brand/screenshots/`，由 `ui-preview/` 以合成数据渲染，用来固定 Harbor Frame 的版式。图中的多平台账号和「数据统计」页尚未接到当前桌面。
+
+<p align="center">
+  <img src="assets/brand/screenshots/01-overview.png" alt="工作台总览视觉基线，离线合成数据" width="780" />
+</p>
+
+<p align="center"><sub>工作台总览 · 离线合成数据</sub></p>
+
+<p align="center">
+  <img src="assets/brand/screenshots/02-inbox-light.png" alt="会话中心浅色视觉基线，离线合成数据" width="780" />
+</p>
+
+<p align="center"><sub>会话中心 · 离线合成数据</sub></p>
+
+`assets/brand/screenshots/` 里一共七张 2x 参考图。上面两张之外，还有深色会话、账号、知识库、模型和添加账号。标识、色彩、字体和九页规格见 [品牌标识与阶段 5 前端视觉规范](assets/brand/BRAND-AND-UI-SPEC.md)，预览目录说明见 [ui-preview/README.md](ui-preview/README.md)。
+
+## 文档
+
+| 文档 | 什么时候读 |
 |---|---|
-| [架构决策与演进路线](docs/ARCHITECTURE-DECISIONS.md) | 唯一权威架构裁决（ADR-001 ~ ADR-006：修订版路线 A+、6 阶段路线与现状、分域规则、硬安全红线、三轮审查纪律与阶段 5 视觉/交互基线） |
-| [核心契约与 schema4 规范](docs/CORE-PROTOCOL-AND-SCHEMA4.md) | 阶段 1/3 已合入底层契约：`PlatformConnector`、鉴权协议 v2、单库 `schema4` 迁移、独立 Browser Worker 与 Rust Win32 能力桥 |
-| [阶段交接与实机待验总表](docs/STAGE-HANDOFF.md) | 全 6 阶段基线提交、离线/合成覆盖、待本人实机补验项与阶段 4 新会话接棒指引 |
-| [品牌标识与阶段 5 前端视觉规范](assets/brand/BRAND-AND-UI-SPEC.md) | Harbor Frame 品牌套件、暖白纸感/深松青令牌、离线可变字体、用户优先准则、头像采集边界、9 页逐页功能与契约对照及迁移清单 |
-| [阶段 5 前端交互基线说明](ui-preview/README.md) | `ui-preview/` 本地预览命令、目录结构与演示边界 |
-| [多模型提供商 V1.0 路由契约](docs/MODEL-CONTRACT.md) | 现行阶段 2 多模型单一全局路由（`m_selection`）、四协议与 9 供应商验证矩阵 |
-| [0.3.x 操作与恢复手册](docs/AUTOMATION-OPERATIONS.md) | 当前过渡版桌面端操作指引：日常值守、多模型与单库多账号入口、原无头页内安全验证、本机 MCP 16 工具与备份恢复 |
-| [知识与回复人格](docs/KNOWLEDGE-PERSONA.zh-CN.md) | 本地知识库导入、聊天样本采纳、人格学习、试聊对比及数据调用边界 |
-| [第三方来源与许可台账](UPSTREAM.md) | 全仓依赖版本、固定上游源码核对记录与许可证归档索引 |
+| [架构决策与演进路线](docs/ARCHITECTURE-DECISIONS.md) | 路线为何如此，以及全程保留的安全红线 |
+| [核心契约与 schema4](docs/CORE-PROTOCOL-AND-SCHEMA4.md) | 连接器、协议 v2、单库迁移、浏览器 Worker、Win32 桥 |
+| [阶段交接与实机待验](docs/STAGE-HANDOFF.md) | 哪些离线已通过，哪些还要本人实机补验 |
+| [操作与恢复](docs/AUTOMATION-OPERATIONS.md) | 值守、安全验证、本机 MCP 的 16 个工具、备份 |
+| [知识与回复人格](docs/KNOWLEDGE-PERSONA.zh-CN.md) | 导入、样本、人格学习与试聊的数据边界 |
+| [多模型路由契约](docs/MODEL-CONTRACT.md) | 当前模型如何选定，九家供应商验证到哪一步 |
+| [品牌与视觉规范](assets/brand/BRAND-AND-UI-SPEC.md) | Harbor Frame、主题、字体和页面规格 |
+| [界面预览说明](ui-preview/README.md) | 离线九页预览的命令与目录 |
+| [第三方来源与许可](UPSTREAM.md) | 依赖版本、上游核对记录与许可证归档 |
 
-## 历史记录与已清理资产说明
+## 已清理的旧材料
 
-- 早期单账号 PoC CLI（含已停用的 `compare-modes` 与在 schema3/4 下禁用的 `approve`、`retry-comment-once`）及 0.2.9 最小客户端阶段验收材料已归档至本机被忽略的历史归档目录，仅供审计回溯，不再作为当前操作指引或后续研发依据。
-- 早期静态概念效果图（旧 `Inbora_UI_效果图合集/`）与旧版单页 HTML 原型（旧 `Inbora原型.html` 与 `prototype/`）已正式清理移除，阶段 5 前端统一以 `assets/brand/` 与 `ui-preview/` 为准。
+早期静态效果图和单页 HTML 原型已经从仓库移除。界面以 `desktop/`、`assets/brand/` 和 `ui-preview/` 为准。早期 PoC 的过程记录只留在本机忽略目录，供审计回溯，不作为现行操作说明。
