@@ -1,22 +1,26 @@
-# Inbora 硬件与运行成本优化施工手册（Phase 1–3 可直接开工版）
+# inbora 硬件与运行成本优化方案（Phase 1-3 已合入，Phase 4 待评估）
 
-- **编制日期**：`2026-11-28`
-- **适用基线**：`0.3.5`（`dev` 分支，前序文档基线 `fb05719`；单账号抖音实机 GO，阶段 3/4/5 离线回归已合入）
-- **文档定位**：一站式可施工技术手册。涵括 **Phase 1–3 现阶段直接开工包**（与现行 ADR 零冲突）、**800 行物理行数防爆表**、**Phase 4 进阶降本（须先修订 ADR）**、**后续优化跟踪池**及**可直接复制执行的开工指令**。
+- **编制与更新日期**：`2026-11-28`（Phase 1-3 施工设计）；`2026-11-30`（Phase 1-3 离线/合成已合入 `main`，实机压测待补验）
+- **实施状态**：
+  - **Phase 1-3 已完工合入 `main`**（提交 `56df455..8cf75ff`、`4188630`、`cd83e18` -> `8336620`）：离线单元测试、集成测试与门禁检查全部通过；真实单号/多号内存前后压测对比待实机补验。
+  - **Phase 4 与后续轻量内核跟踪池**：仍处于待评估/阻塞跟踪状态，未进入施工。
+- **文档定位**：保留 Phase 1-3 的架构设计、接口契约、验证命令与回滚说明供维护与实机验收对照，同时记录 Phase 4（须先修订 ADR）与后续轻量浏览器内核跟踪池。
 - **硬性红线**：全程守住 [ADR-004](ARCHITECTURE-DECISIONS.md)（唯一 `SendCoordinator`、未知不重发、急停不自解、网页人稿零覆盖、禁伪造指纹/覆写 UA）；不引入外部付费依赖或新语言运行时。
-- **总目标与度量口径**：将 10–20 个网页客服账号常驻内存从 ~5–8 GB（16 GB 主机）压降至 **~1.2–2.0 GB（4–8 GB 主机稳跑）**；前后对比统一基于 [browser-resources.ts](../src/observability/browser-resources.ts) 产出的 `reports/browser-resources.json`（`workingSetBytes`/`privateBytes` 的 P50/P95/Max、`browserProcesses`、`pageCount`）与 Phase 3 多树聚合快照。
+- **总目标与度量口径**：将 10-20 个网页客服账号常驻内存从 ~5-8 GB（16 GB 主机）压降至 **~1.2-2.0 GB（4-8 GB 主机稳跑）**；前后对比统一基于 [browser-resources.ts](../src/observability/browser-resources.ts) 产出的 `reports/browser-resources.json`（`workingSetBytes`/`privateBytes` 的 P50/P95/Max、`browserProcesses`、`pageCount`）与 Phase 3 多树聚合快照。
 
 ---
 
-## 一、现行源码资源消耗诊断与高危文件行数防爆表
+## 一、施工前源码消耗诊断与高危文件行数基线（历史基线）
 
-### 1.1 五处已核实消耗点（源码实查）
+> 本章记录 Phase 1-3 施工前（基线 `fb05719`）的消耗点定位与物理行数预算，作为设计背景留档。
+
+### 1.1 五处施工前消耗点（`fb05719` 基线）
 
 1. **完整桌面 Edge 启动与参数缺口**：[profile-owner.ts](../src/browser/profile-owner.ts#L18) 与 [browser-worker-entry.ts](../src/workers/browser-worker-entry.ts#L137-L139) 均固定启动完整桌面版 `channel: 'msedge'`；前者缺少 `serviceWorkers: 'block'`，两者均缺少无头裁切参数（`--disable-gpu`、`--disable-extensions`、`--disable-background-networking`、`--disable-sync`、`--disable-component-update`、`--disable-default-apps`、`--no-first-run`、`--metrics-recording-only`）。
 2. **网络层零拦截**：[browser-worker-entry.ts](../src/workers/browser-worker-entry.ts#L428-L433) 的 `guardRequest` 对全部 `GET`/`HEAD`/`OPTIONS` 直接调用 `route.fallback()` 放行；[media-pause.ts](../src/browser/media-pause.ts) 仅在 DOM 挂载后调用 `pause()`，视频流、大字体与图片仍完成下载和解码。
 3. **冗余 Page 永不关闭**：[profile-owner.ts](../src/browser/profile-owner.ts#L20-L23) 与 [browser-worker-entry.ts](../src/workers/browser-worker-entry.ts#L144-L160) 无头启动即强制建双 Page；[browser-worker-entry.ts](../src/workers/browser-worker-entry.ts#L83-L84) 与 [browser-worker-entry.ts](../src/workers/browser-worker-entry.ts#L215-L221) 持有的 `observePages`（最多 2 个）与 `verifyPages`（最多 2 个）永不主动释放，单号最多常驻 6 个渲染 Page。
 4. **多账号全量常驻**：[account-controller.ts](../src/app/account-controller.ts#L195-L212) 启动时挂载全部 `ACTIVE` 网页号，[online-keeper.ts](../src/app/online-keeper.ts) 未落地 [ADR-003](ARCHITECTURE-DECISIONS.md) 已批准的「>3 网页号服务等级轮转」。
-5. **本地 ONNX 内存防反弹 & 多树采样限制**：[embedding-engine.ts](../src/knowledge/embedding-engine.ts#L77-L85) 与 [embedding-engine.ts](../src/knowledge/embedding-engine.ts#L366-L388) 当前因 `expectedSha256: null` 与未绑 runtime 而默认退守零内存 `FTS5_ENHANCED`，须在策略层锁死防止未来接入 runtime 后常驻暴涨 300–500 MB；同时 [browser-metrics.ts](../src/observability/browser-metrics.ts#L47-L48) 在检测到 `roots.length !== 1` 时返回 `PROCESS_AMBIGUOUS`，多网页号并存时会导致现有单树采样报错，Phase 3 必须旁路新增多树聚合纯函数。
+5. **本地 ONNX 内存防反弹 & 多树采样限制**：[embedding-engine.ts](../src/knowledge/embedding-engine.ts#L77-L85) 与 [embedding-engine.ts](../src/knowledge/embedding-engine.ts#L366-L388) 当前因 `expectedSha256: null` 与未绑 runtime 而默认退守零内存 `FTS5_ENHANCED`，须在策略层锁死防止未来接入 runtime 后常驻暴涨 300-500 MB；同时 [browser-metrics.ts](../src/observability/browser-metrics.ts#L47-L48) 在检测到 `roots.length !== 1` 时返回 `PROCESS_AMBIGUOUS`，多网页号并存时会导致现有单树采样报错，Phase 3 必须旁路新增多树聚合纯函数。
 
 ### 1.2 高危文件物理行数预算表（施工硬约束）
 
@@ -41,12 +45,12 @@ AccountController
          └──> FleetBrowserResources (只读多树采样 ──> reports/fleet-browser-resources.json)
 ```
 
-- **Phase 1–3 与现行规则零冲突**：Phase 1 为 `+0` 用户配置项；Phase 2 落地 ADR-003「>3 网页号服务等级轮转」；Phase 3 复用现有 `account_ai_features` 表，不额外建表。共涉及约 15–18 个代码与测试文件，按 3 个工作包逐包送审合入，任一包单独合入后系统均完整可用。
+- **Phase 1-3 与现行规则零冲突**：Phase 1 为 `+0` 用户配置项；Phase 2 落地 ADR-003「>3 网页号服务等级轮转」；Phase 3 复用现有 `account_ai_features` 表，不额外建表。共涉及约 15-18 个代码与测试文件，按 3 个工作包逐包送审合入，任一包单独合入后系统均完整可用。
 - **Phase 4 须先修订 ADR 才可施工**：`4A`（`chrome-headless-shell`）、`4B`（分桶多 `BrowserContext`）、`4C`（卸载 WebView2 / 本地 Web 控制台）分别与复用系统 Edge、单 `ProfileOwner`/独立 Worker、Tauri 唯一桌面形态冲突，已单列第四章。
 
 ---
 
-## 二、现阶段施工包明细（Phase 1 – Phase 3）
+## 二、Phase 1-3 实现明细（已合入 `main`，离线回归通过）
 
 ### Phase 1：浏览器无头瘦身、安全富媒体拦截与冗余 Page 回收
 
@@ -146,7 +150,7 @@ AccountController
   node scripts/browser-smoke.mjs; node scripts/media-pause-smoke.mjs
   node scripts/check-source-size.mjs
   ```
-  - 实机前后对比：单账号稳定采集 10 分钟，比对 `reports/browser-resources.json` 中 `workingSetBytes.p95` 与 `pageCount`（目标内存下降 25%–45%）。
+  - 实机前后对比：单账号稳定采集 10 分钟，比对 `reports/browser-resources.json` 中 `workingSetBytes.p95` 与 `pageCount`（目标内存下降 25%-45%）。
 - **回滚**：无表结构变更，直接 `git revert` 工作包提交即可零损失回滚。
 
 ---
@@ -167,7 +171,7 @@ AccountController
   ) STRICT;
   ```
 - **迁移清单登记**：在 [schema4-migration.ts](../src/storage/schema4-migration.ts#L25-L28) 的 `lazyExtensionTables` 数组追加 `'account_resource_tier'`（自动纳入 [migration-inventory.ts](../src/storage/migration-inventory.ts) 迁移核验）。
-- **只读状态契约（`src/contracts/browser-resources.ts`、`src/platform/platform-connector.ts`）**：`BrowserStatus` 与 `BrowserTransportStatus` 追加可选只读字段 `hibernating?: boolean`、`nextPollAt?: number | null`，前端「运行状态」页诚实显示「低频轮转待机中（上次/下次巡检时间）」。
+- **只读状态契约（`src/contracts/browser-resources.ts`、`src/platform/platform-connector.ts`）**：`BrowserStatus` 与 `BrowserTransportStatus` 追加可选只读字段 `hibernating?: boolean`、`nextPollAt?: number | null`，前端「调度与审计」页诚实显示「低频轮转待机中（上次/下次巡检时间）」。
 
 #### 2. 逐文件新增与精确接口签名
 
@@ -227,7 +231,7 @@ AccountController
   .\node_modules\.bin\vitest.cmd run tests/integration/browser-slot-scheduler.test.ts tests/integration/schema4-migration.test.ts tests/integration/protocol-v2-and-accounts.test.ts
   node scripts/check-source-size.mjs
   ```
-  - 实机指标：挂载 6–10 个网页账号运行 1 小时，核对峰值 `browserProcesses`、`totalWorkingSetBytes.max`（10 账号浏览器总内存目标 `<= 2 GB`）。
+  - 实机指标：挂载 6-10 个网页账号运行 1 小时，核对峰值 `browserProcesses`、`totalWorkingSetBytes.max`（10 账号浏览器总内存目标 `<= 2 GB`）。
 - **回滚**：惰性表不影响既有业务表，按工作包 `git revert` 即可无损恢复全量常驻。
 
 ---
@@ -293,16 +297,16 @@ AccountController
 | 攻击视角 | 风险点 | 防护与降级手段 |
 |---|---|---|
 | **依赖失败** | 多树资源采样器超时或受限；资源拦截路由抛错 | 采样失败自动退回静态 `DEFAULT_MAX_ROTATING_SLOTS = 2`（结合 `os.freemem()`）；拦截异常一律 `route.fallback()` 放行 |
-| **10x 负载爆炸点** | 网页号扩至 50+ 时单机轮转单轮延迟超 10 分钟 | Phase 2 适用上限为单机 10–25 网页号；突破后按第四章 **4B 分桶多 Context** 或多节点执行器扩容 |
-| **回滚成本** | 上线后某平台发生兼容性或漏收问题 | Phase 1–3 不改核心意图/收据账本与 Profile，任一阶段 `git revert` 零数据损失 |
+| **10x 负载爆炸点** | 网页号扩至 50+ 时单机轮转单轮延迟超 10 分钟 | Phase 2 适用上限为单机 10-25 网页号；突破后按第四章 **4B 分桶多 Context** 或多节点执行器扩容 |
+| **回滚成本** | 上线后某平台发生兼容性或漏收问题 | Phase 1-3 不改核心意图/收据账本与 Profile，任一阶段 `git revert` 零数据损失 |
 
 ---
 
 ## 四、Phase 4：需先修订 ADR 审批的进阶降本方案（暂不施工）
 
-1. **4A：无头通道切换 Playwright `chrome-headless-shell`**：可再省 ~80–150 MB/进程；须先修订「复用系统 Edge、零浏览器内核下载」约定，并锁死与有头登录同主版本防 Profile schema 冲突。
-2. **4B：受控分桶单进程多 `BrowserContext`**：每 5–10 同平台低风控号共享 1 进程，单号边际 ~50–80 MB；须先修订 `AGENTS.md` 1.6 与 ADR-001，并实测脱离 `--user-data-dir` 仅用 `storageState`（含 IndexedDB）能否免重登及崩溃隔离。
-3. **4C：后台卸载 Tauri WebView2 / 按需本地 Web 控制台**：后台值守销毁 WebView2 窗口（留 Rust 托盘壳）或改一次性令牌保护的 `127.0.0.1` 网页控制台，立省 ~150–250 MB；须先修订 ADR-001 唯一桌面形态。
+1. **4A：无头通道切换 Playwright `chrome-headless-shell`**：可再省 ~80-150 MB/进程；须先修订「复用系统 Edge、零浏览器内核下载」约定，并锁死与有头登录同主版本防 Profile schema 冲突。
+2. **4B：受控分桶单进程多 `BrowserContext`**：每 5-10 同平台低风控号共享 1 进程，单号边际 ~50-80 MB；须先修订 `AGENTS.md` 1.6 与 ADR-001，并实测脱离 `--user-data-dir` 仅用 `storageState`（含 IndexedDB）能否免重登及崩溃隔离。
+3. **4C：后台卸载 Tauri WebView2 / 按需本地 Web 控制台**：后台值守销毁 WebView2 窗口（留 Rust 托盘壳）或改一次性令牌保护的 `127.0.0.1` 网页控制台，立省 ~150-250 MB；须先修订 ADR-001 唯一桌面形态。
 
 ---
 
@@ -312,20 +316,22 @@ AccountController
 |---|---|---|---|---|
 | **[Obscura](https://github.com/h4ckf0r0day/obscura)**（`Apache-2.0`，Rust + V8） | `v0.2.7`，提供原生 Windows x64 包、渲染截图与 `--storage-dir` | 单实例 ~30 MB，有希望在 Windows 上替代重型 Chromium | 上游实存阻塞：页面 `WebSocket` 打开后不连网且 `send()` 静默丢弃（`#1038`）；同源 `fetch()` 缺默认 `Referer`（`#875`）；iframe ES module 跳过（`#1528`） | 上游修复 `#1038`、`#875` 后，用标准非 stealth 版跑 4 项半天 PoC：① 私信/评论页正常渲染；② 收新消息不漏；③ 回复送达不即刻弹验证；④ 72 小时挂机掉线率接近 Edge |
 | **[Lightpanda](https://github.com/lightpanda-io/browser)**（`AGPL-3.0`，Zig + V8） | `v1.0.6`，仅 Linux glibc/macOS，默认含遥测（须设 `LIGHTPANDA_DISABLE_TELEMETRY=true`） | 社区实测单页 ~7 MB（20 页 ~140 MB），适合 Linux 高密服务端 | 无原生 Windows（`#2330`/`#4195`）；无有头窗口及 Turnstile（`#1869`）/拖拽（`#4186`）/滚动命中（`#4171`）缺口；`Session` 仅内存无落盘 Profile；重型 SPA 静默失效与 `AGPL-3.0` 边界 | 出原生 Windows 或产品迁往 Linux 服务端后，跑通同款 4 项 PoC 并完成 `AGPL-3.0` 独立进程边界与 Chromium 登录兜底评审 |
-| **Playwright WebKit 对比**（`LGPL`/`BSD`） | 原生支持 Windows / Linux 无头 | 比 Chromium 省约 30%–50%，支持真截图与 WebSocket | 使用 JavaScriptCore（非 V8），国内重型 SPA 兼容与小众指纹风控未实测 | 多账号实测阶段选 1 测试号跑 72 小时稳定性对照 |
-| **Linux 多节点远端执行器** | 对应根目录多账号风控方案路线 C | 单机触顶后横向拆至廉价 VPS | 需建跨节点认证、远程 `OwnerLock` fencing 与增量数据同步 | 单机 Phase 1–3 与 4B 触顶后再立项 |
+| **Playwright WebKit 对比**（`LGPL`/`BSD`） | 原生支持 Windows / Linux 无头 | 比 Chromium 省约 30%-50%，支持真截图与 WebSocket | 使用 JavaScriptCore（非 V8），国内重型 SPA 兼容与小众指纹风控未实测 | 多账号实测阶段选 1 测试号跑 72 小时稳定性对照 |
+| **Linux 多节点远端执行器** | 对应根目录多账号风控方案路线 C | 单机触顶后横向拆至廉价 VPS | 需建跨节点认证、远程 `OwnerLock` fencing 与增量数据同步 | 单机 Phase 1-3 与 4B 触顶后再立项 |
 | **官方无浏览器接口替代** | 企微 WS / 微信客服 API 已进阶段 4 | 单通道近似零浏览器内存 | 个人号受平台开放资质、配额与授权边界限制 | 随平台开放与账号资质逐步替换 |
 
 **明确排除项**：`daijro/camoufox`（反检测不合规且仍耗 ~200 MB+）、`pinchtab/pinchtab` 与 `browserless/browserless`（底层仍跑完整 Chrome，不降浏览器内存本体）、`servo/servo` / `Ladybird`（非无头自动化生产定位）。
 
 ---
 
-## 六、前置条件、外部凭据与可直接粘贴的开工指令
+## 六、历史施工指令留档（Phase 1-3 已完成，勿重复开工）
 
-- **外部凭据**：Phase 1–3 **零新增第三方 Key、付费服务或新运行时**；测试只依赖已有本机环境与合成夹具。
-- **Shell 与交付门禁**：Windows PowerShell 5.1 禁用 `&&`（请用分号或 `$LASTEXITCODE` 判断）；缺 `pnpm` 时直接调用 `.\node_modules\.bin\tsc.cmd`、`.\node_modules\.bin\vitest.cmd` 与 `node scripts/...`；每阶段独立完成三轮收敛审查（R1→R2→R3）、跑过 `node scripts/check-source-size.mjs` 与 `node scripts/check-privacy.mjs` 后立即做本包精准 `git commit`（保留工作区其余已有改动，严禁执行 `pnpm desktop:build` 或 `git push`）。
+> 以下三段手令为 Phase 1-3 施工期的历史留档，对应模块与测试已全部合入 `main`。日常维护直接按第二章命令运行回归验证即可。
 
-### 开工手令 A：立即启动 Phase 1 施工
+- **外部凭据**：Phase 1-3 **零新增第三方 Key、付费服务或新运行时**；测试只依赖已有本机环境与合成夹具。
+- **Shell 与交付门禁**：Windows PowerShell 5.1 禁用 `&&`（请用分号或 `$LASTEXITCODE` 判断）；缺 `pnpm` 时直接调用 `.\node_modules\.bin\tsc.cmd`、`.\node_modules\.bin\vitest.cmd` 与 `node scripts/...`；验证门禁包含 `node scripts/check-source-size.mjs` 与 `node scripts/check-privacy.mjs`。
+
+### 历史手令 A：Phase 1（已合入 `56df455`）
 
 ```text
 请按 docs/RESOURCE-OPTIMIZATION-PLAN.md 第二章「Phase 1」直接施工（当前基准分支 dev）。
@@ -334,7 +340,7 @@ AccountController
 PowerShell 5.1 请勿用 &&，验证用 .\node_modules\.bin\tsc.cmd、.\node_modules\.bin\vitest.cmd、pnpm build 链脚本及 node scripts/check-source-size.mjs；完成后走三轮收敛审查并仅暂存 Phase 1 文件做本地 git commit（保留工作区其他未提交修改）。
 ```
 
-### 开工手令 B：立即启动 Phase 2 施工
+### 历史手令 B：Phase 2（已合入 `0e24c67`、`e930fe1`）
 
 ```text
 请按 docs/RESOURCE-OPTIMIZATION-PLAN.md 第二章「Phase 2」直接施工（当前基准分支 dev，要求 Phase 1 已合入）。
@@ -343,7 +349,7 @@ PowerShell 5.1 请勿用 &&，验证用 .\node_modules\.bin\tsc.cmd、.\node_mod
 验证通过定向集成测试、schema4 迁移测试、check-source-size 与 check-privacy，完成三轮收敛审查后仅暂存 Phase 2 文件做本地 git commit。
 ```
 
-### 开工手令 C：立即启动 Phase 3 施工
+### 历史手令 C：Phase 3（已合入 `9fc6754`、`417b50e`、`19c078d`）
 
 ```text
 请按 docs/RESOURCE-OPTIMIZATION-PLAN.md 第二章「Phase 3」直接施工（当前基准分支 dev，要求 Phase 2 已合入）。

@@ -8,9 +8,9 @@
 
 ### 1. 纯契约层（`src/contracts/`）
 
-桌面前端（`desktop/src/`）与 Node 核心之间共享的纯数据与协议契约集中在 `src/contracts/`（16 个模块，不引入后端数据库或浏览器实现）：
-- 身份与协议：`account.ts`、`client.ts`、`protocol-v2.ts`、`events.ts`
-- 业务与能力：`automation.ts`、`inbox.ts`、`model-providers.ts`、`knowledge.ts`、`knowledge-commands.ts`、`knowledge-import.ts`、`local-assistant.ts`、`manual-recovery.ts`、`diagnostics.ts`、`browser-resources.ts`
+桌面前端（`desktop/src/`）与 Node 核心之间共享的纯数据与协议契约集中在 `src/contracts/`（21 个模块，不引入后端数据库或浏览器实现）：
+- 身份、认证与协议：`account.ts`、`auth.ts`、`client.ts`、`protocol-v2.ts`、`events.ts`
+- 业务与能力：`ai-runtime.ts`、`analytics.ts`、`automation.ts`、`avatar.ts`、`inbox.ts`、`model-providers.ts`、`reply-pipeline.ts`、`knowledge.ts`、`knowledge-commands.ts`、`knowledge-import.ts`、`local-assistant.ts`、`manual-recovery.ts`、`diagnostics.ts`、`browser-resources.ts`
 - 进程边界：`browser-worker.ts`、`native-bridge.ts`
 
 关键身份标识约束（`src/contracts/account.ts`）：
@@ -20,7 +20,7 @@
 
 ### 2. 平台连接器边界（`src/platform/`）
 
-- 核心接口：`PlatformConnector`（`src/platform/platform-connector.ts`），现已落地抖音实现 `douyin-platform-connector.ts`、合成第二平台 `mock-platform-connector.ts` 及注册表 `platform-connector-registry.ts`。
+- 核心接口：`PlatformConnector`（`src/platform/platform-connector.ts`），现已落地抖音实现 `douyin-platform-connector.ts`、合成第二平台 `mock-platform-connector.ts`、注册表 `platform-connector-registry.ts`，以及阶段 4 第一、二批离线/合成已验证连接器：企业微信智能机器人（`wecom-aibot/`）、微信客服（`wechat-kf/`）、小红书（`xiaohongshu/`）与 B 站（`bilibili/`），并抽离共享 `official-api-base.ts` 与 `web-platform-worker-connector.ts`。
 - 职责边界：连接器负责单账号下的通道打开/关闭、身份校验（`identity` / `refreshIdentity`）、原无头页内安全恢复（`securityRecovery` / `recoverSecurityHolds`）、采集与观察（`observe` / `collect`）、媒体预览优先级、以及准备/回读适配器（`adapter` / `verifyExisting` / `verifyExistingFollowup`）。
 - 账号级串行约束：每个连接器持有唯一 `AccountSerialExecutor`（`actor.run(op, 'interactive' | 'background')`），同账号采集、恢复、发送准备、提交与回读共用单队列（并发 = 1，人工交互优先）。业务授权、预算与发送意图账本始终保留在 Node 核心与唯一 `SendCoordinator`。
 
@@ -46,6 +46,7 @@
   - 兼容映射：`legacy_target_aliases`（保存原单账号 `(account_id, channel, legacy_target_key)` 到 `target_ref` 的一对一映射，历史事件、意图、收据、上下文与批准摘要原字节保留、零重算）
   - 账号作用域表：`account_pauses`、`account_cursors`、`account_observations`、`account_channel_capabilities`、`account_grant_bindings`、`account_operator_sessions`、`account_client_state`、`account_collection_config`、`account_audit_links`（配索引 `account_audit_links_account`）、`account_budget_ledger`、`account_model_routes`、`account_knowledge_scopes`（`PRIVATE` / `SHARED`，旧知识默认 `PRIVATE` 不自动共享）
   - 协议与迁移元表：`protocol_v2_commands`、`schema4_migration_meta`（单行 `CHECK(id=1)`，记录 `from_version`、`upgraded_at`、`pre_inventory_sha256`、`preserved_tables_sha256`、`fts_rebuilt`）。
+- 后续按需惰性扩展表（`model_slot_routes`、`account_ai_features`、`local_media_assets`、`account_resource_tier` 等）统一登记于 `src/storage/schema4-migration.ts` 的 `lazyExtensionTables`，自动纳入迁移清单核验，不破坏核心迁移表结构。
 - 知识检索重建：若存在 `k_chunks` 与 FTS 虚表（`k_search`、`k_terms`），自动重建索引并通过 `ftsSearchDigest` 比对重建前后全部词项与短语位置匹配一致性。
 
 ### 2. 四步原子迁移流程（`migrateToSchema4`）

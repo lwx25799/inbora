@@ -51,7 +51,7 @@ export function KnowledgeSamples({ overview, busy, perform }: KnowledgePanelProp
           disabled={busy}
           onClick={() => void perform('收集本人回复候选', { action: 'collectCandidates' })}
         >
-          从 Inbora 收集候选
+          从 inbora 收集候选
         </button>
       </div>
 

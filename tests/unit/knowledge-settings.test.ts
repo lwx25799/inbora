@@ -46,7 +46,7 @@ test('knowledge and sample forms explain publication, local imports, speaker map
   expect(documents).toContain('新增或编辑后保存为停用条目');expect(documents).toContain('知识正文');
   expect(documents).toContain('.txt,.md,.docx,.pdf,.csv,.xlsx');expect(documents).toContain('20 MiB');
   const samples=renderToStaticMarkup(createElement(KnowledgeSamples,props));
-  expect(samples).toContain('从 Inbora 收集候选');expect(samples).toContain('发言人: 正文');
+  expect(samples).toContain('从 inbora 收集候选');expect(samples).toContain('发言人: 正文');
   expect(samples).toContain('.txt,.csv,.json,.jsonl');expect(samples).toContain('留出样本仅用于评估');
   expect(samples).not.toContain('send-once');
 });

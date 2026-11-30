@@ -65,7 +65,7 @@ export function ConnectScreen({
       )}
 
       <div className="w-full max-w-[464px] space-y-6">
-        {/* Harbor Frame Brand Header */}
+        {/* Inbox Aura Brand Header */}
         <div className="flex flex-col items-center gap-2.5 text-center">
           <BrandTile size={44} />
           <BrandWordmark height={18} className="text-foreground" />

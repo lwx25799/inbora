@@ -243,7 +243,7 @@ export function AppSidebar({
         collapsed ? "w-[64px]" : "w-[248px]",
       )}
     >
-      {/* Top Harbor Frame Brand Header */}
+      {/* Top Inbox Aura Brand Header */}
       <div
         className={cn(
           "flex h-13 shrink-0 items-center",

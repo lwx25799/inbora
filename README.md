@@ -18,7 +18,7 @@ inbora 运行在你自己的 Windows 上，用于值守评论与私信：收取�
 | | |
 |---|---|
 | 已有实机范围 | 单账号抖音：评论（含楼中楼）与私信的收取、人工回复、受控自动回复 |
-| 当前桌面 | 九个工作区，Harbor Frame（归港方匣）暖白纸感 / 深松青，浅色与深色，真实后端已接线 |
+| 当前桌面 | 九个工作区，Inbox Aura（灵光归匣）标识与暖白纸感 / 深松青双主题，真实后端已接线 |
 | 离线 / 合成已验证，待实机补验 | 企业微信智能机器人、微信客服、小红书与 B 站隔离网页连接器（未完成私有目录真页 DOM 校准前严格禁发）；ADR-007 混合检索、8 阶段自动回复与渐进四槽位多模型；浏览器槽位休眠调度与资源裁剪；账号登录与隔离工作空间；真实付费模型调用；本人语料上的知识库与回复人格；真实库 `schema3 -> schema4` 升级；9 页原生窗口走查 |
 | 暂未实施 | 个人微信 4.x 纯 UIA（阶段 4 第三批） |
 | 离线视觉预览 | `ui-preview/` 用合成数据与演示头像独立预览九页版式，不连接真实后端与数据库 |
@@ -122,7 +122,7 @@ node dist/cli.js --help  # 编译后的 CLI；需先执行 pnpm build
 
 ## 界面参考
 
-下面两张图来自 `assets/brand/screenshots/`，由 `ui-preview/` 以合成数据渲染，用来固定 Harbor Frame 的版式。正式九页工作台已在 `desktop/` 完成真实后端接线，待原生开发窗口实机走查。
+下面两张图来自 `assets/brand/screenshots/`，由 `ui-preview/` 以合成数据渲染，用来固定暖白纸感与深松青版式。正式九页工作台已在 `desktop/` 完成真实后端接线，待原生开发窗口实机走查。
 
 <p align="center">
   <img src="assets/brand/screenshots/01-overview.png" alt="工作台总览视觉基线，离线合成数据" width="780" />
@@ -149,7 +149,7 @@ node dist/cli.js --help  # 编译后的 CLI；需先执行 pnpm build
 | [操作与恢复](docs/AUTOMATION-OPERATIONS.md) | 值守、安全验证、本机 MCP 的 16 个工具、备份 |
 | [知识与回复人格](docs/KNOWLEDGE-PERSONA.zh-CN.md) | 导入、样本、人格学习与试聊的数据边界 |
 | [多模型路由契约](docs/MODEL-CONTRACT.md) | 单一主路由与渐进四槽位路由、看图隔离、只读工具与九家供应商矩阵 |
-| [品牌与视觉规范](assets/brand/BRAND-AND-UI-SPEC.md) | Harbor Frame、主题、字体和页面规格 |
+| [品牌与视觉规范](assets/brand/BRAND-AND-UI-SPEC.md) | Inbox Aura（灵光归匣）标识、主题、字体和页面规格 |
 | [界面预览说明](ui-preview/README.md) | 离线九页预览的命令与目录 |
 | [第三方来源与许可](UPSTREAM.md) | 依赖版本、上游核对记录与许可证归档 |
 

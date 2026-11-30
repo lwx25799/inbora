@@ -79,7 +79,7 @@ export function ModelsPageView({
     <div className="mx-auto max-w-[1220px] space-y-5 px-6 py-5">
       <PageHeader
         title="多模型配置"
-        description="集中管理多提供商连接与本机加密凭据，全应用统一使用当前全局生效模型，请求失败不自动重试"
+        description="集中管理多提供商连接与本机加密凭据，默认使用主对话模型并支持按需配置看图、轻量辅助与云端向量槽位，请求失败不自动重试"
       />
 
       {/* Row 1: 3 Real Telemetry & Credential Cards */}
@@ -225,8 +225,8 @@ export function ModelsPageView({
                   <div className="mt-0.5 text-[11px] text-muted-foreground">FAQ 候选项提炼、检索词扩写与摘要</div>
                 </div>
                 <div className="rounded-lg border border-border/75 bg-background px-3 py-2">
-                  <div className="font-semibold text-foreground">本机向量（可选）</div>
-                  <div className="mt-0.5 text-[11px] text-muted-foreground">语义召回重排，未就绪时自动降级词级检索</div>
+                  <div className="font-semibold text-foreground">云端向量（可选）</div>
+                  <div className="mt-0.5 text-[11px] text-muted-foreground">知识检索云端备用向量，未配置或未就绪时自动降级词级检索</div>
                 </div>
               </div>
             </Card>

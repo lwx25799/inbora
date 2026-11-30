@@ -50,7 +50,7 @@ const OPTIONAL_SLOT_META: ReadonlyArray<OptionalSlotMeta> = [
     title: '云端文本向量',
     badgeFallback: '优先本机或词检索',
     description:
-      '用于知识检索辅助嵌入；未配置时优先使用本机向量引擎，未就绪则自动降级为增强关键词检索，不阻塞主流程。',
+      '用于知识检索辅助嵌入；按账号检索策略选用，未配置或未就绪时自动降级为增强关键词检索，不阻塞主流程。',
   },
 ];
 

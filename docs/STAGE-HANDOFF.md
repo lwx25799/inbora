@@ -2,31 +2,33 @@
 
 本表按 [架构决策记录](ARCHITECTURE-DECISIONS.md) ADR-002、ADR-005、ADR-006 与 ADR-007 维护，严格区分「代码与离线/合成验证」与「真实账号/原生 GUI 实机验收」，供跨阶段验收与发布前核对使用。
 
-> 分支说明：ADR-007、阶段 4（第一、二批）及阶段 5 均在 `dev` 分支演进（当前分叉基线 `origin/dev` 位于 `a66773a`，`main` / `origin/main` 位于 `2d6f1ac`）。
+> 分支说明：ADR-007、阶段 4（第一、二批）、阶段 5（9 页工作台与视觉对齐）、资源优化（Phase 1-3）以及本地用户鉴权/隔离工作空间均已由 `dev` 合入 `main`（合入提交 `8336620`）。
 
 ---
 
-## 一、全 6 阶段基线总览（当前基线：2026-11-27，`dev` 分支）
+## 一、全 6 阶段与专项演进基线总览（当前基线：2026-11-30，`main` 分支）
 
-| 阶段 | 基线提交（所属分支） | 代码与离线/合成验证状态 | 实机验收状态 |
+| 阶段 | 基线提交 | 代码与离线/合成验证状态 | 实机验收状态 |
 |---|---|---|---|
-| **阶段 0：止血与文档唯一化** | `ac6a096`（`main` / `dev`） | 已合入，P0 修复与定向回归通过 | 沿用 0.3.5 单账号抖音范围 GO |
-| **阶段 1：内核解耦与 `PlatformConnector`** | `4edb238`（`main` / `dev`） | 已合入，`src/contracts/`、`src/platform/`、参数化 `accountId` 回归通过 | 单账号抖音兼容链路与阶段 0 基线一致 |
-| **阶段 2：多模型提供商接入与切换 V1.0** | `702acd2`（`main` / `dev`） | 已合入，9 供应商预设、四协议合成响应、DPAPI/Sidecar 合成宿主、UI 与回归套件通过 | **待本人补验**：自备 Key 真实付费调用 + 原生 GUI 人工交互（见 [MODEL-CONTRACT.md](MODEL-CONTRACT.md)） |
-| **阶段 3：`schema4` + 协议 v2 + 隔离 Worker + Win32 桥** | `38e7a2b`（`main` / `dev`） | 已合入，`schema4` 迁移、协议 v2、多账号隔离、独立 Browser Worker、Mock 第二平台与 3 页最小账号面板回归通过 | **待本人补验**：真实库私有副本 `schema3 -> schema4` 试升级与恢复实机核验 |
-| **阶段 5 前置：品牌与前端视觉/交互基线锁定** | `4659a2c`、`56b12eb`、`ae45288`（`main` / `dev`） | 已定稿并固化于 `assets/brand/` 与 `ui-preview/`（Playwright 2x 7 视图与 `tsc`/`vite build` 通过） | 纯离线视觉参考基线，由阶段 5 M1–M5 正式工作台承接落地 |
-| **ADR-007：混合检索、8 阶段回复与渐进四槽位** | `ee4ad90`、`0434ef6`、`51f4112`、`a28a04e`（`dev`） | 已合入，中文 FTS5 + ONNX 向量混合底座、8 阶段流水线、碎片聚合、四槽位路由、只读业务工具、视觉安全隔离与本地回复素材库通过离线/合成回归 | **待本人补验**：真实语料召回效果、ONNX 模型首启下载、四槽位真实多模型与多模态看图实测 |
-| **阶段 4 第一批：官方渠道（企业微信智能机器人 / 微信客服）** | `f2f2e89..efdf17c`、`d153dd1`（`dev`） | 已合入，`wecom-aibot` 长连接与 `wechat-kf` 官方 API 协议核心、运行期接入、离线只读分发、三轮审查修复与工作台最小接入通过 | **待本人补验**：自备真实 `BotID`/`Secret` 及 `CorpID`/`OpenKfID`/`Secret` 在原生开发窗口实测建连与收发 |
-| **阶段 4 第二批：网页连接器（小红书 / B 站）** | `a66773a`（`dev`） | 已合入，独立 Node Browser Worker 隔离、双网页连接器、Profile 冲突与安全守卫及 R1–R3 修复通过（`tests/fixtures` 合成契约） | **待本人补验**：真实小红书 / B 站创作者后台 DOM 选择器校准与真号收发验证（未校准真实页禁发） |
-| **阶段 5（M1–M5）：9 页正式工作台与读模型/安全缓存** | `dev` 当前工作区（M1–M4 已就绪，M5 本批交付） | **9 页正式工作台（M1–M5）离线/合成验证通过**：含 M1–M4 壳层与业务页及 **M5（第 9 页数据统计只读模型 `getAnalytics`、9 页导航接入、脱敏 CSV 导出、本机头像安全缓存 `AvatarCacheStore` 与 `getAvatarPreview` 纯只读隔离预览、每账号原子同步开关）**；线上远程 CDN 头像拉取仍待各平台真号采集接线 | **待本人补验**：开发模式原生窗口 9 页全流程走查、真号实采头像入库与预览实测、`pnpm desktop:build` 正式安装包构建与 Windows 11 兼容核验 |
+| **阶段 0：止血与文档唯一化** | `ac6a096` | 已合入，P0 修复与定向回归通过 | 沿用 0.3.5 单账号抖音范围 GO |
+| **阶段 1：内核解耦与 `PlatformConnector`** | `4edb238` | 已合入，`src/contracts/`、`src/platform/`、参数化 `accountId` 回归通过 | 单账号抖音兼容链路与阶段 0 基线一致 |
+| **阶段 2：多模型提供商接入与切换 V1.0** | `702acd2` | 已合入，9 供应商预设、四协议合成响应、DPAPI/Sidecar 合成宿主、UI 与回归套件通过 | **待本人补验**：自备 Key 真实付费调用 + 原生 GUI 人工交互（见 [MODEL-CONTRACT.md](MODEL-CONTRACT.md)） |
+| **阶段 3：`schema4` + 协议 v2 + 隔离 Worker + Win32 桥** | `38e7a2b` | 已合入，`schema4` 迁移、协议 v2、多账号隔离、独立 Browser Worker、Mock 第二平台回归通过 | **待本人补验**：真实库私有副本 `schema3 -> schema4` 试升级与恢复实机核验 |
+| **阶段 5 前置：品牌与前端视觉/交互基线锁定** | `4659a2c`、`56b12eb`、`ae45288`、`e32747e` | 已定稿并固化于 `assets/brand/` 与 `ui-preview/`（含 Inbox Aura 灵光归匣标识升级、Playwright 2x 7 视图与 `tsc`/`vite build` 通过） | 纯离线视觉参考基线，已由阶段 5 正式工作台承接落地 |
+| **ADR-007：混合检索、8 阶段回复与渐进四槽位** | `ee4ad90`、`0434ef6`、`51f4112`、`a28a04e` | 已合入，中文 FTS5 + ONNX 向量混合底座、8 阶段流水线、碎片聚合、四槽位路由、只读业务工具、视觉安全隔离与本地回复素材库通过离线/合成回归 | **待本人补验**：真实语料召回效果、ONNX 模型首启下载、四槽位真实多模型与多模态看图实测 |
+| **阶段 4 第一批：官方渠道（企业微信智能机器人 / 微信客服）** | `f2f2e89..efdf17c`、`d153dd1` | 已合入，`wecom-aibot` 长连接与 `wechat-kf` 官方 API 协议核心、运行期接入、离线只读分发、三轮审查修复与工作台接入通过 | **待本人补验**：自备真实 `BotID`/`Secret` 及 `CorpID`/`OpenKfID`/`Secret` 在原生开发窗口实测建连与收发 |
+| **阶段 4 第二批：网页连接器（小红书 / B 站）** | `a66773a` | 已合入，独立 Node Browser Worker 隔离、双网页连接器、Profile 冲突与安全守卫及 R1-R3 修复通过（`tests/fixtures` 合成契约） | **待本人补验**：真实小红书 / B 站创作者后台 DOM 选择器校准与真号收发验证（未校准真实页禁发） |
+| **阶段 5（M1-M5 及视觉对齐）：9 页正式工作台与读模型/安全缓存** | `c672dc8`、`3b4f2ac..10c8ad9` | **9 页正式工作台离线/合成验证通过**：涵盖全部 9 页视觉对齐与真实后端接线、第 9 页数据统计只读模型 `getAnalytics` 与脱敏 CSV 导出、本机头像安全缓存 `AvatarCacheStore` 与 `getAvatarPreview` 纯只读隔离预览、每账号原子同步开关；线上远程 CDN 头像拉取仍待各平台真号采集接线 | **待本人补验**：开发模式原生窗口 9 页全流程走查、真号实采头像入库与预览实测、`pnpm desktop:build` 正式安装包构建与 Windows 11 兼容核验 |
+| **硬件与运行成本优化（Phase 1-3）** | `56df455..8cf75ff`、`4188630`、`cd83e18` | **已合入，离线/合成回归通过**：无头裁剪启动参数、只读网络资源过滤与空闲观察页回收（Phase 1）；`account_resource_tier` 惰性表与 `BrowserSlotScheduler` 5 重门禁休眠轮转（Phase 2）；账号级 `retrievalPolicy` 默认 `FTS5_ONLY` 锁死本地 ONNX 门控与多进程树聚合诊断 `FleetBrowserResources`（Phase 3） | **待本人补验**：真实单号 10 分钟与多号（6-10 网页账号）1 小时内存前后压测对比（基于 `reports/browser-resources.json` 与多树聚合快照） |
+| **用户鉴权、隔离工作空间与多抖音/账号清理** | `d75aa52` | **已合入，离线/合成回归通过**：本地鉴权服务（`src/auth-server/`、`pnpm auth:server`）、客户端登录与工作空间目录隔离（`src/auth/`、`AuthScreen`）、多抖音副号运行态及账号彻底清理删除（`account-purge.ts`） | **待本人补验**：多用户本机登录切换、历史运行目录绑定及真实账号删除后的目录清理走查 |
 
 ---
 
-## 二、阶段 5 里程碑 M1–M5 离线/合成交付清单
+## 二、阶段 5 里程碑 M1-M5 离线/合成交付清单
 
-1. **M1–M2（品牌壳层、概览与收件箱）**：`Harbor Frame` 标识、暖白纸感/深松青令牌、`MiSans VF` / `Plus Jakarta Sans` / `Inter` / `JetBrains Mono` 离线字体、`AppSidebar` + `TopBar` + `CommandPalette`（`Cmd/Ctrl+K`）、概览页、收件箱列表与三段式回复详情。
-2. **M3（知识库、8 阶段自动回复与多模型）**：`KnowledgePageView`（FTS5/ONNX 检索调试、FAQ 候选采纳、人格学习）、`AutomationView`（8 阶段流水线、节流阀、转人工归因）、`ModelsPageView`（9 供应商、四槽位路由、DPAPI 凭据状态）。
-3. **M4（全渠道账号、运行态与系统设置）**：`AccountsView`（抖音/小红书/B 站/企微/微信客服适配配置与通道开关）、`RuntimeView`（连接器与队列运行态）、`SystemSettingsView`（急停恢复与诊断）。
+1. **M1-M2（品牌壳层、工作台总览与会话中心）**：`Inbox Aura（灵光归匣）` 标识、暖白纸感/深松青令牌、`MiSans VF` / `Plus Jakarta Sans` / `Inter` / `JetBrains Mono` 离线字体、`AppSidebar` + `TopBar` + `CommandPalette`（`Cmd/Ctrl+K`）、工作台总览、会话中心列表与三段式回复详情。
+2. **M3（知识库与人格、自动化规则与多模型配置）**：`KnowledgePageView`（FTS5/ONNX 检索调试、FAQ 候选采纳、人格学习）、`AutomationView`（8 阶段流水线、节流阀、转人工归因、规则预演）、`ModelsPageView`（9 供应商、四槽位路由、DPAPI 凭据状态）。
+3. **M4（账号与通道、调度与审计、系统设置）**：`AccountsView`（抖音/小红书/B 站/企微/微信客服适配配置、通道开关与删除清理）、`RuntimeView`（运行与诊断、通道与安全、操作审计账本）、`SystemSettingsView`（账号与安全、外观与快捷键、工作区与内核、本机助手 16 工具、隐私与本地缓存、急停与故障恢复）。
 4. **M5（第 9 页数据统计 & 本机头像安全缓存预览）**：
    - `src/contracts/analytics.ts` & `src/contracts/avatar.ts` & `src/contracts/ai-runtime.ts` + `protocol-v2` / `service-guards` 只读直通与 Tauri `ALLOWED` 白名单。
    - `src/app/analytics-queries.ts`：`readAnalyticsSummary` 严格纯只读（`sqlite_schema` 存在性先检、走零写直通路径不触发会话续期或冷恢复）；汇总有效确认送达（含 `verification_results` 补证与 `audit_events` 评论人工重试回执，按 `policy_commands` / `manual_send_commands` / `human_reply_turns` 准确归因并单独单列历史未知来源 `unknownConfirmed`）、同队列批次元组口径 `autoReplySuccessRate`、`SUBMISSION_PROOF` 优先的响应耗时与显式作用域标注 `scopes`。
@@ -49,7 +51,8 @@ pnpm check:privacy
 - 阶段 1/2：`tests/unit/`、`tests/integration/`（多模型切换、取消、测速与 `desktop/src` 组件测试）
 - 阶段 3：`tests/integration/schema4-migration.test.ts`、`tests/integration/protocol-v2-and-accounts.test.ts`、`tests/integration/browser-worker-isolation.test.ts`、`tests/integration/mock-platform-pluggability.test.ts`、`tests/unit/worker-isolation-boundaries.test.ts`
 - ADR-007 与阶段 4：`tests/unit/wecom-aibot-ws.test.ts`、`tests/unit/wechat-kf-protocol.test.ts`、`tests/integration/wecom-aibot-connector.test.ts`、`tests/integration/wechat-kf-connector.test.ts`、`tests/integration/official-channels-runtime.test.ts`、`tests/integration/web-platform-lifecycle.test.ts`、`tests/unit/vision-input-isolation.test.ts`
-- 阶段 5 M5：`tests/integration/analytics-and-avatar.test.ts`、`tests/integration/desktop-ipc.test.ts`、`desktop/src/AnalyticsView.test.tsx`、`desktop/src/ux-polish.test.tsx`
+- 阶段 5 桌面工作台：`tests/integration/analytics-and-avatar.test.ts`、`tests/integration/desktop-ipc.test.ts`、`desktop/src/AnalyticsView.test.tsx`、`desktop/src/ux-polish.test.tsx`、`desktop/src/ui-alignment.test.tsx`、`desktop/src/AccountManagement.test.tsx`、`desktop/src/AuthScreen.test.tsx`
+- 资源优化（Phase 1-3）与用户鉴权/账号清理：`tests/unit/browser-resource-trim.test.ts`、`tests/unit/retrieval-policy-and-resource-rollup.test.ts`、`tests/unit/auth-server.test.ts`、`tests/unit/auth-client-and-workspace.test.ts`、`tests/integration/browser-slot-scheduler.test.ts`、`tests/integration/browser-slot-r1-guards.test.ts`、`tests/integration/resource-opt-integration.test.ts`、`tests/integration/auth-sidecar-flow.test.ts`、`tests/integration/account-lifecycle-and-delete.test.ts`
 - 双链构建烟测：`pnpm build` + `pnpm test:built`（验证源码 `tsx` 链与构建后 Node 链一致）
 
 ---
@@ -75,21 +78,21 @@ pnpm check:privacy
 
 ---
 
-## 五、后续硬件与运行成本优化候选计划（待评估 / 暂不实施）
+## 五、硬件与运行成本优化进展与后续跟踪池
 
-完整技术诊断、现阶段可执行降本路线（Phase 1–3）、需修订 ADR 的进阶方案（Phase 4）与当前阻塞跟踪池已单独归档至 [硬件与运行成本优化执行方案](RESOURCE-OPTIMIZATION-PLAN.md)。本节仅保留核心候选摘要，所有条目均未进入施工阶段，不影响现行已验证基线与安全红线：
+完整技术设计、验收命令、需修订 ADR 的进阶方案（Phase 4）与阻塞跟踪池已单独归档至 [硬件与运行成本优化方案](RESOURCE-OPTIMIZATION-PLAN.md)：
 
-1. **优先可落地的现役内核降本（Phase 1–3，待排期实施）**
-   - **无头瘦身与拦截**：精简无头 Edge 启动参数、拦截只读页非必要 `media`/`font`（以及经校准与安全隔离门控的 `image`）、`verifyPages` 即用即关与 `observePages` 空闲回收。
-   - **服务等级轮转（落地 ADR-003）**：`> 3` 网页账号引入 `RESIDENT` / `ROTATING` 冷热轮转休眠，休眠前强校验无在途意图、无未保存人稿、无安全恢复会话。
-   - **非浏览器内存防守**：锁定默认 `FTS5_ONLY` 防止本地 ONNX 内存回弹，优先推广企微/微信客服等无浏览器官方通道。
+1. **现役内核降本（Phase 1-3，离线/合成已合入 `main`，待实机压测对比）**
+   - **无头瘦身与拦截（Phase 1）**：精简无头 Edge 启动参数、拦截只读页非必要 `media`/`font`（以及经校准与安全隔离门控的 `image`）、`verifyPages` 即用即关与 `observePages` 空闲回收。
+   - **服务等级轮转（Phase 2，落地 ADR-003）**：`> 3` 网页账号引入 `RESIDENT` / `ROTATING` 冷热轮转休眠，休眠前强校验无在途意图、无未保存人稿、无安全恢复会话。
+   - **非浏览器内存防守与多树采样（Phase 3）**：锁定账号默认 `FTS5_ONLY` 防止本地 ONNX 内存回弹，并新增旁路多进程树聚合采样 `FleetBrowserResources`。
 
-2. **需先修订 ADR 的进阶路线（Phase 4）**
+2. **需先修订 ADR 的进阶路线（Phase 4，暂不实施）**
    - 评估无头切 Playwright `chrome-headless-shell`、受控分桶单进程多 `BrowserContext`（需修订单 `ProfileOwner` 与独立 Worker 约定），以及后台挂机卸载 Tauri WebView2 渲染器或提供受限本地 Web 控制台。
 
 3. **下一代轻量浏览器内核跟踪（当前做不了，等待上游补齐）**
-   - **第一观察位 — [Obscura](https://github.com/h4ckf0r0day/obscura)（`v0.2.7` / `Apache-2.0`）**：Rust + V8（单实例 ~30 MB），具备原生 Windows x64 包、自带渲染截图与 `--storage-dir` 落盘；当前阻塞于页面内 `WebSocket` 发送静默丢弃（`#1038`）、同源 `fetch()` 缺默认 `Referer`（`#875`）及 iframe ES module 跳过（`#1528`），待修复后做半天 4 项真号 PoC。
-   - **Linux 服务端备选 — [Lightpanda](https://github.com/lightpanda-io/browser)（`v1.0.6` / `AGPL-3.0`）**：Zig + V8 无图形管线（单页 ~7 MB），当前阻塞于无原生 Windows 支持（`#2330`/`#4195`）、无有头窗口及 Turnstile（`#1869`）/拖拽（`#4186`）/滚动命中（`#4171`）缺口、`Session` 仅内存存储与 `AGPL-3.0` 独立进程边界（接入需配 `LIGHTPANDA_DISABLE_TELEMETRY=true`）。
+   - **第一观察位：[Obscura](https://github.com/h4ckf0r0day/obscura)（`v0.2.7` / `Apache-2.0`）**：Rust + V8（单实例 ~30 MB），具备原生 Windows x64 包、自带渲染截图与 `--storage-dir` 落盘；当前阻塞于页面内 `WebSocket` 发送静默丢弃（`#1038`）、同源 `fetch()` 缺默认 `Referer`（`#875`）及 iframe ES module 跳过（`#1528`），待修复后做半天 4 项真号 PoC。
+   - **Linux 服务端备选：[Lightpanda](https://github.com/lightpanda-io/browser)（`v1.0.6` / `AGPL-3.0`）**：Zig + V8 无图形管线（单页 ~7 MB），当前阻塞于无原生 Windows 支持（`#2330`/`#4195`）、无有头窗口及 Turnstile（`#1869`）/拖拽（`#4186`）/滚动命中（`#4171`）缺口、`Session` 仅内存存储与 `AGPL-3.0` 独立进程边界（接入需配 `LIGHTPANDA_DISABLE_TELEMETRY=true`）。
    - **明确排除**：`daijro/camoufox`（反检测路线不合规且仍耗 ~200 MB+）、`pinchtab/pinchtab` 与 `browserless/browserless`（底层仍为完整 Chrome）、`servo/servo` / `Ladybird`（非自动化生产定位）。
 
 ---

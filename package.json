@@ -3,7 +3,7 @@
   "version": "0.3.5",
   "private": true,
   "type": "module",
-  "description": "Single-account, approval-gated Douyin web PoC",
+  "description": "Windows local-first AI customer service workbench (Tauri v2 + React + Node.js/TypeScript + Playwright + SQLite)",
   "bin": {
     "inbora": "dist/cli.js"
   },

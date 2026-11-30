@@ -25,7 +25,7 @@ import { randomUUID } from 'node:crypto';
 import { WorkbenchAuthority } from './app/authority.js';
 
 const manifest=JSON.parse(await readFile(new URL('../package.json',import.meta.url),'utf8')) as {version:string};
-const help = `inbora ${manifest.version} · 单账号双通道内核 / 自动化客户端
+const help = `inbora ${manifest.version} · 本地智能客服内核 CLI
 
 pnpm inbora <command> [id] [options]
   init                         初始化私有运行目录（只执行一次）
@@ -53,8 +53,8 @@ pnpm inbora <command> [id] [options]
 通用选项：--runtime PATH（默认 %LOCALAPPDATA%\\inbora），普通操作默认 --headless；--headed 仅供 login 登录或验证码恢复。
 默认 test:e2e 只访问本地合成页面。真实网页需本次显式声明访问权限。
 观察需已校准映射；私信审批/发送需 dm-reply 或 site-mapping，一级评论回复需 comment-reply 或 site-mapping。帮助和 status 不访问网页。
-schema3请在客户端生成人工/AI草稿；旧draft与独立approve入口在调用模型前拒绝，send-once使用统一服务交互确认。
-calibrate-client仅校准当前准确草稿的受控GUI试用资格，不批准外发；schema3旧评论重试禁用。`;
+schema3/schema4 请在客户端生成人工/AI 草稿；旧 draft 与独立 approve 入口在调用模型前拒绝，send-once 使用统一服务交互确认。
+calibrate-client 仅校准当前准确草稿的受控 GUI 试用资格，不批准外发；schema3/schema4 旧评论重试禁用。`;
 
 async function ask(message: string): Promise<string> {
   requireSafe(stdin.isTTY && stdout.isTTY, 'INTERACTIVE_TERMINAL_REQUIRED');

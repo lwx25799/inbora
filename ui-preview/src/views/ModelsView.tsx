@@ -163,11 +163,11 @@ export function ModelsView({
         <CardFrame>
           <CardFrameHeader>
             <CardFrameTitle>当前模型适用场景与边界</CardFrameTitle>
-            <CardFrameDescription>全应用统一使用当前生效模型，各业务链路保持独立权限与费用隔离</CardFrameDescription>
+            <CardFrameDescription>默认使用主对话模型，支持按需分流看图、后台轻任务与云端向量，各业务链路保持独立权限与费用隔离</CardFrameDescription>
             <CardFrameAction>
               <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
                 <GitBranchIcon className="size-3.5 text-primary" />
-                单一全局模型
+                主对话 + 渐进四槽位
               </span>
             </CardFrameAction>
           </CardFrameHeader>

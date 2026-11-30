@@ -17,7 +17,7 @@
 | `primary` | 对话主模型（人工建议、自动回复、试答与默认推理） | 必填 | 已接入运行（沿用 `m_selection`） | 无降级；直接沿用既有 SQLite `m_selection` 配置，完全向后兼容 |
 | `vision` | 视觉理解（客户发来的截图或图片内容解析） | 可选 | 已完成槽位存储、路由、4 协议多模态请求与隔离校验（离线/合成已验证，付费调用待实测） | 账号未开启 `visionEnabled`（默认关）或 `vision` 槽位未配置时返回转人工（`VISION_DISABLED_OR_UNCONFIGURED`），不降级臆测图片内容 |
 | `utility` | 后台轻任务（意图分类、候选 FAQ 提炼等非实时辅助任务） | 可选 | 已完成槽位存储与降级路由器 `resolveSlotRoute`（离线/合成已验证） | 配置 `utility` 时走 `utility` 槽位；未配置时自动回退至 `local_or_primary`（优先本地规则，需模型时复用 `primary`，受同一授权与全局 MODEL 预算约束） |
-| `embedding` | 云端备用文本向量（知识检索辅助嵌入） | 可选 | 已完成槽位存储与降级路由器 `resolveSlotRoute`（离线/合成已验证） | 优先使用已就绪的本机 ONNX 向量引擎；未就绪且配置 `embedding` 时走云端备用槽位；均未就绪时无缝降级为纯增强版 SQLite FTS5，不阻塞主流程 |
+| `embedding` | 云端备用文本向量（知识检索辅助嵌入） | 可选 | 已完成槽位存储与降级路由器 `resolveSlotRoute`（离线/合成已验证） | 受账号 `retrievalPolicy` 门控（默认 `FTS5_ONLY`）：策略为 `CLOUD_EMBEDDING` 且已配置 `embedding` 槽位时走云端备用向量；策略为 `LOCAL_ONNX` 且本机引擎就绪时走本机 ONNX；其余或未就绪时无缝降级为纯增强版 SQLite FTS5，不阻塞主流程 |
 
 ### 跨槽位共享硬边界
 
