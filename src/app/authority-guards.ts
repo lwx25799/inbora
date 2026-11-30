@@ -10,6 +10,7 @@ import {
 } from "../core/contracts.js";
 import { assertDraftLearningCurrent } from "../knowledge/generation-context.js";
 import { AutomationStore } from "../storage/automation-store.js";
+import { AccountAiFeaturesStore } from "../storage/account-ai-features.js";
 import { assertSecurityChannelClear } from "../storage/security-holds.js";
 import type { CapabilityIdentity } from "./channel-authority.js";
 import type { SendParams } from "./contracts.js";
@@ -148,6 +149,9 @@ export function assertCanSendImpl(
   const { store } = authority;
   authority.operator(token, "APPROVE");
   authority.operator(token, "SEND");
+  if (p.mediaAssetId) {
+    requireSafe(new AccountAiFeaturesStore(store.db, store.accountId).get().mediaReplyEnabled, "MEDIA_REPLY_DISABLED");
+  }
   const e = store.event(p.eventId);
   assertSecurityChannelClear(store, e.payload.channel);
   authority.assistant.requireSend(authority.operator(token).id, e);
@@ -159,6 +163,7 @@ export function assertCanSendImpl(
       : null;
   if (policy) {
     requireSafe(authority.modelRoute, "LEGACY_MODEL_ROUTE_UNPROVEN");
+    // ModelRouteGuard.assertAutomaticDraft 对普通 AUTO_POLICY 严检模型绑定，仅对经核验带知识快照的 AUTO_FAQ_DIRECT 放行免模型直出
     authority.modelRoute.assertAutomaticDraft({ ownerKind: "DRAFT", ownerId: p.draftId, ownerVersion: p.draftVersion }, policy.grant_version, e.id);
     const auto = new AutomationStore(store, authority.now),
       grant = auto.active("AUTO_REPLY") as Grant<ReplyPolicy> | null;

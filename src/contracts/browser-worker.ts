@@ -1,6 +1,19 @@
 import { z } from 'zod';
-import { accountIdSchema } from './account.js';
+import {
+  BILIBILI_PLATFORM_ID,
+  DOUYIN_PLATFORM_ID,
+  XIAOHONGSHU_PLATFORM_ID,
+  accountIdSchema,
+} from './account.js';
 import { channelSchema, eventSchema } from './events.js';
+
+export const WORKER_PLATFORM_IDS = [
+  DOUYIN_PLATFORM_ID,
+  XIAOHONGSHU_PLATFORM_ID,
+  BILIBILI_PLATFORM_ID,
+] as const;
+export const workerPlatformIdSchema = z.enum(WORKER_PLATFORM_IDS);
+export type WorkerPlatformId = z.infer<typeof workerPlatformIdSchema>;
 
 export const MAX_WORKER_FRAME_BYTES = 1_048_576;
 
@@ -26,10 +39,21 @@ const target = z.object({
   handleId: z.uuid(), event: eventSchema, ownId: z.string().min(1),
 }).strict();
 
+export const WorkerResourcePolicySchema = z.object({
+  blockMediaAndFont: z.boolean(),
+  blockImages: z.boolean(),
+}).strict();
+export type WorkerResourcePolicy = z.infer<typeof WorkerResourcePolicySchema>;
+
 export const WorkerCommandSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('hello') }).strict(),
   z.object({ action: z.literal('status') }).strict(),
-  z.object({ action: z.literal('open') }).strict(),
+  z.object({
+    action: z.literal('open'),
+    mode: z.enum(['headless', 'headed']).optional(),
+    entryUrl: z.url().optional(),
+    resourcePolicy: WorkerResourcePolicySchema.optional(),
+  }).strict(),
   z.object({ action: z.literal('close') }).strict(),
   z.object({ action: z.literal('observe'), accountId: accountIdSchema.optional(),
     source: z.enum(['notifications', 'works', 'dm']).optional(), index: z.int().nonnegative().optional(),
@@ -48,6 +72,12 @@ export const WorkerCommandSchema = z.discriminatedUnion('action', [
     notBefore,
     text: z.string(),
     target: target.optional(),
+  }).strict(),
+  z.object({
+    action: z.literal('verifyExisting'),
+    target,
+    text: z.string(),
+    notBefore,
   }).strict(),
   z.object({ action: z.literal('cancelPreparation'), handleId: z.uuid().optional() }).strict(),
   z.object({ action: z.literal('disposeTarget'), handleId: z.uuid() }).strict(),

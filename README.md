@@ -9,7 +9,7 @@
 
 # inbora
 
-inbora 跑在你自己的 Windows 上，用来值守抖音评论和私信：收取消息、人工回复，以及在你打开开关后做受控的自动回复。知识库、浏览器配置、发送记录和模型密钥都留在本机。只有在你配置并启用某个模型时，才会向该模型服务发出请求。
+inbora 运行在你自己的 Windows 上，用于值守评论与私信：收取消息、人工回复，以及在你开启开关后执行受控的自动回复。知识库、浏览器配置、发送记录和模型密钥都留在本机。只有在你配置并启用某个模型时，才会向该云端模型服务发出请求。
 
 当前开发版 **0.3.5**。技术栈是 Tauri v2、React、Node.js / TypeScript、Playwright 与 SQLite。
 
@@ -18,32 +18,32 @@ inbora 跑在你自己的 Windows 上，用来值守抖音评论和私信：收�
 | | |
 |---|---|
 | 已有实机范围 | 单账号抖音：评论（含楼中楼）与私信的收取、人工回复、受控自动回复 |
-| 当前桌面 | 八个工作区，Harbor Frame（归港方匣）暖白纸感 / 深松青，浅色与深色 |
-| 代码已合入，待本人实测 | 多模型切换的真实付费调用、本人语料上的知识库与回复人格、真实库升到 schema4 |
-| 尚未开始 | 企业微信、微信客服、小红书、B站、个人微信等真实平台接入 |
-| 离线视觉预览 | `ui-preview/` 用合成数据预览九页版式；其中「数据统计」还没有进入当前桌面 |
+| 当前桌面 | 九个工作区，Harbor Frame（归港方匣）暖白纸感 / 深松青，浅色与深色，真实后端已接线 |
+| 离线 / 合成已验证，待实机补验 | 企业微信智能机器人、微信客服、小红书与 B 站隔离网页连接器（未完成私有目录真页 DOM 校准前严格禁发）；ADR-007 混合检索、8 阶段自动回复与渐进四槽位多模型；浏览器槽位休眠调度与资源裁剪；账号登录与隔离工作空间；真实付费模型调用；本人语料上的知识库与回复人格；真实库 `schema3 -> schema4` 升级；9 页原生窗口走查 |
+| 暂未实施 | 个人微信 4.x 纯 UIA（阶段 4 第三批） |
+| 离线视觉预览 | `ui-preview/` 用合成数据与演示头像独立预览九页版式，不连接真实后端与数据库 |
 
 实机基线是 Windows 10 专业版 x64 Build 19045。Windows 11 与安装包分发仍待正式验收。
 
 ## 工作台
 
-侧栏按日常使用分成三组：
+侧栏按日常使用分成三组，共九个工作区：
 
 - **日常运营**：工作台总览、会话中心
 - **资产与智能**：账号与通道、自动化规则、知识库与人格、多模型配置
-- **治理与系统**：调度与审计、系统设置
+- **治理与系统**：调度与审计、数据统计、系统设置
 
-会话中心同时处理评论和私信。自动回复有统一开关；关掉之后，账号仍在线收取，人工回复也还在。发送结果不明，或进程中断恢复时，系统只做有界的只读核对，不会自动重发。网页里尚未发出的人工草稿会保留。遇到安全验证时，在原来的无头页面里由人完成。
+会话中心同时处理评论和私信。自动回复有统一开关；关掉之后，账号仍在线收取，人工回复也正常保留。外发统一经由唯一 `SendCoordinator` 落库持久意图并单次提交；发送结果不明或进程中断恢复时，系统只做有界的只读核对，不会自动重发。网页里尚未发出的人工草稿会保留；遇到安全验证时，在原来的无头页面里由人完成。自动回复支持 ADR-007 的 8 阶段流水线（碎片消息聚合、自定义与平台双层敏感词拦截、三档写动作节流、精细转人工归因、高置信 FAQ 精确直出、召回调试台，以及从人工已解决对话提炼候选 FAQ）。
 
-知识库可以导入 TXT、MD、DOCX、文字 PDF、CSV、XLSX，也可以从已确认的聊天样本里整理回复人格，再做试聊对比。检索在本机 SQLite 里完成，不训练、不微调模型权重。本人真实语料上的质量，还需要你在开发窗口里自己看过。
+知识库可以导入 TXT、MD、DOCX、文字 PDF、CSV、XLSX，也可以从已确认的聊天样本里整理回复人格，再做试聊对比。检索在本机 SQLite 中采用中文词级 FTS5 + 本机 ONNX 向量混合检索（受账号 `retrievalPolicy` 门控，ONNX 缺失或未就绪时自动降级为增强版 FTS5 不阻塞），不训练、不微调模型权重。本人真实语料上的质量，还需要在开发窗口里实测确认。
 
-模型连接支持 DeepSeek、OpenAI、Claude、Gemini、通义千问、豆包、硅基流动、OpenRouter，以及自定义云端地址。全应用共用一个当前模型（SQLite `m_selection`）。密钥放在后端内存里；勾选本机保存时，使用 Windows 当前用户 DPAPI。生成请求不会自动重试。离线合成验证已经覆盖上述供应商，真实 Key 的付费调用还没有实测。
+模型连接支持 DeepSeek、OpenAI、Claude、Gemini、通义千问、豆包、硅基流动、OpenRouter，以及自定义公网 HTTPS 云端地址。路由采用 `primary`、`vision`、`utility`、`embedding` 渐进四槽位（向后兼容 SQLite `m_selection`，只配 `primary` 即可运行）。密钥放在后端内存里；勾选本机保存时，使用 Windows 当前用户 DPAPI。生成请求不会自动重试。受控扩展能力包括按账号默认关闭的多模态看图隔离（严禁发送真实缓存头像与固定说明）、授权附带本地素材库图片回复，以及白名单只读外部业务工具（订单、物流、库存，禁止写操作与绕过发送）。
 
-本机另有一个 stdio MCP 入口（`@modelcontextprotocol/server` 2.4.0），提供 16 个受控工具，沿用同一套授权和唯一发送协调。
+底层已抽离共享契约 `src/contracts/` 与 `PlatformConnector`、单库 `schema4`、鉴权协议 v2、独立的 Node Browser Worker（禁止直连 SQLite）与 Tauri Rust 的 Win32 能力桥。多平台已合入企业微信智能机器人（`wecom-aibot` 长连接）、微信客服（`wechat-kf` 官方 API）、小红书（`xiaohongshu`）与 B 站（`bilibili`）隔离网页连接器（均为离线/合成验证）；多账号运行引入 Browser Slot Scheduler（5 道门禁休眠与槽位轮转）、无头浏览器裁剪、资源过滤、空闲页回收及全局浏览器资源诊断，以及本地用户鉴权、隔离工作空间与账号清理删除。
 
-底层已经抽离共享契约 `src/contracts/`、`PlatformConnector`（已落地抖音连接器，另有仅供测试的合成平台）、单库 schema4、鉴权协议 v2、独立的 Node Browser Worker，以及 Tauri Rust 的 Win32 能力桥。
+「数据统计」页接入纯只读 SQLite 聚合读模型（`getAnalytics`）与防公式注入脱敏 CSV 导出；本机私有目录头像安全缓存（`AvatarCacheStore`）与受控只读预览（`getAvatarPreview`）与模型输入及目标放行严格隔离。本机另提供 stdio MCP 入口（`@modelcontextprotocol/server` 2.4.0），开放 16 个受控工具，沿用同一套授权与唯一发送协调器。
 
-更细的操作、恢复和工具列表见 [操作与恢复手册](docs/AUTOMATION-OPERATIONS.md)。该手册里仍有按早期三页界面写的入口名称；当前桌面以侧栏这八个工作区为准，发送、人稿和急停的安全规则没有改。
+更细的操作、恢复和工具列表见 [操作与恢复手册](docs/AUTOMATION-OPERATIONS.md)。手册里部分早期入口名称仍以侧栏九个工作区为准，发送、人稿和急停的安全规则没有改变。
 
 ## 环境
 
@@ -54,7 +54,7 @@ inbora 跑在你自己的 Windows 上，用来值守抖音评论和私信：收�
 | Node.js | `>=24.22.1 <25`，或 `>=26.13.0 <27` |
 | pnpm | `11.25.0` |
 | 浏览器 | Microsoft Edge |
-| SQLite | `better-sqlite3@13.0.3` 预编译 Node-API 包 |
+| SQLite | `better-sqlite3@13.0.3` 预编译 Node-API 包（禁止隐式 `node-gyp`） |
 | 桌面壳 | Rust 与 MSVC（Tauri 开发窗口需要） |
 
 日常启动的是 Tauri 开发窗口。要做出可安装包时，再运行 `pnpm desktop:build`。
@@ -107,6 +107,7 @@ pnpm check:source-size
 ```powershell
 pnpm desktop:dev:web     # 只启动桌面前端 Vite
 pnpm desktop:dev         # Tauri 开发窗口、Vite 热更新与 Node Sidecar
+pnpm auth:server         # 本地开发鉴权服务入口
 pnpm inbora --help       # 源码 CLI（tsx）
 node dist/cli.js --help  # 编译后的 CLI；需先执行 pnpm build
 ```
@@ -121,7 +122,7 @@ node dist/cli.js --help  # 编译后的 CLI；需先执行 pnpm build
 
 ## 界面参考
 
-下面两张图来自 `assets/brand/screenshots/`，由 `ui-preview/` 以合成数据渲染，用来固定 Harbor Frame 的版式。图中的多平台账号和「数据统计」页尚未接到当前桌面。
+下面两张图来自 `assets/brand/screenshots/`，由 `ui-preview/` 以合成数据渲染，用来固定 Harbor Frame 的版式。正式九页工作台已在 `desktop/` 完成真实后端接线，待原生开发窗口实机走查。
 
 <p align="center">
   <img src="assets/brand/screenshots/01-overview.png" alt="工作台总览视觉基线，离线合成数据" width="780" />
@@ -141,12 +142,13 @@ node dist/cli.js --help  # 编译后的 CLI；需先执行 pnpm build
 
 | 文档 | 什么时候读 |
 |---|---|
-| [架构决策与演进路线](docs/ARCHITECTURE-DECISIONS.md) | 路线为何如此，以及全程保留的安全红线 |
+| [架构决策与演进路线](docs/ARCHITECTURE-DECISIONS.md) | 路线为何如此（ADR-001 至 ADR-007），以及全程保留的安全红线 |
 | [核心契约与 schema4](docs/CORE-PROTOCOL-AND-SCHEMA4.md) | 连接器、协议 v2、单库迁移、浏览器 Worker、Win32 桥 |
-| [阶段交接与实机待验](docs/STAGE-HANDOFF.md) | 哪些离线已通过，哪些还要本人实机补验 |
+| [阶段交接与实机待验](docs/STAGE-HANDOFF.md) | 阶段 0 至 5 与 ADR-007 哪些离线已通过，哪些还要本人实机补验 |
+| [资源与硬件成本优化方案](docs/RESOURCE-OPTIMIZATION-PLAN.md) | 浏览器槽位调度、休眠门禁、无头裁剪与资源诊断设计 |
 | [操作与恢复](docs/AUTOMATION-OPERATIONS.md) | 值守、安全验证、本机 MCP 的 16 个工具、备份 |
 | [知识与回复人格](docs/KNOWLEDGE-PERSONA.zh-CN.md) | 导入、样本、人格学习与试聊的数据边界 |
-| [多模型路由契约](docs/MODEL-CONTRACT.md) | 当前模型如何选定，九家供应商验证到哪一步 |
+| [多模型路由契约](docs/MODEL-CONTRACT.md) | 单一主路由与渐进四槽位路由、看图隔离、只读工具与九家供应商矩阵 |
 | [品牌与视觉规范](assets/brand/BRAND-AND-UI-SPEC.md) | Harbor Frame、主题、字体和页面规格 |
 | [界面预览说明](ui-preview/README.md) | 离线九页预览的命令与目录 |
 | [第三方来源与许可](UPSTREAM.md) | 依赖版本、上游核对记录与许可证归档 |

@@ -17,9 +17,10 @@ import type { CollectionScheduler } from "./collection-scheduler.js";
 import type { VerificationScheduler } from "./verification-scheduler.js";
 import type { ModelProviderController } from "./model-provider-controller.js";
 import { handleModelProviderCommand } from "./model-provider-commands.js";
-import { runAutomaticReply } from "./automatic-reply.js";
+import { runServiceAutomaticReply } from "./automatic-reply.js";
+import type { ReplyPipelineConfig } from "./reply-pipeline/types.js";
 import { readDiagnostics } from "./diagnostics.js";
-import { markInboxRead } from "./inbox-read-state.js";
+import { handleReplyPipelineCommand } from "./reply-pipeline-commands.js";
 import { EvidenceMaintenance } from "./evidence-maintenance.js";
 import { runtimePerformance } from "../observability/runtime-performance.js";
 import { BrowserResources } from "../observability/browser-resources.js";
@@ -28,10 +29,11 @@ import { configureAssistantConnection } from "./local-assistant-connection.js";
 import { readSecurityHold } from "../storage/security-holds.js";
 import { securityRuntime } from "./security-runtime.js";
 import {
-  clientError, dismissSuggestion,
+  clientError, closeOtherDialogs, dismissSuggestion, readAccountAvatarPreview, readAnalyticsSummary,
   handleConfigWriteCommand,
   handleLifecycleControlCommand,
   knowledgeMutatingActions,
+  markInboxReadCommand,
   type ConfigWriteCommand,
   type LifecycleControlCommand,
 } from "./service-guards.js";
@@ -47,6 +49,7 @@ import {
 } from "./service-delivery.js";
 import { bootstrapAutomationRuntime, bootstrapModelProviders, loadClientSettings } from "./service-bootstrap.js";
 import { AccountController, auditPage, isAccountWrite } from "./account-controller.js";
+import { handleAiRuntimeCommand } from "./ai-runtime-commands.js";
 import { CredentialStore } from "./credentials.js";
 import type { AccountsCommand } from "../contracts/account.js";
 
@@ -97,6 +100,7 @@ export class ClientService {
     private readonly provider = new DeepSeekProvider(),
     now: () => number = Date.now,
     startedAt = now(),
+    private pipelineConfig?: ReplyPipelineConfig,
   ) {
     const browser = this.browser = "platformId" in connection ? connection : new DouyinPlatformConnector(connection);
     this.accountId = browser.accountId;
@@ -120,6 +124,11 @@ export class ClientService {
       models: this.models, provider: this.provider, knowledge: this.knowledge.data,
       state: this.suggestionState(), signal: this.modelAbort.signal,
     }));
+    this.accounts.configureGlobalRecovery(t => this.dispatch(t, { command: "resume", eventId: null }).then(() => undefined));
+    this.accounts.configurePrimaryLifecycle({
+      isIdle: () => !this.autoTask && !this.onlineKeeper.busy && !this.syncRunner.busy && !this.modelPending.size && !this.collector?.status().running && this.browser.isIdle(),
+      prepareDelete: async () => { this.suspendForVisible(true); this.dialogs.clear(); this.maintenance.cancel(); await this.browser.close(); },
+    });
     this.authority.recover();
     this.knowledge = new ReplyKnowledgeService(store, this.authority, browser.root, () => ({
       settings: this.projectedSettings(),
@@ -314,6 +323,7 @@ export class ClientService {
     this.modelAbort = new AbortController();
     this.automaticAbort = new AbortController();
     this.onlineKeeper.resetRetry();
+    this.accounts.onGlobalEmergencyResumed();
   }
   private stopAutomaticReply(reason = "AUTO_REPLY_DISABLED"): void {
     this.automaticAbort.abort(new Blocked("MODEL_CANCELLED"));
@@ -451,7 +461,8 @@ export class ClientService {
     };
   }
   private handleAccounts(token: string, command: AccountsCommand): Promise<unknown> {
-    this.authority.operator(token, isAccountWrite(command) ? "CONTROL" : "READ");
+    if (isAccountWrite(command)) this.authority.requireGuiControl(token, "CONTROL");
+    else this.authority.operator(token, "READ");
     const task = this.accounts.dispatch(command);
     this.track(task);
     return task;
@@ -459,8 +470,9 @@ export class ClientService {
   async dispatch(token: string, raw: unknown, accountRef = this.accountId): Promise<unknown> {
     requireSafe(!this.closing, "CLIENT_CLOSING");
     const c = commandSchema.parse(raw);
-    if (c.command !== "accounts") this.authority.operator(token);
+    if (c.command === "getAnalytics" || c.command === "getAvatarPreview") this.authority.checkReadOnlyOperator(token); else if (c.command !== "accounts") this.authority.operator(token);
     if (accountRef !== this.accountId) return this.accounts.dispatchMock(accountRef, token, c);
+    this.accounts.assertPrimaryDispatchAllowed(c.command);
     if (c.command === "emergencyStop") {
       this.authority.operator(token, "CONTROL");
       this.accounts.abortWorkerSends();
@@ -471,7 +483,7 @@ export class ClientService {
       return task;
     }
     if (
-      !["getStatus", "getInbox", "getThread", "getDiagnostics", "getAudit", "getSendResult", "getMessagePreview", "accounts"].includes(
+      !["getStatus", "getInbox", "getThread", "getDiagnostics", "getAudit", "getSendResult", "getMessagePreview", "accounts", "getAnalytics", "getAvatarPreview"].includes(
         c.command,
       )
     ) {
@@ -491,6 +503,13 @@ export class ClientService {
         this.track(tracked);
         return tracked;
       }
+      case "replyPipeline":
+        return handleReplyPipelineCommand({
+          store: this.store, authority: this.authority, automation: this.automation,
+          knowledgeContext: (event, queryText) =>
+            this.knowledge.data.available() ? this.knowledge.data.context(event.accountId, event.channel, queryText) : null,
+          onConfigSaved: () => this.emit("status_updated"),
+        }, token, c);
       case "securityRecovery":
       case "setLocalAssistantGrant":
       case "pause":
@@ -530,7 +549,7 @@ export class ClientService {
       case "openHumanDialog": {
         this.authority.operator(token, "EDIT");
         this.authority.select(token, c.eventId, c.selectionId);
-        this.closeOtherDialogs(token, c.eventId);
+        closeOtherDialogs(this.dialogs, this.authority, token, c.eventId);
         const event = this.store.event(c.eventId);
         if (
           c.editing !== false &&
@@ -599,6 +618,8 @@ export class ClientService {
           evidence: this.maintenance.status(),
           browserResources: this.browserResources.snapshot(),
         };
+      case "getAnalytics": return readAnalyticsSummary(this.store, c.range);
+      case "getAvatarPreview": return readAccountAvatarPreview(this.store, c.role, c.key);
       case "getThread":
         return {
           ...this.queries.thread(
@@ -626,19 +647,13 @@ export class ClientService {
       case "getInbox":
         return this.queries.inbox(c);
       case "markInboxRead": {
-        this.authority.operator(token, "EDIT");
-        const version = this.authority.assistantVersion(token),
-          grant = version === null ? null : this.authority.assistant.require("editControl", version);
-        const ids = grant
-          ? this.store.events().filter((event) => this.authority.assistant.inScope(grant, event)).map((event) => event.id)
-          : undefined;
-        const result = markInboxRead(this.store, ids);
+        const result = markInboxReadCommand(this.store, this.authority, token);
         this.inboxRevision++;
         this.emit("inbox_updated");
         return result;
       }
       case "selectTarget":
-        this.closeOtherDialogs(token, c.eventId);
+        closeOtherDialogs(this.dialogs, this.authority, token, c.eventId);
         this.authority.select(token, c.eventId, c.selectionId);
         if (c.eventId && this.automation) {
           this.browser.prioritizePreview(this.automation, this.store.event(c.eventId).payload, c.eventId);
@@ -708,6 +723,10 @@ export class ClientService {
         this.emit("suggestion_updated");
         return result;
       }
+      case "accountAiFeatures":
+      case "mediaAssets":
+      case "businessTools":
+        return handleAiRuntimeCommand({ store: this.store, authority: this.authority, root: this.browser.root, onUpdated: () => this.emit("status_updated") }, token, c);
     }
   }
   private result(token: string, id: string) {
@@ -721,42 +740,22 @@ export class ClientService {
     this.humanQueue = task.catch(() => {});
     return task;
   }
-  private closeOtherDialogs(token: string, current: string | null): void {
-    for (const [id, dialog] of this.dialogs) {
-      if (id !== current && dialog.token === token) {
-        try {
-          this.authority.release(token, id, dialog.generation);
-        } catch {
-          /* Pause may already have invalidated the lease. */
-        }
-        this.dialogs.delete(id);
-      }
-    }
+  setPipelineConfig(config: ReplyPipelineConfig | undefined): void {
+    this.pipelineConfig = config;
   }
-  async runAutomaticReply(): Promise<void> {
-    if (this.closing || this.browser.loginRecovery || !this.automation || !this.models || !this.selectedModelState().applied?.keyPresent || this.modelPending.size) return;
-    await runAutomaticReply({
-      store: this.store,
-      authority: this.authority,
-      automation: this.automation,
-      browser: this.browser,
-      knowledgeContext: (event) =>
-        this.knowledge.data.available() ? this.knowledge.data.context(event.accountId, event.channel, event.text) : null,
-      provider: this.provider,
-      humanReplies: this.humanReplies,
-      settings: this.projectedSettings(),
-      currentSettings: () => this.projectedSettings(),
-      models: this.models,
-      modelPending: this.modelPending,
-      automaticSignal: this.automaticAbort.signal,
-      modelSignal: this.modelAbort.signal,
-      isClosing: () => this.closing,
-      updated: () => {
-        this.inboxRevision++;
-        this.emit("inbox_updated");
-      },
-      errorCode: clientError,
-      beforeWork: () => this.maintenance.cancel(),
+  async runAutomaticReply(overridePipelineConfig?: ReplyPipelineConfig): Promise<void> {
+    const pipelineConfig = overridePipelineConfig ?? this.pipelineConfig;
+    await runServiceAutomaticReply({
+      store: this.store, authority: this.authority, automation: this.automation, browser: this.browser,
+      models: this.models, provider: this.provider, humanReplies: this.humanReplies,
+      modelPending: this.modelPending, automaticSignal: this.automaticAbort.signal, modelSignal: this.modelAbort.signal,
+      isClosing: () => this.closing, keyPresent: Boolean(this.selectedModelState().applied?.keyPresent),
+      settings: () => this.projectedSettings(),
+      knowledgeContext: (event, queryText) =>
+        this.knowledge.data.available() ? this.knowledge.data.context(event.accountId, event.channel, queryText ?? event.text) : null,
+      ...(pipelineConfig ? { pipelineConfig } : {}),
+      updated: () => { this.inboxRevision++; this.emit("inbox_updated"); },
+      errorCode: clientError, beforeWork: () => this.maintenance.cancel(),
       statusUpdated: () => this.emit("status_updated"),
       stop: (code: string) => {
         this.accounts.abortWorkerSends();

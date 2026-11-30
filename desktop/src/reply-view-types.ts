@@ -28,4 +28,11 @@ export interface ReplyViewProps {
   block:string;
   send:{commandId:string;status:string;reason:string|null}|null;
   sendCurrentText:()=>Promise<void>;
+  accountLabel?:string;
+  accountPlatform?:string;
+  inspectorOpen?:boolean;
+  onToggleInspector?:()=>void;
+  onInsertKnowledge?:(snippet:string)=>void;
+  onOpenKnowledgeTab?:()=>void;
+  inModalDialog?:boolean;
 }

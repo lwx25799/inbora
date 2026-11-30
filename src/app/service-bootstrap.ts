@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { Blocked, requireSafe } from "../core/contracts.js";
+import type Database from "better-sqlite3";
+import { Blocked, DEFAULT_ACCOUNT_ID, requireSafe } from "../core/contracts.js";
 import type { EventStore } from "../storage/store.js";
 import { AutomationStore } from "../storage/automation-store.js";
 import { migrateAutomation } from "../storage/automation-migration.js";
@@ -118,6 +120,45 @@ export async function loadClientSettings(root: string): Promise<AiSettings | nul
   }
 }
 
+function shouldEnsureLegacyPrimaryAccount(db: Database.Database, root: string): boolean {
+  if (db.prepare("SELECT 1 FROM accounts WHERE id=? LIMIT 1").get(DEFAULT_ACCOUNT_ID)) {
+    return true;
+  }
+  if (db.prepare("SELECT 1 FROM audit_events WHERE event_type='ACCOUNT_DELETED' AND entity_id=? LIMIT 1").get(DEFAULT_ACCOUNT_ID)) {
+    return false;
+  }
+  if (db.prepare("SELECT 1 FROM accounts LIMIT 1").get()) {
+    return false;
+  }
+  for (const table of ["inbound_events", "k_sources", "k_knowledge"] as const) {
+    if (db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?").get(table)
+      && db.prepare(`SELECT 1 FROM ${table} WHERE account_id=? LIMIT 1`).get(DEFAULT_ACCOUNT_ID)) {
+      return true;
+    }
+  }
+  for (const table of [
+    "observations",
+    "cursors",
+    "pauses",
+    "discovered_works",
+    "discovered_conversations",
+    "collection_targets",
+  ] as const) {
+    if (db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?").get(table)
+      && db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get()) {
+      return true;
+    }
+  }
+  return [
+    "observation-mapping.json",
+    "site-mapping.json",
+    "dm-reply-mapping.json",
+    "comment-reply-mapping.json",
+    "model-key.dpapi",
+    "client-settings.json",
+  ].some((file) => existsSync(join(root, file)));
+}
+
 export async function bootstrapModelProviders(automation: AutomationStore, root: string, transport: typeof fetch,
   updated: () => void): Promise<{ controller: ModelProviderController | null; reason: string | null }> {
   const unavailable = (error: unknown) => {
@@ -128,7 +169,9 @@ export async function bootstrapModelProviders(automation: AutomationStore, root:
   const modelMigrationFailure = await migrateModelProviders(automation.store, root)
     .then(() => null, error => ({ error }));
   await migrateToSchema4(automation.store, join(root, "backups", `schema4-${randomUUID()}.sqlite`));
-  new AccountStore(automation.store.db, automation.now).ensureLegacyPrimaryAccount(root);
+  if (shouldEnsureLegacyPrimaryAccount(automation.store.db, root)) {
+    new AccountStore(automation.store.db, automation.now).ensureLegacyPrimaryAccount(root);
+  }
   if (modelMigrationFailure) return unavailable(modelMigrationFailure.error);
   try {
     const models = new ModelProviderStore(automation.store.db, automation.now);

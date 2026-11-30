@@ -1,7 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import {
-  accountSummarySchema, DEFAULT_ACCOUNT_ID, DOUYIN_PLATFORM_ID, MOCK_PLATFORM_ID,
-  type AccountId, type AccountSummary, type AccountsCommand,
+  accountSummarySchema, ADDABLE_WEB_PLATFORM_IDS, BILIBILI_PLATFORM_ID, DEFAULT_ACCOUNT_ID, DOUYIN_PLATFORM_ID,
+  isOfficialApiPlatform, isSecondaryWebBrowserAccount, isWebBrowserPlatform, MOCK_PLATFORM_ID, officialChannelPublicConfigSchema,
+  WECHAT_KF_PLATFORM_ID, WECOM_AIBOT_PLATFORM_ID, XIAOHONGSHU_PLATFORM_ID,
+  type AccountId, type AccountSummary, type AccountsCommand, type AddableWebPlatformId, type ChannelCredentialStorage,
+  type ConfigureOfficialChannelCommand, type OfficialApiPlatformId, type OfficialChannelCredentialMode,
+  type OfficialChannelPublicConfig, type WebBrowserPlatformId,
 } from "../../src/contracts/account.js";
 import { isMutatingClientCommand, requiredScopeForCommand, type ProtocolScope } from "../../src/contracts/protocol-v2.js";
 import type { BrowserStatus } from "../../src/contracts/browser-resources.js";
@@ -23,13 +27,33 @@ import type { CommentThreadPage, ReplyStatus, TimelineItem } from '../../src/con
 import type {LocalAssistantState} from '../../src/contracts/local-assistant.js';
 import type {SecurityRuntime} from '../../src/contracts/diagnostics.js';
 import {extractErrorCode} from './error-messages.js';
+
+const accountContextListeners = new Set<() => void>();
+
+export function onAccountContextChanged(listener: () => void): () => void {
+  accountContextListeners.add(listener);
+  return () => {
+    accountContextListeners.delete(listener);
+  };
+}
+
+function notifyAccountContextChanged(): void {
+  for (const listener of accountContextListeners) listener();
+}
 import {
   MODEL_PAGE_LIMIT, modelCatalogPageSchema, publicModelStateSchema,
   type ModelPresetId, type ModelProtocol, type PublicModelConnection, type PublicModelState,
 } from '../../src/contracts/model-providers.js';
 export type { ReplyStatus, TimelineItem };
-export type { AccountSummary, AccountsCommand, ProtocolScope };
-export { DOUYIN_PLATFORM_ID, MOCK_PLATFORM_ID };
+export type {
+  AccountSummary, AccountsCommand, AddableWebPlatformId, ChannelCredentialStorage, ConfigureOfficialChannelCommand,
+  OfficialApiPlatformId, OfficialChannelCredentialMode, OfficialChannelPublicConfig, ProtocolScope,
+  WebBrowserPlatformId,
+};
+export {
+  ADDABLE_WEB_PLATFORM_IDS, BILIBILI_PLATFORM_ID, DOUYIN_PLATFORM_ID, MOCK_PLATFORM_ID, WECHAT_KF_PLATFORM_ID,
+  WECOM_AIBOT_PLATFORM_ID, XIAOHONGSHU_PLATFORM_ID, isOfficialApiPlatform, isSecondaryWebBrowserAccount, isWebBrowserPlatform,
+};
 
 export type { SendParams, AiSettings, BrowserDraftChoice };
 export interface Status extends ModelProviderStatusFields {
@@ -83,6 +107,9 @@ export interface Inbox {
     unread?:boolean;
     channel: string;
     author: string | null;
+    actorId?: string | null;
+    targetKey?: string | null;
+    avatarKey?: string | null;
     preview: string;
     previewDirection?:'INCOMING'|'OUTGOING';
     displayText?: string;
@@ -101,6 +128,8 @@ export interface Inbox {
 }
 export interface Thread {
   groupKey?:string;
+  targetKey?:string|null;
+  avatarKey?:string|null;
   timeline?:{items:TimelineItem[];pageSize:number;hasMore:boolean;before:string|null;projectionRevision?:string};
   replyStatus: ReplyStatus;
   conversationReplyStatus?: ReplyStatus;
@@ -223,6 +252,12 @@ type DesktopCommand = ClientCommand
   | { command: "connect"; runtime: string; initialize: boolean; consent: true }
   | { command: "disconnect" };
 
+export interface ActiveWorkbenchAccount {
+  accountRef: AccountId;
+  displayLabel: string;
+  platform: string;
+}
+
 interface AccountRouting {
   session: string;
   accountRef: AccountId;
@@ -230,14 +265,37 @@ interface AccountRouting {
   loading: Promise<AccountSummary[]> | null;
 }
 let accountRouting: AccountRouting | null = null;
+let activeWorkbenchAccount: ActiveWorkbenchAccount | null = null;
+
+export function getActiveWorkbenchAccount(): ActiveWorkbenchAccount | null {
+  return activeWorkbenchAccount;
+}
+
+export function setActiveWorkbenchAccount(next: ActiveWorkbenchAccount | null): void {
+  const previousRef = activeWorkbenchAccount?.accountRef ?? null;
+  activeWorkbenchAccount = next && next.accountRef !== DEFAULT_ACCOUNT_ID ? next : null;
+  if (!activeWorkbenchAccount && accountRouting) {
+    accountRouting.accountRef = DEFAULT_ACCOUNT_ID;
+  }
+  const nextRef = activeWorkbenchAccount?.accountRef ?? null;
+  if (previousRef !== nextRef) {
+    notifyAccountContextChanged();
+  }
+}
 
 function observeRoutingStatus(status: Status): void {
   if (!(status?.schema >= 4)) {
     accountRouting = null;
+    activeWorkbenchAccount = null;
     return;
   }
   const session = runtimeSession(status);
-  const accountRef = status.account?.id ?? DEFAULT_ACCOUNT_ID;
+  // Default primary routing must never be overwritten by a secondary account Status snapshot
+  // (for example when AccountPlatformPanel passes stale React status during switch-back).
+  const isPrimaryStatus = !status.account?.id || status.account.id === DEFAULT_ACCOUNT_ID;
+  const accountRef = !activeWorkbenchAccount && isPrimaryStatus
+    ? (status.account?.id ?? DEFAULT_ACCOUNT_ID)
+    : (accountRouting?.accountRef ?? DEFAULT_ACCOUNT_ID);
   if (accountRouting?.session === session) accountRouting.accountRef = accountRef;
   else accountRouting = { session, accountRef, active: null, loading: null };
 }
@@ -253,11 +311,47 @@ function writeV2<T>(routing: AccountRouting, body: ClientCommand, kind: Protocol
 export async function request<T>(body: DesktopCommand): Promise<T> {
   if (body.command === 'emergencyStop') return invoke<T>("client_request", { body });
   const routing = accountRouting;
-  if (body.command === 'connect' || body.command === 'disconnect' || body.command === 'getStatus') {
+  if (body.command === 'connect' || body.command === 'disconnect') {
     try {
       const result = await invoke<T>("client_request", { body });
-      if (body.command === 'disconnect') accountRouting = null;
-      else if (body.command === 'connect' || accountRouting === routing) observeRoutingStatus(result as Status);
+      if (body.command === 'disconnect') {
+        accountRouting = null;
+        activeWorkbenchAccount = null;
+        notifyAccountContextChanged();
+      } else {
+        activeWorkbenchAccount = null;
+        notifyAccountContextChanged();
+        observeRoutingStatus(result as Status);
+      }
+      return result;
+    } catch (error) {
+      if (accountRouting === routing && extractErrorCode(error) === 'CONNECT_RUNTIME_FIRST') {
+        accountRouting = null;
+        activeWorkbenchAccount = null;
+        notifyAccountContextChanged();
+      }
+      throw error;
+    }
+  }
+
+  // When the operator has switched the workbench to a secondary official account,
+  // route all account-scoped reads and writes explicitly over Protocol V2.
+  if (activeWorkbenchAccount && activeWorkbenchAccount.accountRef !== DEFAULT_ACCOUNT_ID) {
+    const scopeKind = requiredScopeForCommand(body);
+    if (scopeKind === 'ACCOUNT') {
+      const targetRef = 'accountRef' in body ? body.accountRef : activeWorkbenchAccount.accountRef;
+      const mutating = isMutatingClientCommand(body);
+      const commandId = mutating
+        ? (('commandId' in body ? body.commandId : undefined) ?? crypto.randomUUID())
+        : undefined;
+      return requestV2<T>({ kind: 'ACCOUNT', accountRef: targetRef }, body, commandId);
+    }
+  }
+
+  if (body.command === 'getStatus') {
+    try {
+      const result = await invoke<T>("client_request", { body });
+      if (accountRouting === routing) observeRoutingStatus(result as Status);
       return result;
     } catch (error) {
       if (accountRouting === routing && extractErrorCode(error) === 'CONNECT_RUNTIME_FIRST') accountRouting = null;
@@ -291,8 +385,25 @@ export function requestV2<T>(
   return invoke<T>("client_request_v2", { scope, body, ...(commandId ? { commandId } : {}) });
 }
 
+export function requestForAccount<T>(
+  accountRef: AccountId,
+  body: ClientCommand,
+  commandId?: string,
+): Promise<T> {
+  const mutating = isMutatingClientCommand(body);
+  const effectiveCommandId = mutating ? (commandId ?? crypto.randomUUID()) : undefined;
+  if (accountRef !== DEFAULT_ACCOUNT_ID || accountRouting !== null) {
+    return requestV2<T>({ kind: 'ACCOUNT', accountRef }, body, effectiveCommandId);
+  }
+  return invoke<T>("client_request", { body });
+}
+
 export const platformNames: Record<string, string> = {
   [DOUYIN_PLATFORM_ID]: '抖音',
+  [XIAOHONGSHU_PLATFORM_ID]: '小红书',
+  [BILIBILI_PLATFORM_ID]: 'B 站',
+  [WECOM_AIBOT_PLATFORM_ID]: '企业微信智能机器人',
+  [WECHAT_KF_PLATFORM_ID]: '微信客服',
   [MOCK_PLATFORM_ID]: '合成验证平台 (Mock)',
 };
 
@@ -336,7 +447,7 @@ async function changeAccount(scope: ProtocolScope, body: Extract<AccountsCommand
     const account = await requestV2<AccountSummary>(scope, body, body.commandId);
     if (routing) {
       routing.loading = null; // A list started before the write can describe the old account set.
-      if (body.action === 'disconnectAccount') routing.active?.delete(account.accountRef);
+      if (body.action === 'disconnectAccount' || body.action === 'deleteAccount') routing.active?.delete(account.accountRef);
       else if (account.status === 'ACTIVE') routing.active?.add(account.accountRef);
     }
     return account;
@@ -356,13 +467,118 @@ export function registerMockAccountV2({ commandId, displayLabel }: MockRegistrat
   });
 }
 
+export interface OfficialAccountRegistration {
+  commandId: string;
+  platform: OfficialApiPlatformId;
+  ownId: string;
+  displayLabel: string;
+}
+
+export function registerOfficialAccountV2({
+  commandId, platform, ownId, displayLabel,
+}: OfficialAccountRegistration): Promise<AccountSummary> {
+  return changeAccount({ kind: 'GLOBAL' }, {
+    command: 'accounts',
+    action: 'registerAccount',
+    commandId,
+    accountId: mockRegistrationAccountRef(commandId),
+    platform,
+    connector: platform,
+    ownId,
+    displayLabel,
+  });
+}
+
+export interface WebAccountRegistration {
+  commandId: string;
+  platform: AddableWebPlatformId;
+  displayLabel: string;
+  ownId?: string;
+}
+
+export function registerWebAccountV2({
+  commandId, platform, displayLabel, ownId,
+}: WebAccountRegistration): Promise<AccountSummary> {
+  const accountId = mockRegistrationAccountRef(commandId);
+  const trimmedOwnId = ownId?.trim();
+  return changeAccount({ kind: 'GLOBAL' }, {
+    command: 'accounts',
+    action: 'registerAccount',
+    commandId,
+    accountId,
+    platform,
+    connector: platform,
+    displayLabel,
+    ...(trimmedOwnId ? { ownId: trimmedOwnId } : {}),
+    profileRef: `profiles/${accountId}`,
+  });
+}
+
+export function getOfficialChannelConfigV2(accountRef: AccountSummary['accountRef']): Promise<OfficialChannelPublicConfig> {
+  return requestV2<unknown>(
+    { kind: 'ACCOUNT', accountRef },
+    { command: 'accounts', action: 'getOfficialChannelConfig', accountRef },
+  ).then(value => officialChannelPublicConfigSchema.parse(value));
+}
+
+export function configureOfficialChannelV2(
+  payload: ConfigureOfficialChannelCommand,
+): Promise<OfficialChannelPublicConfig> {
+  return requestV2<unknown>(
+    { kind: 'ACCOUNT', accountRef: payload.accountRef },
+    payload,
+    payload.commandId,
+  ).then(value => officialChannelPublicConfigSchema.parse(value));
+}
+
+export function connectOfficialChannelV2(accountRef: AccountSummary['accountRef']): Promise<OfficialChannelPublicConfig> {
+  const commandId = crypto.randomUUID();
+  return requestV2<unknown>(
+    { kind: 'ACCOUNT', accountRef },
+    { command: 'accounts', action: 'connectOfficialChannel', commandId, accountRef },
+    commandId,
+  ).then(value => officialChannelPublicConfigSchema.parse(value));
+}
+
+export function disconnectOfficialChannelV2(accountRef: AccountSummary['accountRef']): Promise<OfficialChannelPublicConfig> {
+  const commandId = crypto.randomUUID();
+  return requestV2<unknown>(
+    { kind: 'ACCOUNT', accountRef },
+    { command: 'accounts', action: 'disconnectOfficialChannel', commandId, accountRef },
+    commandId,
+  ).then(value => officialChannelPublicConfigSchema.parse(value));
+}
+
+export function observeOfficialAccountV2(accountRef: AccountSummary['accountRef']): Promise<unknown> {
+  const commandId = crypto.randomUUID();
+  return requestV2<unknown>(
+    { kind: 'ACCOUNT', accountRef },
+    { command: 'observe', source: 'dm' },
+    commandId,
+  );
+}
+
 export function disconnectAccountV2(accountRef: AccountSummary['accountRef']): Promise<AccountSummary> {
   return changeAccount({ kind: 'ACCOUNT', accountRef }, {
     command: 'accounts', action: 'disconnectAccount', commandId: crypto.randomUUID(), accountRef, confirmed: true,
   });
 }
 
-export function desktopInfo(): Promise<{ runtime: string; version: string; rememberedRuntime?: string|null; features?:{replyKnowledge?:boolean} }> {
+export function reactivateAccountV2(accountRef: AccountSummary['accountRef']): Promise<AccountSummary> {
+  return changeAccount({ kind: 'ACCOUNT', accountRef }, {
+    command: 'accounts', action: 'reactivateAccount', commandId: crypto.randomUUID(), accountRef, confirmed: true,
+  });
+}
+
+export type AccountDeleteResult = AccountSummary & { cleanupPending?: boolean };
+
+export function deleteAccountV2(accountRef: AccountSummary['accountRef']): Promise<AccountDeleteResult> {
+  return changeAccount({ kind: 'ACCOUNT', accountRef }, {
+    command: 'accounts', action: 'deleteAccount', commandId: crypto.randomUUID(), accountRef, confirmed: true,
+  }) as Promise<AccountDeleteResult>;
+}
+
+export function desktopInfo(): Promise<{ runtime: string; version: string; rememberedRuntime?: string|null; authEnforced?: boolean; features?:{replyKnowledge?:boolean} }> {
   return invoke("desktop_info");
 }
 export async function restoreDesktop() {

@@ -1,6 +1,7 @@
 import { MODEL_PRESET_IDS } from '../contracts/model-providers.js';
 import type Database from 'better-sqlite3';
 import type {DiagnosticsSnapshot, DiagnosticBlocker, ModelUsageSummary, ModelUsageGroup} from '../contracts/diagnostics.js';
+import {getFleetBrowserResources} from '../observability/fleet-browser-resources.js';
 import {inspectModelProviderSchema} from '../storage/model-provider-store.js';
 export type {DiagnosticsSnapshot, DiagnosticBlocker, ModelUsageSummary, ModelUsageGroup} from '../contracts/diagnostics.js';
 
@@ -87,7 +88,7 @@ function blockers(db:Database.Database):DiagnosticBlocker[] {
 /** Read-only cumulative diagnostics. No private message, target identifier, inferred date or price is returned. */
 export function readDiagnostics(store:Store):DiagnosticsSnapshot {
   const db=store.db;
-  return db.transaction(():DiagnosticsSnapshot=>{
+  const snapshot=db.transaction(():DiagnosticsSnapshot=>{
     const channels=exists(db,'collection_progress')?(db.prepare(`SELECT source,next_at,last_success,last_error,failures,elapsed_ms
       FROM collection_progress ORDER BY source`).all() as {source:string;next_at:number;last_success:number|null;last_error:unknown;failures:number;elapsed_ms:number|null}[])
       .map(row=>({source:['dm','works'].includes(row.source)?row.source:'UNKNOWN',nextAt:row.next_at,lastSuccess:row.last_success,
@@ -106,4 +107,6 @@ export function readDiagnostics(store:Store):DiagnosticsSnapshot {
     return {version:1,timeRangeSupported:false,...modelUsage(db,routed),blockers:warnings.slice(0,10),
       collection:{channels,works,conversations}};
   })();
+  const fleet=getFleetBrowserResources(db);
+  return fleet?{...snapshot,fleetBrowserResources:fleet.snapshot()}:snapshot;
 }

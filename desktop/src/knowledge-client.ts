@@ -1,7 +1,31 @@
-import type {KnowledgeInput,KnowledgeOverview} from '../../src/contracts/knowledge.js';
+import type {
+  KnowledgeInput,
+  KnowledgeOverview,
+  OnnxEmbeddingStatus,
+  RetrievalDebugResult,
+} from '../../src/contracts/knowledge.js';
 import type {Channel} from '../../src/contracts/events.js';
 import {request,desktopInfo} from './api.js';
 import {explainSafe} from './error-messages.js';
+
+export type {OnnxEmbeddingStatus,RetrievalDebugResult};
+
+export type FaqSuggestionStatus = 'PENDING' | 'ADOPTED' | 'DISMISSED';
+
+export interface FaqSuggestion {
+  id: string;
+  accountId: string;
+  clusterDigest: string;
+  channels: Channel[];
+  question: string;
+  variants: string[];
+  suggestedAnswer: string;
+  sampleCount: number;
+  sourceEventIds: string[];
+  status: FaqSuggestionStatus;
+  createdAt: number;
+  updatedAt: number;
+}
 
 export interface ChatImportMapping {
   speakerColumn:string;
@@ -27,12 +51,18 @@ export type KnowledgeAction=
   | {action:'analyze';sampleIds:string[];taskId?:string;confirmed:true}
   | {action:'tryReply';channel:Channel;message:string;sourceIds:string[];personaVersionId:string|null;
       comparePersonaVersionId?:string|null;confirmed:true}
+  | {action:'debugRetrieval';channel:Channel;query:string;sourceIds?:string[];minScore?:number}
+  | {action:'embeddingStatus'}
   | {action:'importStart';name:string;bytes:number;kind:'KNOWLEDGE'|'CHAT'}
   | {action:'importChunk';id:string;index:number;data:string}
   | {action:'importFinish';id:string}
   | {action:'importPreviewMapping';id:string;mapping:ChatImportMapping}
   | {action:'importCommit';id:string;mapping?:ChatImportMapping}
-  | {action:'importCancel';id:string};
+  | {action:'importCancel';id:string}
+  | {action:'listFaqSuggestions';status?:FaqSuggestionStatus}
+  | {action:'generateFaqSuggestions';minClusterSize?:number}
+  | {action:'adoptFaqSuggestion';suggestionId:string;title?:string;topic?:string;text?:string;aliases?:string[];channels?:Channel[];activate?:boolean}
+  | {action:'dismissFaqSuggestion';suggestionId:string};
 
 export async function knowledgeRequest<T>(body:KnowledgeAction):Promise<T> {
   if(body.action==='overview'&&(await desktopInfo()).features?.replyKnowledge!==true)

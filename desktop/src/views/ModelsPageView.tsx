@@ -9,8 +9,12 @@ import {
   ShieldCheckIcon,
 } from 'lucide-react';
 import type { PublicModelState } from '../../../src/contracts/model-providers.js';
+import { AiRuntimeFeaturesPanel } from '@/AiRuntimeFeaturesPanel';
 import { ModelProviderSettings } from '@/ModelProviderSettings';
+import { ModelSlotPanel } from '@/ModelSlotPanel';
+import { ModelLatencyChart } from '@/components/RichVisuals';
 import { PageHeader } from '@/components/PageHeader';
+import { Card } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { modelPresetNames, type Status } from '@/api';
 
@@ -163,6 +167,72 @@ export function ModelsPageView({
         </div>
       </div>
 
+      {/* Row 1.5: Connection Latency Benchmark & Routing Matrix */}
+      {status.modelProvidersSupported &&
+        status.modelProvidersAvailable === true &&
+        providerState && (
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            <Card className="p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-foreground">
+                  已配置连接测速延迟对比
+                </span>
+                <Badge variant="outline" size="sm">
+                  按最近一次测速结果
+                </Badge>
+              </div>
+              <ModelLatencyChart
+                items={connections.map(conn => {
+                  const appliedRes = conn.applied?.testResult ?? null;
+                  const draftRes = conn.draft?.testResult ?? null;
+                  const draftNewer =
+                    Boolean(draftRes) &&
+                    (!conn.applied || conn.draft.routeRevision > conn.applied.routeRevision);
+                  const testRes = draftNewer ? draftRes : appliedRes ?? draftRes;
+                  const isDraftOnly = Boolean(testRes && testRes === draftRes && draftNewer);
+                  const tested =
+                    testRes?.status === 'SUCCEEDED' && typeof testRes.elapsedMs === 'number';
+                  return {
+                    id: conn.id,
+                    name: isDraftOnly ? `${conn.name}（草稿）` : conn.name,
+                    ms: tested ? testRes.elapsedMs ?? 0 : 0,
+                    active: selection?.connectionId === conn.id,
+                    tested,
+                  };
+                })}
+              />
+            </Card>
+            <Card className="p-4 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-foreground">
+                  场景协同路由分工概览
+                </span>
+                <Badge variant="secondary" size="sm">
+                  失败不自动重试
+                </Badge>
+              </div>
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <div className="rounded-lg border border-border/75 bg-background px-3 py-2">
+                  <div className="font-semibold text-foreground">主对话（必填）</div>
+                  <div className="mt-0.5 text-[11px] text-muted-foreground">日常回复拟稿、人格分析与沙盒试聊</div>
+                </div>
+                <div className="rounded-lg border border-border/75 bg-background px-3 py-2">
+                  <div className="font-semibold text-foreground">客户看图（可选）</div>
+                  <div className="mt-0.5 text-[11px] text-muted-foreground">仅在账号开启识图开关时处理来信图片</div>
+                </div>
+                <div className="rounded-lg border border-border/75 bg-background px-3 py-2">
+                  <div className="font-semibold text-foreground">轻量归纳（可选）</div>
+                  <div className="mt-0.5 text-[11px] text-muted-foreground">FAQ 候选项提炼、检索词扩写与摘要</div>
+                </div>
+                <div className="rounded-lg border border-border/75 bg-background px-3 py-2">
+                  <div className="font-semibold text-foreground">本机向量（可选）</div>
+                  <div className="mt-0.5 text-[11px] text-muted-foreground">语义召回重排，未就绪时自动降级词级检索</div>
+                </div>
+              </div>
+            </Card>
+          </div>
+        )}
+
       {/* Row 2: Full Interactive Model Provider Settings */}
       <ModelProviderSettings
         status={status}
@@ -170,7 +240,23 @@ export function ModelsPageView({
         onDirectoryStateChange={handleDirectoryStateChange}
       />
 
-      {/* Row 3: Static Safety Guardrail Summary */}
+      {/* Row 3: Progressive 4-Slot Routing & Per-Account AI Runtime Features */}
+      <ModelSlotPanel
+        state={providerState}
+        available={Boolean(
+          status.modelProvidersSupported &&
+            status.modelProvidersAvailable === true &&
+            status.modelProviders,
+        )}
+        refreshing={loadingMoreConnections || hasMoreConnections}
+      />
+      <AiRuntimeFeaturesPanel
+        key={status.account?.id ?? 'default'}
+        accountId={status.account?.id ?? null}
+        accountLabel={status.account?.identity ?? null}
+      />
+
+      {/* Row 4: Static Safety Guardrail Summary */}
       <div className="grid grid-cols-1 gap-3.5 md:grid-cols-3">
         <div className="flex items-start gap-3 rounded-xl border border-border/75 bg-muted/30 p-3.5">
           <ShieldCheckIcon className="mt-0.5 size-4 shrink-0 text-primary" />
@@ -184,9 +270,9 @@ export function ModelsPageView({
         <div className="flex items-start gap-3 rounded-xl border border-border/75 bg-muted/30 p-3.5">
           <LockIcon className="mt-0.5 size-4 shrink-0 text-primary" />
           <div className="space-y-0.5 text-xs">
-            <div className="font-semibold text-foreground">单一全局生效模型</div>
+            <div className="font-semibold text-foreground">主对话优先与按需分流</div>
             <p className="text-muted-foreground">
-              人工 AI 建议、自动回复、知识库人格学习与试聊统一使用当前已应用的全局模型。
+              人工建议、自动回复与试聊默认使用主对话模型；看图、后台辅助与云端向量槽位可按需单独绑定或自动降级。
             </p>
           </div>
         </div>
@@ -195,7 +281,7 @@ export function ModelsPageView({
           <div className="space-y-0.5 text-xs">
             <div className="font-semibold text-foreground">媒体与登录态隔离</div>
             <p className="text-muted-foreground">
-              模型仅接收必要文字上下文，不接触浏览器登录态，也不会接收买家图片或头像。
+              多模态看图按账号默认关闭，仅在显式开启后才允许将客户发来的截图或图片送入视觉模型；浏览器登录态、真实缓存头像与固定说明始终隔离。
             </p>
           </div>
         </div>

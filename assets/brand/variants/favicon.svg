@@ -1,8 +1,64 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256"><title>inbora logo</title><g transform="translate(-17.66 -17.66) scale(1.138)">
-  <title id="title">inbora logo symbol small-size cut</title>
-  <g id="symbol" fill="#171717">
-    <path d="M64 20 H74 A8 8 0 0 1 82 28 V52 A8 8 0 0 1 74 60 H70 A10 10 0 0 0 60 70 V186 A10 10 0 0 0 70 196 H186 A10 10 0 0 0 196 186 V70 A10 10 0 0 0 186 60 H182 A8 8 0 0 1 174 52 V28 A8 8 0 0 1 182 20 H192 A44 44 0 0 1 236 64 V192 A44 44 0 0 1 192 236 H64 A44 44 0 0 1 20 192 V64 A44 44 0 0 1 64 20 Z"/>
-    <rect x="108" y="20" width="40" height="40" rx="10"/>
-    <rect x="108" y="86" width="40" height="84" rx="10"/>
-  </g>
-</g></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">inbora Inbox Aura application icon</title>
+  <defs>
+    <linearGradient id="inbora-app-bg" x1="28" y1="16" x2="228" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1A8273"/>
+      <stop offset="55%" stop-color="#0F5C52"/>
+      <stop offset="100%" stop-color="#083D36"/>
+    </linearGradient>
+    <radialGradient id="inbora-app-glow" cx="68" cy="52" r="158" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8AF4E2" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#8AF4E2" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="inbora-app-rim" x1="128" y1="0" x2="128" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.18"/>
+    </linearGradient>
+    <linearGradient id="inbora-app-backcard" x1="128" y1="50" x2="128" y2="152" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#84EFE0"/>
+      <stop offset="100%" stop-color="#35A694"/>
+    </linearGradient>
+    <linearGradient id="inbora-app-midcard" x1="128" y1="72" x2="128" y2="184" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F2FBF8"/>
+      <stop offset="100%" stop-color="#C8E3DC"/>
+    </linearGradient>
+    <linearGradient id="inbora-app-tray" x1="128" y1="116" x2="128" y2="218" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="65%" stop-color="#F8F3EA"/>
+      <stop offset="100%" stop-color="#E5DCCB"/>
+    </linearGradient>
+    <radialGradient id="inbora-app-aura" cx="128" cy="96" r="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFD479" stop-opacity="0.40"/>
+      <stop offset="100%" stop-color="#FFD479" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="inbora-app-star" x1="104" y1="50" x2="152" y2="138" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFECA8"/>
+      <stop offset="48%" stop-color="#F5A63B"/>
+      <stop offset="100%" stop-color="#D47A18"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="256" height="256" rx="56" fill="url(#inbora-app-bg)"/>
+  <rect width="256" height="256" rx="56" fill="url(#inbora-app-glow)"/>
+  <rect x="1.5" y="1.5" width="253" height="253" rx="54.5" fill="none" stroke="url(#inbora-app-rim)" stroke-width="2"/>
+
+  <rect x="68" y="50" width="120" height="106" rx="20" fill="url(#inbora-app-backcard)"/>
+  <rect x="68.75" y="50.75" width="118.5" height="104.5" rx="19.25" fill="none" stroke="#D2FFF8" stroke-opacity="0.48" stroke-width="1.5"/>
+
+  <rect x="48" y="76" width="160" height="114" rx="22" fill="#062B26" fill-opacity="0.22"/>
+  <rect x="48" y="72" width="160" height="116" rx="22" fill="url(#inbora-app-midcard)"/>
+  <rect x="48.75" y="72.75" width="158.5" height="114.5" rx="21.25" fill="none" stroke="#FFFFFF" stroke-opacity="0.72" stroke-width="1.5"/>
+  <rect x="64" y="90" width="34" height="7" rx="3.5" fill="#9BC2B9"/>
+  <rect x="64" y="103" width="22" height="7" rx="3.5" fill="#B5D4CD"/>
+
+  <path fill="#052621" fill-opacity="0.34" d="M34 140 A18 18 0 0 1 52 122 H80 C100 122 100 174 128 174 C156 174 156 122 176 122 H204 A18 18 0 0 1 222 140 V184 A40 40 0 0 1 182 224 H74 A40 40 0 0 1 34 184 Z"/>
+  <path fill="url(#inbora-app-tray)" d="M34 134 A18 18 0 0 1 52 116 H80 C100 116 100 168 128 168 C156 168 156 116 176 116 H204 A18 18 0 0 1 222 134 V178 A40 40 0 0 1 182 218 H74 A40 40 0 0 1 34 178 Z"/>
+  <path fill="none" stroke="#FFFFFF" stroke-opacity="0.92" stroke-width="2" d="M35 134 A17 17 0 0 1 52 117 H80 C99 117 99 169 128 169 C157 169 157 117 176 117 H204 A17 17 0 0 1 221 134"/>
+
+  <circle cx="128" cy="96" r="54" fill="url(#inbora-app-aura)"/>
+  <path fill="#083831" fill-opacity="0.18" d="M126 57 Q128 52 130 57 C133 84 144 95 171 98 Q176 100 171 102 C144 105 133 116 130 143 Q128 148 126 143 C123 116 112 105 85 102 Q80 100 85 98 C112 95 123 84 126 57 Z"/>
+  <path fill="url(#inbora-app-star)" d="M126 51 Q128 46 130 51 C133 78 144 89 171 92 Q176 94 171 96 C144 99 133 110 130 137 Q128 142 126 137 C123 110 112 99 85 96 Q80 94 85 92 C112 89 123 78 126 51 Z"/>
+
+  <path fill="#FFE6A3" d="M201 34 Q202.5 31 204 34 C205.2 41.5 207.5 43.8 215 45 Q218 46.5 215 48 C207.5 49.2 205.2 51.5 204 59 Q202.5 62 201 59 C199.8 51.5 197.5 49.2 190 48 Q187 46.5 190 45 C197.5 43.8 199.8 41.5 201 34 Z"/>
+</svg>

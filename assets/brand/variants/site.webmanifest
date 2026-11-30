@@ -1,5 +1,9 @@
 {
-  "name": "inbora logo",
+  "name": "inbora",
+  "short_name": "inbora",
+  "theme_color": "#0f5c52",
+  "background_color": "#fcfbf8",
+  "display": "standalone",
   "icons": [
     {
       "src": "/icon-192.png",
@@ -17,8 +21,5 @@
       "type": "image/png",
       "purpose": "maskable"
     }
-  ],
-  "theme_color": "#171717",
-  "background_color": "#171717",
-  "display": "standalone"
+  ]
 }

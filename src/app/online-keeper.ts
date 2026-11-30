@@ -12,6 +12,7 @@ export interface OnlineKeeperHost {
   browser: PlatformConnector;
   getAutomation(): AutomationStore | null;
   isClosing(): boolean;
+  isHibernating?(): boolean;
   onStopForGlobalFailure(code: string): void;
   onResumeAfterLogin(): void;
   onOwnerReady(): void;
@@ -67,6 +68,7 @@ export class OnlineKeeper {
     if (
       !this.enabled ||
       this.host.isClosing() ||
+      this.host.isHibernating?.() ||
       this.task ||
       !automation ||
       automation.state().emergencyStopped ||

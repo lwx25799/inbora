@@ -1,5 +1,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
+import { DOUYIN_PLATFORM_ID, isOfficialApiPlatform, isWebBrowserPlatform } from '../contracts/account.js';
+import { authCommandSchema } from '../contracts/auth.js';
 import { Blocked, DEFAULT_ACCOUNT_ID, MOCK_PLATFORM_ID, digest, requireSafe } from '../core/contracts.js';
 import { commandSchema } from '../contracts/client.js';
 import { MAX_NATIVE_BRIDGE_BYTES } from '../contracts/native-bridge.js';
@@ -26,6 +28,7 @@ const sidecarCommandSchema = z.union([
   z.object({ command: z.literal('connect'), runtime: z.string().min(1).max(1000), initialize: z.boolean(),
     consent: z.literal(true) }).strict(),
   z.object({ command: z.literal('disconnect') }).strict(),
+  authCommandSchema,
   commandSchema,
 ]);
 export type SidecarCommand = z.infer<typeof sidecarCommandSchema> | z.infer<typeof securityRecoveryStatusSchema>;
@@ -83,6 +86,7 @@ interface RoutingContext {
 
 export async function dispatchTrustedServiceCommand(service: Pick<ClientService, 'authority' | 'dispatch' | 'accounts'>,
   token: string, body: Exclude<SidecarCommand, { command: 'connect' | 'disconnect' }>, scope?: ProtocolScope): Promise<unknown> {
+  if (body.command === 'auth') throw new Blocked('UNKNOWN_COMMAND');
   if (body.command === 'emergencyStop') {
     // Expiry of the editing session must never put stop behind reconnect or session renewal.
     const stopToken = service.authority.issueSession(['READ', 'CONTROL']);
@@ -90,6 +94,13 @@ export async function dispatchTrustedServiceCommand(service: Pick<ClientService,
       await service.dispatch(stopToken, body);
       return { paused: true, emergencyStopped: true };
     } finally { service.authority.revoke(stopToken); }
+  }
+  if (body.command === 'getAnalytics' || body.command === 'getAvatarPreview') {
+    if (scope?.kind === 'ACCOUNT' && service.accounts && 'dispatchPureRead' in service.accounts) {
+      return service.accounts.dispatchPureRead(scope.accountRef, token, body);
+    }
+    service.authority.checkReadOnlyOperator(token, 'READ');
+    return service.dispatch(token, body, scope?.kind === 'ACCOUNT' ? scope.accountRef : undefined);
   }
   if (body.command === 'securityRecovery' && body.action === 'status') {
     requireSafe(scope?.kind === 'ACCOUNT', 'PROTOCOL_SCOPE_MISMATCH');
@@ -102,7 +113,7 @@ export async function dispatchTrustedServiceCommand(service: Pick<ClientService,
 }
 
 function isLifecycle(body: SidecarCommand): boolean {
-  return body.command === 'connect' || body.command === 'disconnect';
+  return body.command === 'connect' || body.command === 'disconnect' || body.command === 'auth';
 }
 
 function parseV2Command(envelope: ProtocolV2RequestEnvelope) {
@@ -133,13 +144,51 @@ function parseV2Command(envelope: ProtocolV2RequestEnvelope) {
   return { body, commandId: requestIdSchema.safeParse(commandId).data };
 }
 
+function sanitizeBodyForDigest(body: SidecarCommand): unknown {
+  if (body.command === 'auth') {
+    if (body.action === 'register' || body.action === 'login') {
+      const { password: _password, ...rest } = body;
+      return { ...rest, passwordSupplied: true };
+    }
+    if (body.action === 'changePassword') {
+      const { currentPassword: _current, newPassword: _next, ...rest } = body;
+      return { ...rest, passwordsSupplied: true };
+    }
+    return body;
+  }
+  if (body.command === 'accounts' && body.action === 'configureOfficialChannel') {
+    if (body.platform === 'wecom-aibot') {
+      const { secret, ...rest } = body;
+      return { ...rest, secretSupplied: secret !== undefined };
+    }
+    const { appSecret, token, encodingAESKey, ...rest } = body;
+    return {
+      ...rest,
+      appSecretSupplied: appSecret !== undefined,
+      tokenSupplied: token !== undefined && token !== null,
+      aesKeySupplied: encodingAESKey !== undefined && encodingAESKey !== null,
+    };
+  }
+  return body;
+}
+
+function isV2OnlyAccountWrite(body: SidecarCommand): boolean {
+  return body.command === 'accounts' && (
+    body.action === 'configureOfficialChannel'
+    || body.action === 'connectOfficialChannel'
+    || body.action === 'disconnectOfficialChannel'
+    || body.action === 'reactivateAccount'
+    || body.action === 'deleteAccount'
+  );
+}
+
 function reserveCommand({ scope }: ProtocolV2RequestEnvelope, commandId: string | undefined,
   body: SidecarCommand, context: RoutingContext) {
   if (!commandId || body.command === 'emergencyStop' || !isMutatingClientCommand(body)) return;
   const storage = context.accounts?.storage;
   const accountRef = scope.kind === 'ACCOUNT' ? scope.accountRef : null;
   const action = 'action' in body ? body.action : null;
-  const requestDigest = digest([scope.kind, accountRef, body]);
+  const requestDigest = digest([scope.kind, accountRef, sanitizeBodyForDigest(body)]);
   const priorLifecycle = context.lifecycleCommandIds.get(commandId);
   if (priorLifecycle !== undefined) {
     requireSafe(priorLifecycle === requestDigest, 'COMMAND_ID_CONFLICT');
@@ -153,7 +202,12 @@ function reserveCommand({ scope }: ProtocolV2RequestEnvelope, commandId: string 
   }
   requireSafe(context.accounts, 'CONNECT_RUNTIME_FIRST');
   requireSafe(storage, 'SCHEMA4_REQUIRED');
-  if (body.command === 'accounts') {
+  if (body.command === 'accounts' && (
+    body.action === 'registerAccount'
+    || body.action === 'disconnectAccount'
+    || body.action === 'reactivateAccount'
+    || body.action === 'deleteAccount'
+  )) {
     // AccountStore owns these records and returns the original result on repeat requests.
     context.accounts.validateProtocolWrite(body);
     return;
@@ -202,20 +256,42 @@ export async function routeSidecarEnvelope(envelope: SidecarEnvelope, context: R
           const account = context.accounts.storage?.getAccount(scope.accountRef);
           requireSafe(account, 'ACCOUNT_NOT_FOUND');
           requireSafe(account.status === 'ACTIVE', account.status === 'DISCONNECTED' ? 'ACCOUNT_DISCONNECTED' : 'ACCOUNT_NOT_ACTIVE');
-          requireSafe(account.platform === MOCK_PLATFORM_ID && account.connector === MOCK_PLATFORM_ID,
-            'ACCOUNT_COMMAND_NOT_SUPPORTED');
+          const supportedSecondary =
+            (account.platform === MOCK_PLATFORM_ID && account.connector === MOCK_PLATFORM_ID) ||
+            (isOfficialApiPlatform(account.platform) && account.connector === account.platform) ||
+            (isWebBrowserPlatform(account.platform) && account.connector === account.platform) ||
+            (account.platform === DOUYIN_PLATFORM_ID && account.connector === DOUYIN_PLATFORM_ID);
+          requireSafe(supportedSecondary, 'ACCOUNT_COMMAND_NOT_SUPPORTED');
+        } else if (body.command !== 'accounts' && context.accounts?.storage && !context.accounts.storage.getAccount(DEFAULT_ACCOUNT_ID)) {
+          const db = context.accounts.storage.db;
+          const deleted = db.prepare("SELECT 1 FROM audit_events WHERE event_type='ACCOUNT_DELETED' AND entity_id=? LIMIT 1")
+            .get(DEFAULT_ACCOUNT_ID);
+          const otherExists = context.accounts.storage.listAccounts().length > 0;
+          if ((deleted || otherExists) && !['getStatus', 'getInbox', 'getDiagnostics', 'getAudit', 'getSendResult',
+            'getAnalytics', 'getAvatarPreview', 'replyKnowledge', 'replyPipeline', 'accountAiFeatures',
+            'mediaAssets', 'businessTools'].includes(body.command)) {
+            throw new Blocked('ACCOUNT_NOT_FOUND');
+          }
         }
       }
       finish = reserveCommand(envelope, 'commandId' in parsed ? parsed.commandId : undefined, body, context);
-    } else if (isMutatingClientCommand(body) && body.command !== 'emergencyStop' && !isLifecycle(body) && !('accountRef' in body)) {
-      requireSafe(!context.accounts?.hasMultipleActiveAccounts(), 'PROTOCOL_V2_ACCOUNT_SCOPE_REQUIRED');
+    } else {
+      requireSafe(!isV2OnlyAccountWrite(body), 'PROTOCOL_V2_ACCOUNT_SCOPE_REQUIRED');
+      if (isMutatingClientCommand(body) && body.command !== 'emergencyStop' && !isLifecycle(body) && !('accountRef' in body)) {
+        requireSafe(!context.accounts?.hasMultipleActiveAccounts(), 'PROTOCOL_V2_ACCOUNT_SCOPE_REQUIRED');
+      }
     }
     const result = await context.dispatch(body, protocol === PROTOCOL_V2 ? envelope.scope : undefined);
     finish?.('COMPLETED');
     return { protocol, requestId, ok: true, result: result ?? null };
   } catch (error) {
-    const code = error instanceof z.ZodError ? 'INVALID_COMMAND' : context.errorCode?.(error) ??
-      (error instanceof Blocked ? error.code : 'OPERATION_FAILED_PRIVATE_DIAGNOSTICS');
+    let code = context.errorCode?.(error) ?? (error instanceof Blocked ? error.code : 'OPERATION_FAILED_PRIVATE_DIAGNOSTICS');
+    if (error instanceof z.ZodError) {
+      const authIssue = envelope.body && typeof envelope.body === 'object' && 'command' in envelope.body && envelope.body.command === 'auth'
+        ? error.issues.find((issue) => /^[A-Z][A-Z0-9_]+$/u.test(issue.message))?.message
+        : undefined;
+      code = authIssue ?? 'INVALID_COMMAND';
+    }
     try { finish?.('FAILED', code); }
     catch { /* The pending record still prevents this command from running again. */ }
     return { protocol, requestId, ok: false, error: code };

@@ -6,7 +6,8 @@ import type {
 } from '../../src/contracts/model-providers.js';
 import { readModelConnections, reasons, request, runtimeSession, type Status } from './api';
 import { explainSafe } from './error-messages';
-import { ModelConnectionEditor } from './ModelConnectionEditor';
+import { ProviderGlyph } from './components/DataWidgets';
+import { ModelEditorSheet } from './components/ModelEditorSheet';
 import { ModelActionFeedback, ModelSelector, type ModelFeedback } from './ModelSelector';
 
 export type ChangeModelProviders = (
@@ -348,15 +349,18 @@ function AvailableProviders({
                   }`}
                 >
                   <div className="model-heading flex flex-wrap items-center justify-between gap-3">
-                    <div className="model-connection-name flex min-w-0 flex-col gap-0.5">
-                      <strong className="truncate text-[13.5px] font-semibold text-foreground">
-                        {item.name}
-                      </strong>
-                      {current && (
-                        <small className="text-[11.5px] text-primary">
-                          当前连接，切换后才可删除
-                        </small>
-                      )}
+                    <div className="model-connection-name flex min-w-0 items-center gap-2.5">
+                      <ProviderGlyph presetId={(item.applied ?? item.draft)?.presetId ?? 'custom'} />
+                      <div className="flex min-w-0 flex-col gap-0.5">
+                        <strong className="truncate text-[13.5px] font-semibold text-foreground">
+                          {item.name}
+                        </strong>
+                        {current && (
+                          <small className="text-[11.5px] text-primary">
+                            当前连接，切换后才可删除
+                          </small>
+                        )}
+                      </div>
                     </div>
                     <div className="model-actions flex shrink-0 items-center gap-2">
                       <button
@@ -427,12 +431,15 @@ function AvailableProviders({
         )}
 
         {editing && (editing.id === null || editorConnection) && (
-          <ModelConnectionEditor
-            key={editing.session}
+          <ModelEditorSheet
+            open={expanded}
+            onOpenChange={open => {
+              if (!open) closeEditor();
+            }}
+            sessionKey={String(editing.session)}
             connection={editorConnection}
             change={change}
             budgetExhausted={budgetExhausted}
-            hidden={!expanded}
             refreshing={refreshing}
             connectionWriting={Boolean(editorConnection && writingConnections[editorConnection.id])}
             selectionRevision={state.selection.selectionRevision}

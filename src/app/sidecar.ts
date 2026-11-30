@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { OwnerLock } from "../browser/owner-lock.js";
@@ -16,6 +17,7 @@ import { dispatchTrustedServiceCommand, MAX_V1_FRAME_BYTES, nativeResponsePrefix
   type SidecarCommand } from "./protocol-v2-router.js";
 import {AssistantFacade} from '../mcp/assistant-facade.js';
 import {startAssistantControl} from '../mcp/control-server.js';
+import { AuthService } from '../auth/auth-service.js';
 
 const secret = process.env.INBORA_PIPE_NONCE;
 const firstRunAt = Math.floor(Date.now() - process.uptime() * 1000);
@@ -33,8 +35,31 @@ let connecting = false,
 let connectionSettled: Promise<void> | undefined;
 let disconnectSettled: Promise<void> | undefined;
 const active = new Set<Promise<void>>();
+const businessActive = new Set<Promise<void>>();
 const lifecycleCommandIds = new Map<string, string>();
 let v2Events = false;
+const authEnforced = process.env.INBORA_DESKTOP_AUTH_ENFORCED === '1';
+let authServiceInstance: AuthService | undefined;
+let authQueue: Promise<unknown> = Promise.resolve();
+const requestTaskStorage = new AsyncLocalStorage<() => Promise<void>>();
+
+function getAuthService(): AuthService {
+  if (!authServiceInstance) {
+    authServiceInstance = new AuthService({
+      authEnforced,
+      hooks: {
+        connectRuntime: (runtime, initialize) =>
+          connect({ command: 'connect', runtime, initialize, consent: true }),
+        disconnectRuntime: async () => {
+          const callerTask = requestTaskStorage.getStore() ?? (() => Promise.resolve());
+          if (service) await disconnect(callerTask);
+        },
+        hasActiveRuntime: () => Boolean(service),
+      },
+    });
+  }
+  return authServiceInstance;
+}
 function output<T extends { protocol?: number; requestId?: string | null; kind?: string }>(value: T): void {
   let line = JSON.stringify(value);
   const limit = value.kind === 'native_bridge_request' ? MAX_NATIVE_BRIDGE_BYTES :
@@ -102,7 +127,10 @@ async function connect(c: Extract<SidecarCommand, { command: 'connect' }>): Prom
     requireSafe(!closing, 'CLIENT_CLOSING');
     assistant=new AssistantFacade(service);
     const facade=assistant;
-    control=await startAssistantControl({root,dispatch:(sessionId,tool,args)=>facade.dispatch(sessionId,tool,args)});
+    control=await startAssistantControl({root,dispatch:async (sessionId,tool,args)=>{
+      if (authEnforced) await getAuthService().ensureSessionActive({ deferDisconnect: true });
+      return facade.dispatch(sessionId,tool,args);
+    }});
     facade.instanceId=control.instanceId;
     service.setAssistantConnection(control.instanceId);
     requireSafe(!closing,'CLIENT_CLOSING');
@@ -175,7 +203,7 @@ async function disconnect(currentTask: () => Promise<void>): Promise<{ connected
   } finally {
     const self = currentTask();
     while (true) {
-      const others = [...active].filter((item) => item !== self);
+      const others = [...businessActive].filter((item) => item !== self);
       if (!others.length) break;
       await Promise.allSettled(others);
     }
@@ -219,6 +247,19 @@ async function close(): Promise<void> {
   }
 }
 async function dispatch(body: SidecarCommand, currentTask: () => Promise<void>, scope?: ProtocolScope): Promise<unknown> {
+  if (body.command === 'auth') {
+    requireSafe(!closing, 'CLIENT_CLOSING');
+    const run = authQueue.catch(() => {}).then(() => getAuthService().dispatch(body));
+    authQueue = run;
+    return run;
+  }
+  if (authEnforced && body.command !== 'emergencyStop') {
+    const auth = getAuthService();
+    await auth.ensureSessionActive();
+    if (body.command === 'connect') {
+      requireSafe(!body.initialize && runtimeRoot(body.runtime) === auth.activeWorkspaceDir(), 'AUTH_WORKSPACE_MISMATCH');
+    }
+  }
   if (body.command === 'connect') return connect(body);
   if (body.command === 'disconnect') return disconnect(currentTask);
   requireSafe(!closing && !disconnecting, 'CLIENT_CLOSING');
@@ -231,14 +272,24 @@ function receive(frame: ReturnType<typeof parseSidecarFrame>): void {
   if (frame.kind === 'response') { output(frame.response); return; }
   if (frame.envelope.protocol === 2) v2Events = true;
   let task!: Promise<void>;
-  task = (async () => {
+  const isAuthEnvelope = Boolean(
+    frame.envelope.body &&
+      typeof frame.envelope.body === 'object' &&
+      'command' in frame.envelope.body &&
+      frame.envelope.body.command === 'auth',
+  );
+  task = requestTaskStorage.run(() => task, async () => {
     output(await routeSidecarEnvelope(frame.envelope, {
       accounts: connecting || disconnecting ? undefined : service?.accounts,
       lifecycleCommandIds, dispatch: (body, scope) => dispatch(body, () => task, scope), errorCode: clientError,
     }));
-  })();
+  });
   active.add(task);
-  void task.finally(() => active.delete(task));
+  if (!isAuthEnvelope) businessActive.add(task);
+  void task.finally(() => {
+    active.delete(task);
+    businessActive.delete(task);
+  });
 }
 
 // Consume bytes before decoding. A discarded line gets one short error and never

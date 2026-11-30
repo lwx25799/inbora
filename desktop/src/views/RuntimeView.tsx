@@ -1,9 +1,10 @@
 import { useState, type Dispatch, type SetStateAction } from 'react';
 import type * as React from 'react';
-import { ShieldAlertIcon, ShieldCheckIcon } from 'lucide-react';
+import { DownloadIcon, ShieldAlertIcon, ShieldCheckIcon } from 'lucide-react';
 import { DiagnosticsPanel } from '@/DiagnosticsPanel';
 import { SecurityRuntimeDetails } from '@/SecurityRuntimeDetails';
 import { PageHeader } from '@/components/PageHeader';
+import { PLATFORM_META, PlatformMedallion, normalizePlatformId } from '@/components/PlatformBadge';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -22,8 +23,9 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { Tabs, TabsList, TabsPanel, TabsTab } from '@/components/ui/tabs';
-import { capabilityNames, reasons, type Status } from '@/api';
+import { capabilityNames, reasons, type AccountSummary, type Status } from '@/api';
 import { browserState, time } from '@/presentation';
+import { sanitizeCsvCell } from '@/views/AnalyticsView';
 import type { AuditRow } from '@/useWorkbenchRefresh';
 
 export type RuntimeTabId = 'diagnostics' | 'security' | 'audit';
@@ -35,6 +37,7 @@ export interface RuntimeViewProps {
   setAuditPage: Dispatch<SetStateAction<number>>;
   tab?: RuntimeTabId;
   onTabChange?: (tab: RuntimeTabId) => void;
+  accounts?: AccountSummary[];
 }
 
 const AUDIT_EVENT_LABELS: Record<string, string> = {
@@ -77,6 +80,90 @@ function auditBadgeVariant(eventType: string): 'error' | 'warning' | 'success' |
   return 'secondary';
 }
 
+const SAFE_DETAIL_FIELDS = new Set([
+  'mode',
+  'configuredMode',
+  'enabled',
+  'state',
+  'result',
+  'channel',
+  'source',
+  'reason',
+  'count',
+  'marked',
+  'through',
+  'version',
+  'attempts',
+  'paused',
+  'emergencyStopped',
+  'category',
+  'ruleVersion',
+  'real',
+]);
+
+const INLINE_ID_TOKEN_RE =
+  /"([A-Za-z0-9_]*(?:Id|Ids|Ref|Token|Key|Secret|Digest))"\s*:\s*(?:\[[^\]]*\]|"(?:[^"\\]|\\.)*"|[^,}\]]+)/giu;
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/giu;
+
+function formatSafeAuditJson(parsed: Record<string, unknown>): string {
+  const parts: string[] = [];
+  for (const key of Object.keys(parsed)) {
+    if (!SAFE_DETAIL_FIELDS.has(key)) continue;
+    const val = parsed[key];
+    if (
+      typeof val === 'string' ||
+      typeof val === 'number' ||
+      typeof val === 'boolean'
+    ) {
+      parts.push(`${key}=${String(val).replace(UUID_RE, '[已脱敏]')}`);
+    }
+  }
+  return parts.join('; ');
+}
+
+function redactCsvDetail(detail: string | null | undefined): string {
+  if (!detail) return '';
+  const trimmed = detail.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return formatSafeAuditJson(parsed as Record<string, unknown>);
+      }
+      return '';
+    } catch {
+      return '';
+    }
+  }
+  return detail
+    .replace(INLINE_ID_TOKEN_RE, '"$1":"[已脱敏]"')
+    .replace(UUID_RE, '[已脱敏]');
+}
+
+export function buildRedactedAuditCsv(audit: AuditRow[]): string {
+  const aliasMap = new Map<string, string>();
+  const rows = [
+    '时间,事件类型,关联对象,详情摘要',
+    ...audit.map(row => {
+      const key = row.entity_id || 'default';
+      let alias = aliasMap.get(key);
+      if (!alias) {
+        alias = `对象 #${aliasMap.size + 1}`;
+        aliasMap.set(key, alias);
+      }
+      return [
+        time(row.time),
+        auditEventLabel(row.event_type),
+        alias,
+        redactCsvDetail(row.detail_redacted),
+      ]
+        .map(sanitizeCsvCell)
+        .join(',');
+    }),
+  ];
+  return rows.join('\r\n');
+}
+
 export function RuntimeView({
   status,
   audit,
@@ -84,6 +171,7 @@ export function RuntimeView({
   setAuditPage,
   tab: controlledTab,
   onTabChange,
+  accounts = [],
 }: RuntimeViewProps): React.ReactElement {
   const [internalTab, setInternalTab] = useState<RuntimeTabId>('diagnostics');
   const tab = controlledTab ?? internalTab;
@@ -94,11 +182,34 @@ export function RuntimeView({
   const holds = status.securityHolds ?? [];
   const unresolvedSends = status.automation?.unresolvedSends ?? [];
 
+  function exportAuditCsv() {
+    if (!audit.length || typeof URL === 'undefined' || typeof Blob === 'undefined') return;
+    const rows = buildRedactedAuditCsv(audit);
+    const blob = new Blob([`\uFEFF${rows}`], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `inbora-audit-${new Date().toISOString().slice(0, 10)}.csv`;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   return (
     <div className="mx-auto max-w-[1220px] space-y-5 px-6 py-5">
       <PageHeader
         title="调度与审计"
         description="运维观测与管理员排障视图：查看本地运行诊断、后台浏览器资源、通道安全核验与只读脱敏操作审计账本"
+        actions={
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={audit.length === 0}
+            onClick={exportAuditCsv}
+          >
+            <DownloadIcon />
+            导出脱敏记录
+          </Button>
+        }
       />
 
       <Tabs
@@ -132,7 +243,7 @@ export function RuntimeView({
                     {browserState(status.browser.state, status.automation?.emergencyStopped)}
                   </div>
                   <div className="mt-0.5 text-xs text-muted-foreground">
-                    {status.browser.mode === 'headed' ? '有头 Edge' : '无头 Edge'}{' '}
+                    {status.browser.mode === 'headed' ? '登录窗口 Edge' : '后台静音 Edge'}{' '}
                     {status.browser.version ?? ''}
                   </div>
                 </div>
@@ -159,15 +270,92 @@ export function RuntimeView({
                   </div>
                 </div>
                 <div className="px-5 py-4">
-                  <div className="text-xs text-muted-foreground">数据库架构</div>
-                  <div className="mt-1 font-mono text-lg font-semibold text-foreground tabular-nums">
-                    schema{status.schema}
+                  <div className="text-xs text-muted-foreground">本地存储结构</div>
+                  <div className="mt-1 text-sm font-semibold text-foreground">
+                    {status.schema >= 4 ? '多账号独立存储' : '单账号本地存储'}
                   </div>
                   <div className="mt-0.5 text-xs text-muted-foreground">
                     操作员权限：{status.operator.permissions.join(' / ') || '无'}
                   </div>
                 </div>
               </div>
+            </Card>
+          </CardFrame>
+
+          <CardFrame>
+            <CardFrameHeader>
+              <CardFrameTitle>进程隔离与通道形态拓扑</CardFrameTitle>
+              <CardFrameDescription>
+                按账号与平台形态隔离运行载体；单数据库与发送引擎串行保障跨通道安全边界
+              </CardFrameDescription>
+            </CardFrameHeader>
+            <Card className="overflow-hidden">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>账号 / 通道载体</TableHead>
+                    <TableHead>接入平台</TableHead>
+                    <TableHead>运行形态</TableHead>
+                    <TableHead>隔离工作区</TableHead>
+                    <TableHead className="text-right">当前状态</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {accounts.map(acc => {
+                    const pid = normalizePlatformId(acc.platform);
+                    const meta = PLATFORM_META[pid];
+                    return (
+                      <TableRow key={acc.accountRef}>
+                        <TableCell className="font-medium text-foreground">
+                          {acc.displayLabel}
+                        </TableCell>
+                        <TableCell>
+                          <span className="inline-flex items-center gap-1.5 text-xs">
+                            <PlatformMedallion platform={acc.platform} size="xs" />
+                            <span>{meta.name}</span>
+                          </span>
+                        </TableCell>
+                        <TableCell className="text-xs text-muted-foreground">
+                          {meta.runtimeLabel}
+                        </TableCell>
+                        <TableCell className="font-mono text-[11px] text-muted-foreground">
+                          {acc.profileRef}
+                        </TableCell>
+                        <TableCell className="text-right">
+                          <Badge
+                            variant={acc.status === 'ACTIVE' ? 'secondary' : acc.status === 'ERROR' ? 'error' : 'secondary'}
+                            size="sm"
+                          >
+                            {acc.status === 'ACTIVE' ? '已启用' : acc.status === 'ERROR' ? '异常' : '已暂停'}
+                          </Badge>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                  <TableRow>
+                    <TableCell className="font-medium text-foreground">
+                      个人微信协同通道
+                    </TableCell>
+                    <TableCell>
+                      <span className="inline-flex items-center gap-1.5 text-xs">
+                        <PlatformMedallion platform="wechat-personal" size="xs" />
+                        <span>个人微信</span>
+                      </span>
+                    </TableCell>
+                    <TableCell className="text-xs text-muted-foreground">
+                      前台受限通道
+                    </TableCell>
+                    <TableCell className="font-mono text-[11px] text-muted-foreground">
+                      按需独立隔离
+                    </TableCell>
+                    <TableCell className="text-right">
+                      <Badge variant="outline" size="sm">
+                        未启用 · 待接入
+                      </Badge>
+                    </TableCell>
+                  </TableRow>
+                </TableBody>
+              </Table>
             </Card>
           </CardFrame>
 
@@ -199,7 +387,7 @@ export function RuntimeView({
                               {hold.channel === 'DIRECT_MESSAGE' ? '私信通道' : '评论通道'} · 安全待核验
                             </span>
                             <Badge variant="warning" size="sm">
-                              {hold.mode === 'headed' ? '有头窗口' : '原无头页'}
+                              {hold.mode === 'headed' ? '登录窗口' : '原后台页'}
                             </Badge>
                           </div>
                           <p className="text-xs text-muted-foreground">
@@ -223,7 +411,7 @@ export function RuntimeView({
                     当前没有待处理的安全验证现场
                   </div>
                   <p className="mt-1 max-w-md text-xs text-muted-foreground">
-                    若平台触发可见安全验证，受影响通道将自动隔离，并可通过顶部横幅直接在原无头页完成人工核验。
+                    若平台触发可见安全验证，受影响通道将自动隔离，并可通过顶部横幅直接在原后台页面完成人工核验。
                   </p>
                 </div>
               )}

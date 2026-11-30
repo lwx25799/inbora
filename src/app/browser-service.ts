@@ -7,19 +7,8 @@ import { ObservedDmReply } from "../adapters/observed-dm-reply.js";
 import { ObservedCommentReply } from "../adapters/observed-comment-reply.js";
 import {commentReadbackAudit} from '../adapters/comment-readback-diagnostics.js';
 import { DomAdapter } from "../adapters/dom-adapter.js";
-import {
-  loadObservationMapping,
-  loadDmReplyMapping,
-  loadCommentReplyMapping,
-  loadMapping,
-} from "../config/runtime.js";
-import {
-  Blocked,
-  digest,
-  requireSafe,
-  type Channel,
-  type InboundEvent,
-} from "../core/contracts.js";
+import { loadObservationMapping, loadDmReplyMapping, loadCommentReplyMapping, loadMapping } from "../config/runtime.js";
+import { Blocked, digest, requireSafe, type Channel, type InboundEvent } from "../core/contracts.js";
 import type { EventStore } from "../storage/store.js";
 import { recordEvidence } from "../observability/evidence.js";
 import type {
@@ -119,7 +108,7 @@ export class BrowserService {
   constructor(
     readonly root: string,
     private readonly launch = BrowserProfileOwner.launch,
-    readonly accountId: AccountId = DEFAULT_ACCOUNT_ID,
+    readonly accountId: AccountId = DEFAULT_ACCOUNT_ID, private readonly profileDir = join(root, 'profile'),
   ) {
     requireSafe(accountIdSchema.safeParse(accountId).success, 'ACCOUNT_ID_INVALID');
     this.recoveryLocations=new BrowserRecoveryLocations(root);
@@ -172,8 +161,11 @@ export class BrowserService {
       this.collector?.dispose();this.collector=undefined;
       this.epoch++;
       this.state = "CLOSED";
+      const closedRecovery = !this.modeTransition && this.recoveringLogin;
+      if (closedRecovery) { this.recoveringLogin = false; this.autoFinishLogin = true; this.mode = "headless"; }
       this.currentIdentity.clear();
       this.closing = owner.close().finally(() => { this.closing = undefined; });
+      if (closedRecovery) this.onManualRecoveryClosed();
     });
   }
   async open(_legacyMode: "headed" | "headless" = 'headless', signal?:AbortSignal, entry?:string): Promise<void> {
@@ -266,7 +258,9 @@ export class BrowserService {
   }
   async finishLoginRecovery(generation=this.loginGeneration):Promise<boolean>{
     if(generation!==this.loginGeneration)return false;
-    await this.changeMode('headless');
+    try{await this.changeMode('headless');}catch(error){
+      if(generation===this.loginGeneration&&!this.owner){this.recoveringLogin=false;this.autoFinishLogin=true;}throw error;
+    }
     if(generation!==this.loginGeneration)return false;
     for(const channel of ['COMMENT_NOTIFICATION','DIRECT_MESSAGE'] as const)await this.readIdentity(channel);
     if(generation!==this.loginGeneration)return false;
@@ -331,7 +325,7 @@ export class BrowserService {
     if(this.modeTransition)await this.modeTransition.catch(()=>{});
     const task=(async()=>{
       check?.();
-      if(this.opening)await this.opening;
+      if(this.opening)await this.opening.catch(()=>{});
       if(this.closing)await this.closing;
       check?.();
       const owner=this.owner;
@@ -371,8 +365,9 @@ export class BrowserService {
         }
       }
       const owner = await this.launch(
-        join(this.root, "profile"),
+        this.profileDir,
         mode === "headless",
+        { getFilterState: () => ({ policy: { blockMediaAndFont: true, blockImages: false }, manualRecoveryActive: this.manualRecoveryActive }) },
       );
       created = owner;
       requireSafe(!signal?.aborted,'COLLECTION_CANCELLED');
@@ -414,6 +409,7 @@ export class BrowserService {
     if (owner) this.epoch++;
     this.currentIdentity.clear();
     this.state = "CLOSED";
+    this.recoveringLogin = false; this.autoFinishLogin = true;
     if (owner) {
       this.closing = owner.actor.run(async() => {
         // Preserve the authorized positions before the old holder releases its Profile.
