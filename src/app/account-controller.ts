@@ -411,14 +411,16 @@ export class AccountController {
             : account;
       }
       case 'getAccountStatus': {
-        const account = storage.getAccount(command.accountRef);
-        requireSafe(account, 'ACCOUNT_NOT_FOUND');
-        if (this.usesWebBrowser(account)) {
-          const webRuntime = this.webRuntimes.get(account.id);
-          if (webRuntime && !this.closingWebAccounts.has(account.id)) {
+        const initialAccount = storage.getAccount(command.accountRef);
+        requireSafe(initialAccount, 'ACCOUNT_NOT_FOUND');
+        if (this.usesWebBrowser(initialAccount)) {
+          const webRuntime = this.webRuntimes.get(initialAccount.id);
+          if (webRuntime && !this.closingWebAccounts.has(initialAccount.id)) {
             await webRuntime.syncLiveStatus();
           }
         }
+        const account = storage.getAccount(command.accountRef);
+        requireSafe(account, 'ACCOUNT_NOT_FOUND');
         const connector = this.connectorFor(account);
         const transport = connector?.transportStatus?.();
         const pendingWebClose = this.usesWebBrowser(account)

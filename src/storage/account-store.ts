@@ -159,6 +159,28 @@ export class AccountStore {
     return row ? this.summary(row) : null;
   }
 
+  /** Atomically binds a platform own_id onto an unbound account, rejecting drift or same-platform collisions. */
+  bindAccountOwnId(accountId: AccountId, ownId: string): AccountSummary {
+    requireSafe(accountIdSchema.safeParse(accountId).success, 'INVALID_ACCOUNT_ID');
+    const normalizedOwnId = typeof ownId === 'string' ? ownId.trim() : '';
+    requireSafe(normalizedOwnId.length > 0 && normalizedOwnId.length <= 128, 'ACCOUNT_REQUIRED');
+    return this.db.transaction(() => {
+      const existing = this.getAccount(accountId);
+      requireSafe(existing, 'ACCOUNT_NOT_FOUND');
+      if (existing.ownId) {
+        requireSafe(existing.ownId === normalizedOwnId, 'ACCOUNT_CHANGED');
+        return existing;
+      }
+      const conflict = this.db.prepare('SELECT 1 FROM accounts WHERE platform=? AND own_id=? AND id<>? LIMIT 1')
+        .get(existing.platform, normalizedOwnId, accountId);
+      requireSafe(!conflict, 'ACCOUNT_IDENTITY_CONFLICT');
+      const now = new Date(this.now()).toISOString();
+      this.db.prepare("UPDATE accounts SET own_id=?, updated_at=? WHERE id=? AND own_id=''")
+        .run(normalizedOwnId, now, accountId);
+      return this.getAccount(accountId)!;
+    }).immediate();
+  }
+
   private summary(row: AccountRow): AccountSummary {
     const capabilities = row.connector === DOUYIN_PLATFORM_ID
       ? douyinCapabilities

@@ -88,6 +88,7 @@ export class WebAccountRuntime {
   readonly profileDir: string;
   readonly accountRoot: string;
   readonly platformId: AddableWebPlatformId;
+  private readonly douyinBrowser?: BrowserService;
   private readonly store: EventStore;
   private readonly authority: WorkbenchAuthority;
   private readonly automation: AutomationStore;
@@ -123,12 +124,15 @@ export class WebAccountRuntime {
       this.authority = new WorkbenchAuthority(store, options.now, options.account.id);
       this.authority.recover();
       if (this.platformId === DOUYIN_PLATFORM_ID) {
-        this.connector = new DouyinPlatformConnector(new BrowserService(
+        this.douyinBrowser = new BrowserService(
           this.accountRoot,
           options.douyinLaunch,
           options.account.id,
           this.profileDir,
-        ));
+          this.runtimeRoot,
+          options.now,
+        );
+        this.connector = new DouyinPlatformConnector(this.douyinBrowser);
       } else {
         const connectorOptions = {
           accountId: options.account.id,
@@ -249,6 +253,9 @@ export class WebAccountRuntime {
     if (this.closing) return;
     if ('syncWorkerStatus' in this.connector && typeof this.connector.syncWorkerStatus === 'function') {
       await this.connector.syncWorkerStatus();
+    }
+    if (this.douyinBrowser) {
+      await this.douyinBrowser.syncSecondaryIdentity();
     }
     if (!this.connector.loginRecovery) {
       this.resumeLoginAbortIfSafe();
@@ -431,6 +438,8 @@ export class WebAccountRuntime {
         return this.status(token);
       case 'browser': {
         authority.requireGuiControl(token);
+        const wasOpen = connector.resourceIdentity().open;
+        const wasRecovering = connector.loginRecovery;
         let result: Awaited<ReturnType<typeof handleBrowserCommand>>;
         try {
           result = await handleBrowserCommand({
@@ -455,6 +464,9 @@ export class WebAccountRuntime {
           if (!connector.loginRecovery) this.resumeLoginAbortIfSafe();
         }
         if (result.status && connector.resourceIdentity().open && !connector.loginRecovery) {
+          if (this.douyinBrowser && 'open' in c && c.open && wasOpen && !wasRecovering) {
+            await this.douyinBrowser.syncSecondaryIdentity();
+          }
           for (const channel of connector.capabilities.channels) await this.refreshCapability(channel);
         }
         this.emit('status_updated');
