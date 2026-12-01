@@ -300,6 +300,16 @@ function observeRoutingStatus(status: Status): void {
   else accountRouting = { session, accountRef, active: null, loading: null };
 }
 
+export function syncRoutingStatus(status: Status | null): void {
+  if (!status) {
+    accountRouting = null;
+    activeWorkbenchAccount = null;
+    notifyAccountContextChanged();
+    return;
+  }
+  observeRoutingStatus(status);
+}
+
 function writeV2<T>(routing: AccountRouting, body: ClientCommand, kind: ProtocolScope['kind']): Promise<T> {
   const scope: ProtocolScope = kind === 'GLOBAL' ? { kind } : {
     kind, accountRef: 'accountRef' in body ? body.accountRef : routing.accountRef,

@@ -219,11 +219,11 @@ export function resolveWebChannelPresentation({
     }
     return {
       badgeVariant: 'warning',
-      stateLabel: calibrationUnknown ? '校准待核验' : '未校准 · 禁发',
-      headline: calibrationUnknown ? '校准状态未知' : '未校准真实页',
+      stateLabel: calibrationUnknown ? '校准待核验' : '已连接 · 未校准禁发',
+      headline: calibrationUnknown ? '校准状态未知' : '已连接，真实页待校准',
       summaryText: calibrationUnknown
         ? '通道已打开，真实页面安全校准状态待核验'
-        : '未校准真实页 · 仅离线验证禁发',
+        : '浏览器登录态已连接，仅因真实页未校准而拦截外发（仅支持本地离线验证）',
       calibrationLabel,
       showUncalibratedAlert,
       showUnknownCalibration,

@@ -24,23 +24,20 @@ import {
   focusMainHeading,
   hasBlockingModalOpen,
   isStickyNotice,
-  normalizeWorkbenchAccount,
   readInitialTheme,
-  UNSAVED_DRAFT_SWITCH_ERROR,
   UNSAVED_DRAFT_WORKSPACE_ERROR,
+  useAccountAutoFocus,
   useAccountsDirectory,
   usePaletteShortcut,
+  useWorkbenchAccountSwitcher,
 } from "./useAccountsDirectory";
 import { useReplyWorkspace } from "./useReplyWorkspace";
 import { useWorkbenchRefresh, type AuditRow } from "./useWorkbenchRefresh";
 import {
   explain,
   request,
-  requestForAccount,
   runtimeSession,
-  setActiveWorkbenchAccount,
   type AccountSummary,
-  type ActiveWorkbenchAccount,
   type BusinessPrompts,
   type Inbox,
   type Status,
@@ -86,15 +83,10 @@ export function App() {
   const [audit, setAudit] = useState<AuditRow[]>([]);
   const [overviewAudit, setOverviewAudit] = useState<AuditRow[]>([]);
   const [auditPage, setAuditPage] = useState(0);
-  const [activeAccount, setActiveAccount] = useState<ActiveWorkbenchAccount | null>(null);
   const [addAccountOpen, setAddAccountOpen] = useState(false);
   const [detailAccount, setDetailAccount] = useState<AccountSummary | null>(null);
   const [pendingAutoReply, setPendingAutoReply] = useState<boolean | null>(null);
   const autoReplyUpdating = useRef(false);
-  const accountSwitchSeq = useRef(0);
-  const pendingSwitchRef = useRef<string | null | undefined>(undefined);
-  const activeAccountRef = useRef<ActiveWorkbenchAccount | null>(null);
-  activeAccountRef.current = activeAccount;
   const hasUnsavedDraftRef = useRef(false);
   const pendingPageFocusRef = useRef<DesktopPageId | null>(null);
   const connected = !!status;
@@ -128,6 +120,8 @@ export function App() {
     setNotice: setAppNotice,
   });
   hasUnsavedDraftRef.current = workspace.hasUnsavedDraft;
+  const workspaceRef = useRef(workspace);
+  workspaceRef.current = workspace;
 
   function updatePrompts(session: string, prompts: BusinessPrompts) {
     setStatus((current) =>
@@ -142,6 +136,45 @@ export function App() {
     devRecoveryGeneration: workspace.devRecovery.generation,
     devRecoveryRestoring: workspace.devRecovery.restoring,
     updatePrompts,
+  });
+
+  const closeActiveDialog = useCallback(async () => {
+    const current = workspaceRef.current;
+    if (current.thread?.ownership.isMine && canContinueReply(current.thread)) {
+      await current.closeDialog();
+    }
+  }, []);
+
+  const resetForAccountSwitch = useCallback(() => {
+    workspaceRef.current.clearSelection();
+    setPageNumber(0);
+    setInbox({ items: [], total: 0, page: 0, pageSize: 20 });
+    setInboxSummary({ items: [], total: 0, page: 0, pageSize: 20 });
+    setUnreadCount(0);
+    setAudit([]);
+    setOverviewAudit([]);
+    setAuditPage(0);
+  }, []);
+
+  const openInboxPage = useCallback(() => {
+    setPage("inbox");
+  }, []);
+
+  const {
+    activeAccount,
+    activeAccountRef,
+    pendingSwitchRef,
+    resetActiveAccount,
+    runSwitch,
+    selectWorkbenchAccount,
+  } = useWorkbenchAccountSwitcher({
+    hasUnsavedDraftRef,
+    closeActiveDialog,
+    onResetForAccountSwitch: resetForAccountSwitch,
+    onOpenInbox: openInboxPage,
+    setStatus,
+    setError,
+    setNotice: setAppNotice,
   });
 
   useWorkbenchRefresh({
@@ -167,7 +200,21 @@ export function App() {
     setError,
   });
 
-  const { accounts, refreshAccounts, setAccounts } = useAccountsDirectory(connected, status);
+  const { accounts, accountsLoading, accountsReady, refreshAccounts, setAccounts } =
+    useAccountsDirectory(connected, status);
+
+  useAccountAutoFocus({
+    connected,
+    status,
+    accounts,
+    accountsLoading,
+    accountsReady,
+    activeAccount,
+    hasUnsavedDraft: workspace.hasUnsavedDraft,
+    hasUnsavedDraftRef,
+    pendingSwitchRef,
+    runSwitch,
+  });
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");
@@ -189,14 +236,14 @@ export function App() {
   }, []);
 
   const resetWorkspaceUi = useCallback(() => {
-    setActiveAccount(null);
+    resetActiveAccount();
     setPageNumber(0);
     setInboxSummary({ items: [], total: 0, page: 0, pageSize: 20 });
     setAudit([]);
     setOverviewAudit([]);
     setAuditPage(0);
     setPage("overview");
-  }, []);
+  }, [resetActiveAccount]);
 
   const auth = useAuthSession({
     setRuntime,
@@ -304,72 +351,6 @@ export function App() {
     );
     setAppNotice("全局急停已生效，后台收取与自动回复已停止；已提交消息仅做结果核对，不会重复发送。");
     await workspace.refreshThread();
-  }
-
-  async function selectWorkbenchAccount(
-    account: AccountSummary | null,
-    options?: { stayOnPage?: boolean },
-  ): Promise<boolean> {
-    const next = normalizeWorkbenchAccount(account);
-    const nextKey = next?.accountRef ?? null;
-    const prevKey = activeAccountRef.current?.accountRef ?? null;
-    if (nextKey === prevKey && pendingSwitchRef.current === undefined) {
-      if (next && !options?.stayOnPage) setPage("inbox");
-      return true;
-    }
-    if (pendingSwitchRef.current === nextKey) return false;
-    if (hasUnsavedDraftRef.current) {
-      setError(UNSAVED_DRAFT_SWITCH_ERROR);
-      return false;
-    }
-    const seq = ++accountSwitchSeq.current;
-    pendingSwitchRef.current = nextKey;
-    try {
-      const nextStatus = await requestForAccount<Status>(nextKey ?? DEFAULT_ACCOUNT_ID, {
-        command: "getStatus",
-      });
-      if (accountSwitchSeq.current !== seq || hasUnsavedDraftRef.current) {
-        if (hasUnsavedDraftRef.current && accountSwitchSeq.current === seq) {
-          setError(UNSAVED_DRAFT_SWITCH_ERROR);
-        }
-        return false;
-      }
-      if (workspace.thread?.ownership.isMine && canContinueReply(workspace.thread)) {
-        await workspace.closeDialog();
-        if (accountSwitchSeq.current !== seq || hasUnsavedDraftRef.current) {
-          if (hasUnsavedDraftRef.current && accountSwitchSeq.current === seq) {
-            setError(UNSAVED_DRAFT_SWITCH_ERROR);
-          }
-          return false;
-        }
-      }
-      setActiveWorkbenchAccount(next);
-      setActiveAccount(next);
-      activeAccountRef.current = next;
-      setStatus(nextStatus);
-      workspace.clearSelection();
-      setPageNumber(0);
-      setInbox({ items: [], total: 0, page: 0, pageSize: 20 });
-      setInboxSummary({ items: [], total: 0, page: 0, pageSize: 20 });
-      setUnreadCount(0);
-      setAudit([]);
-      setOverviewAudit([]);
-      setAuditPage(0);
-      if (next) {
-        if (!options?.stayOnPage) setPage("inbox");
-        setAppNotice(`已切换工作台至「${next.displayLabel}」。`);
-      } else if (!options?.stayOnPage) {
-        setAppNotice("已返回主账号工作台。");
-      }
-      return true;
-    } catch (cause) {
-      if (accountSwitchSeq.current === seq) setError(explain(cause));
-      return false;
-    } finally {
-      if (accountSwitchSeq.current === seq && pendingSwitchRef.current === nextKey) {
-        pendingSwitchRef.current = undefined;
-      }
-    }
   }
 
   function syncInbox() {
