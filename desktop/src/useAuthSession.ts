@@ -11,7 +11,15 @@ import {
   setAuthServerUrl,
   type AuthSessionState,
 } from './auth-client';
-import { desktopInfo, explain, restoreDesktop, setActiveWorkbenchAccount, type Inbox, type Status } from './api';
+import {
+  desktopInfo,
+  explain,
+  restoreDesktop,
+  setActiveWorkbenchAccount,
+  syncRoutingStatus,
+  type Inbox,
+  type Status,
+} from './api';
 
 export type AuthHealthState = 'checking' | 'online' | 'offline';
 
@@ -83,11 +91,14 @@ export function useAuthSession({
             if (ignore) return;
             setAuthState(restored.auth);
             if (restored.auth.authenticated && restored.status) {
+              setActiveWorkbenchAccount(null);
+              syncRoutingStatus(restored.status);
               setRuntime(restored.status.runtime);
               setStatus(restored.status);
               setError('');
               setHealth('online');
             } else {
+              syncRoutingStatus(null);
               setStatus(null);
               void refreshHealth(restored.auth.serverUrl);
             }
@@ -103,6 +114,7 @@ export function useAuthSession({
             const fallbackState = await getAuthState().catch(() => null);
             if (ignore) return;
             if (fallbackState) setAuthState(fallbackState);
+            syncRoutingStatus(null);
             setStatus(null);
             setError(explain(cause));
             setHealth(code === 'AUTH_SERVER_UNREACHABLE' || code === 'AUTH_SERVER_TIMEOUT' ? 'offline' : 'checking');
@@ -136,9 +148,12 @@ export function useAuthSession({
       setUnreadCount(0);
       onResetWorkspaceUi?.();
       setAuthState(result.auth);
+      syncRoutingStatus(result.status);
       if (result.status) {
         setRuntime(result.status.runtime);
         setStatus(result.status);
+      } else {
+        setStatus(null);
       }
       setHealth('online');
       setError('');
@@ -171,7 +186,7 @@ export function useAuthSession({
 
   const logout = useCallback(async () => {
     const res = await logoutAccount();
-    setActiveWorkbenchAccount(null);
+    syncRoutingStatus(null);
     clearSelection();
     setInbox({ items: [], total: 0, page: 0, pageSize: 20 });
     setUnreadCount(0);
