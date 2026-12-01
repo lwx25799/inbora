@@ -19,6 +19,7 @@ import { XiaohongshuPlatformConnector } from '../platform/xiaohongshu/connector.
 import { hasCalibratedDouyinMapping } from './account-cleanup.js';
 import { handleBrowserCommand } from './browser-command.js';
 import { BrowserService } from './browser-service.js';
+import { isAccountChangedEmergencyStopped, isPrimaryAccountActiveAndBound } from './douyin-account-identity.js';
 import { AutomationStore } from '../storage/automation-store.js';
 import { isEmergencyStopped } from '../storage/emergency-stop.js';
 import { ModelProviderStore } from '../storage/model-provider-store.js';
@@ -266,6 +267,7 @@ export class WebAccountRuntime {
     if (this.closing || isEmergencyStopped(this.store)) return;
     if (this.stopAbort.signal.aborted) this.stopAbort = new AbortController();
     if (this.modelAbort.signal.aborted) this.modelAbort = new AbortController();
+    this.douyinBrowser?.clearAccountChangedOnResume();
   }
 
   async close(): Promise<void> {
@@ -635,6 +637,16 @@ export class WebAccountRuntime {
           if (c.eventId === null) {
             authority.operator(token, 'CONTROL');
             checkControl?.();
+            const needsSelfIdentityCheck = Boolean(
+              this.douyinBrowser && (
+                this.douyinBrowser.status().state === 'ACCOUNT_CHANGED'
+                || isAccountChangedEmergencyStopped(store, store.accountId)
+                || (isEmergencyStopped(store) && !isPrimaryAccountActiveAndBound(store.db))
+              ),
+            );
+            if (needsSelfIdentityCheck) {
+              await this.douyinBrowser!.verifyAccountChangedForResume();
+            }
             if (isEmergencyStopped(store)) {
               requireSafe(onGlobalRecover, 'EMERGENCY_STOPPED');
               await onGlobalRecover();
@@ -654,6 +666,10 @@ export class WebAccountRuntime {
         authority.pause(token, c.eventId, c.command === 'pause');
         if (c.command === 'resume' && c.eventId === null) {
           this.onGlobalEmergencyResumed();
+          await this.syncLiveStatus();
+          if (connector.resourceIdentity().open && !connector.loginRecovery) {
+            for (const channel of connector.capabilities.channels) await this.refreshCapability(channel);
+          }
         }
         if (c.command === 'pause' && c.eventId === null) this.abortModel();
         this.emit('takeover_updated');

@@ -1,6 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { Page } from 'playwright';
+import { DomAdapter } from '../adapters/dom-adapter.js';
 import { ObservedReader } from '../adapters/observed-reader.js';
 import type { BrowserProfileOwner } from '../browser/profile-owner.js';
 import {
@@ -9,20 +11,26 @@ import {
   loadMapping,
   loadObservationMapping,
 } from '../config/runtime.js';
-import { observedSecurityBlockers, type ObservationMapping } from '../config/site-mapping.js';
-import type { AccountId } from '../contracts/account.js';
+import { observedSecurityBlockers, type ObservationMapping, type SiteMapping } from '../config/site-mapping.js';
+import { DEFAULT_ACCOUNT_ID, type AccountId } from '../contracts/account.js';
 import type { BrowserMode } from '../contracts/browser-resources.js';
-import { Blocked, digest, type Channel } from '../core/contracts.js';
+import { Blocked, digest, requireSafe, type Channel } from '../core/contracts.js';
 import type { CapabilityIdentity } from '../platform/platform-connector.js';
 import { AccountStore } from '../storage/account-store.js';
+import {
+  emergencyRevision,
+  isEmergencyStopped,
+  recordEmergencyStop,
+  resumeEmergency,
+} from '../storage/emergency-stop.js';
 import type { EventStore } from '../storage/store.js';
+import type { WorkbenchAuthority } from './authority.js';
 
 const DOUYIN_ORIGIN = 'https://www.douyin.com';
 const NATIVE_UID_RE = /^\d{1,64}$/u;
 const SEC_UID_RE = /^[A-Za-z0-9_-]{1,300}$/u;
 const SESSION_COOKIE_NAMES = new Set(['sessionid', 'sessionid_ss']);
 const FIBER_WAIT_TIMEOUT_MS = 2500;
-const ORIGINAL_OBSERVED_GUARD = ObservedReader.prototype.guard;
 
 export type SecondaryDouyinState =
   | 'OPEN'
@@ -36,6 +44,8 @@ export interface SecondaryDouyinVerifyContext {
   readonly runtimeRoot?: string | undefined;
   readonly owner: BrowserProfileOwner;
   readonly store?: EventStore | undefined;
+  readonly currentState?: string | undefined;
+  readonly allowAccountChangedRecheck?: boolean | undefined;
   readonly now?: (() => number) | undefined;
   readonly isCurrent: () => boolean;
   readonly refreshChannelIdentity: (channel: Channel) => Promise<CapabilityIdentity | null>;
@@ -52,6 +62,7 @@ interface PageProbeResult {
   readonly uid: string | null;
   readonly secUid: string | null;
   readonly blocked: boolean;
+  readonly evaluated: boolean;
 }
 
 interface RawDomProbe {
@@ -228,12 +239,12 @@ async function probeSinglePage(
     waitForFiber?: boolean | undefined;
   },
 ): Promise<PageProbeResult> {
-  if (!page || page.isClosed?.()) return { uid: null, secUid: null, blocked: false };
+  if (!page || page.isClosed?.()) return { uid: null, secUid: null, blocked: false, evaluated: false };
   const rawUrl = page.url();
-  if (!rawUrl || rawUrl === 'about:blank') return { uid: null, secUid: null, blocked: false };
-  if (isLoginOrChallengeUrl(rawUrl)) return { uid: null, secUid: null, blocked: true };
+  if (!rawUrl || rawUrl === 'about:blank') return { uid: null, secUid: null, blocked: false, evaluated: false };
+  if (isLoginOrChallengeUrl(rawUrl)) return { uid: null, secUid: null, blocked: true, evaluated: false };
   if (options.expectedOrigin && !sameOrigin(rawUrl, options.expectedOrigin)) {
-    return { uid: null, secUid: null, blocked: false };
+    return { uid: null, secUid: null, blocked: false, evaluated: false };
   }
   const runEval = async (): Promise<RawDomProbe | null> => {
     try {
@@ -271,7 +282,7 @@ async function probeSinglePage(
   const uid = typeof probe?.uid === 'string' && NATIVE_UID_RE.test(probe.uid) ? probe.uid : null;
   const secUid = typeof probe?.secUid === 'string' && SEC_UID_RE.test(probe.secUid) ? probe.secUid : null;
   const blocked = Boolean(probe?.blocked || probe?.loginRequired || probe?.state === 'SUSPECT');
-  return { uid, secUid, blocked };
+  return { uid, secUid, blocked, evaluated: probe !== null && !blocked };
 }
 
 async function probeOpenDouyinPages(
@@ -290,31 +301,35 @@ async function probeOpenDouyinPages(
   uidConflict: boolean;
   blocked: boolean;
   matchedPage: Page | null;
+  evaluatedCount: number;
 }> {
   return owner.actor.run(async () => {
-    if (!isCurrent()) return { uid: null, secUid: null, uidConflict: false, blocked: false, matchedPage: null };
+    if (!isCurrent()) return { uid: null, secUid: null, uidConflict: false, blocked: false, matchedPage: null, evaluatedCount: 0 };
     const pages = [owner.dm, owner.notification];
     const uids = new Set<string>();
     const secUids = new Set<string>();
     let matchedPage: Page | null = null;
     let blocked = false;
+    let evaluatedCount = 0;
     for (const page of pages) {
       if (!isCurrent()) break;
       const result = await probeSinglePage(page, options);
       if (result.blocked) blocked = true;
+      if (result.evaluated) evaluatedCount++;
       if (result.uid) {
         uids.add(result.uid);
         if (!matchedPage) matchedPage = page;
       }
       if (result.secUid) secUids.add(result.secUid);
     }
-    if (uids.size > 1) return { uid: null, secUid: null, uidConflict: true, blocked, matchedPage: null };
+    if (uids.size > 1) return { uid: null, secUid: null, uidConflict: true, blocked, matchedPage: null, evaluatedCount };
     return {
       uid: [...uids][0] ?? null,
       secUid: secUids.size === 1 ? ([...secUids][0] ?? null) : null,
       uidConflict: false,
       blocked,
       matchedPage,
+      evaluatedCount,
     };
   }, 'background');
 }
@@ -381,9 +396,6 @@ async function runObservedGuard(
   mapping: ObservationMapping,
   accountId: AccountId,
 ): Promise<'OK' | 'ACCOUNT_CHANGED' | 'UNVERIFIED'> {
-  if (typeof page.waitForFunction !== 'function' && ObservedReader.prototype.guard === ORIGINAL_OBSERVED_GUARD) {
-    return 'OK';
-  }
   try {
     await owner.actor.run(
       () => new ObservedReader(page, mapping, undefined, undefined, accountId).guard(),
@@ -397,6 +409,127 @@ async function runObservedGuard(
   }
 }
 
+async function runLegacyDomGuard(
+  owner: BrowserProfileOwner,
+  mapping: SiteMapping,
+  accountId: AccountId,
+): Promise<'OK' | 'ACCOUNT_CHANGED' | 'UNVERIFIED'> {
+  try {
+    return await owner.actor.run(async () => {
+      const candidates = ([
+        ['DIRECT_MESSAGE', owner.dm],
+        ['COMMENT_NOTIFICATION', owner.notification],
+      ] as const).filter(([, page]) => Boolean(page && !page.isClosed?.() && page.url() && page.url() !== 'about:blank'));
+      if (candidates.length === 0) return 'UNVERIFIED';
+      for (const [channel, page] of candidates) {
+        await new DomAdapter(page, channel, mapping, undefined, accountId).guard();
+      }
+      return 'OK';
+    }, 'background');
+  } catch (error) {
+    const msg = error instanceof Blocked ? error.code : error instanceof Error ? error.message : '';
+    if (/ACCOUNT_CHANGED/u.test(msg)) return 'ACCOUNT_CHANGED';
+    return 'UNVERIFIED';
+  }
+}
+
+function writeAccountIdentityAudit(
+  store: Pick<EventStore, 'db' | 'schemaVersion'>,
+  eventType: 'ACCOUNT_IDENTITY_LOCKED' | 'ACCOUNT_IDENTITY_CLEARED',
+  accountId: AccountId,
+  now: number,
+): void {
+  const id = randomUUID();
+  const time = new Date(now).toISOString();
+  store.db.transaction(() => {
+    store.db.prepare('INSERT INTO audit_events VALUES (?,?,?,?,?)')
+      .run(id, time, eventType, accountId, JSON.stringify({ accountId }));
+    if (store.schemaVersion() >= 4) {
+      store.db.prepare('INSERT OR IGNORE INTO account_audit_links (audit_id, account_id) VALUES (?, ?)')
+        .run(id, accountId);
+    }
+  }).immediate();
+}
+
+export function isAccountChangedEmergencyStopped(
+  store: Pick<EventStore, 'db'> | undefined,
+  accountId: AccountId,
+): boolean {
+  if (!store) return false;
+  const row = store.db.prepare(
+    "SELECT event_type FROM audit_events WHERE entity_id=? AND event_type IN ('ACCOUNT_IDENTITY_LOCKED','ACCOUNT_IDENTITY_CLEARED') ORDER BY rowid DESC LIMIT 1",
+  ).get(accountId) as { event_type: string } | undefined;
+  return row?.event_type === 'ACCOUNT_IDENTITY_LOCKED';
+}
+
+export function isPrimaryAccountActiveAndBound(
+  db: EventStore['db'],
+  primaryAccountId: AccountId = DEFAULT_ACCOUNT_ID,
+): boolean {
+  const version = Number(db.pragma('user_version', { simple: true }) ?? 0);
+  if (version >= 4) {
+    const row = db.prepare('SELECT own_id, status FROM accounts WHERE id=?').get(primaryAccountId) as
+      { own_id: string | null; status: string } | undefined;
+    return Boolean(row && row.status === 'ACTIVE' && typeof row.own_id === 'string' && row.own_id.length > 0);
+  }
+  const row = db.prepare('SELECT own_id FROM accounts WHERE id=?').get(primaryAccountId) as
+    { own_id: string | null } | undefined;
+  return Boolean(row && typeof row.own_id === 'string' && row.own_id.length > 0);
+}
+
+export function hasPendingAccountIdentityLocks(db: EventStore['db']): boolean {
+  const version = Number(db.pragma('user_version', { simple: true }) ?? 0);
+  if (version < 4) return false;
+  const hasAccounts = Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounts'").get(),
+  );
+  if (!hasAccounts) return false;
+  const row = db.prepare(`
+    SELECT 1 FROM audit_events a
+    WHERE a.event_type='ACCOUNT_IDENTITY_LOCKED'
+      AND EXISTS (SELECT 1 FROM accounts acc WHERE acc.id = a.entity_id AND acc.status = 'ACTIVE')
+      AND a.rowid=(
+        SELECT MAX(b.rowid) FROM audit_events b
+        WHERE b.entity_id=a.entity_id AND b.event_type IN ('ACCOUNT_IDENTITY_LOCKED','ACCOUNT_IDENTITY_CLEARED')
+      )
+    LIMIT 1
+  `).get();
+  return Boolean(row);
+}
+
+export async function recoverSecondaryGlobalEmergency(input: {
+  events: EventStore;
+  primaryAccountId: AccountId;
+  storage: AccountStore | null;
+  primaryAuthority: WorkbenchAuthority;
+  parentToken: string;
+  now: () => number;
+  onGlobalEmergencyResumed: () => void;
+  emitPrimaryUpdate: () => void;
+  globalRecover?: ((parentToken: string) => Promise<void>) | undefined;
+}): Promise<void> {
+  if (hasPendingAccountIdentityLocks(input.events.db)) throw new Blocked('ACCOUNT_CHANGED');
+  const primaryAccount = input.storage?.getAccount(input.primaryAccountId);
+  const primaryBound = isPrimaryAccountActiveAndBound(input.events.db, input.primaryAccountId);
+  if (primaryBound) {
+    requireSafe(input.globalRecover, 'EMERGENCY_STOPPED');
+    await input.globalRecover(input.parentToken);
+    return;
+  }
+  input.events.db.transaction(() => {
+    requireSafe(!hasPendingAccountIdentityLocks(input.events.db), 'ACCOUNT_CHANGED');
+    if (isEmergencyStopped(input.events)) {
+      const revision = emergencyRevision(input.events);
+      requireSafe(resumeEmergency(input.events, revision, input.now()), 'EMERGENCY_RECOVERY_CHANGED');
+    }
+  }).immediate();
+  if (primaryAccount?.status === 'ACTIVE') {
+    input.primaryAuthority.pause(input.parentToken, null, false);
+  }
+  input.onGlobalEmergencyResumed();
+  input.emitPrimaryUpdate();
+}
+
 function unverifiedResult(ctx: SecondaryDouyinVerifyContext): SecondaryDouyinVerifyResult {
   ctx.clearIdentities();
   return { state: 'OPEN_IDENTITY_UNVERIFIED', uid: null, errorCode: null };
@@ -407,6 +540,13 @@ function conflictResult(
   code: 'ACCOUNT_CHANGED' | 'ACCOUNT_IDENTITY_CONFLICT',
 ): SecondaryDouyinVerifyResult {
   ctx.clearIdentities();
+  if (code === 'ACCOUNT_CHANGED' && ctx.store) {
+    const at = (ctx.now ?? Date.now)();
+    if (!isAccountChangedEmergencyStopped(ctx.store, ctx.accountId)) {
+      writeAccountIdentityAudit(ctx.store, 'ACCOUNT_IDENTITY_LOCKED', ctx.accountId, at);
+    }
+    recordEmergencyStop(ctx.store, true, at, 'ACCOUNT_CHANGED', 'CONNECTION');
+  }
   return { state: code, uid: null, errorCode: code };
 }
 
@@ -430,10 +570,68 @@ export async function runSerializedSecondarySync(
   }
 }
 
+export async function syncSecondaryDouyinIdentity(
+  input: SecondaryDouyinVerifyContext & {
+    readonly key: object;
+    readonly allowOpening: boolean;
+    readonly forResume?: boolean | undefined;
+    readonly applyState: (next: SecondaryDouyinState) => void;
+  },
+): Promise<void> {
+  await runSerializedSecondarySync(input.key, input.allowOpening, async () => {
+    if (!input.isCurrent()) {
+      if (input.forResume) throw new Blocked('BROWSER_CLOSED');
+      return;
+    }
+    const res = await verifySecondaryDouyinAccount({
+      ...input,
+      allowAccountChangedRecheck: input.forResume,
+    });
+    if (!input.isCurrent()) {
+      if (input.forResume) throw new Blocked('BROWSER_CLOSED');
+      return;
+    }
+    if (!input.forResume) {
+      input.applyState(res.state);
+      return;
+    }
+    const now = input.now ?? Date.now;
+    const runtimeRoot = resolveRuntimeRoot(input);
+    const hasSelfLock = input.currentState === 'ACCOUNT_CHANGED' || isAccountChangedEmergencyStopped(input.store, input.accountId);
+    const boundOwnId = input.store && input.store.schemaVersion() === 4
+      ? new AccountStore(input.store.db, now, runtimeRoot).getAccount(input.accountId)?.ownId ?? null
+      : null;
+    const verified = hasSelfLock
+      ? res.state === 'OPEN' && typeof res.uid === 'string' && res.uid.length > 0 && (!boundOwnId || res.uid === boundOwnId)
+      : res.state === 'OPEN' && (!boundOwnId || !res.uid || res.uid === boundOwnId);
+    if (!verified) {
+      if (res.state === 'ACCOUNT_CHANGED' || res.state === 'ACCOUNT_IDENTITY_CONFLICT') {
+        input.applyState(res.state);
+        throw new Blocked(res.state);
+      }
+      input.clearIdentities();
+      if (hasSelfLock) {
+        input.applyState('ACCOUNT_CHANGED');
+      } else {
+        input.applyState(res.state);
+      }
+      throw new Blocked('ACCOUNT_NOT_VERIFIED');
+    }
+    if (input.store && isAccountChangedEmergencyStopped(input.store, input.accountId)) {
+      writeAccountIdentityAudit(input.store, 'ACCOUNT_IDENTITY_CLEARED', input.accountId, now());
+    }
+    input.applyState('OPEN');
+  });
+}
+
 export async function verifySecondaryDouyinAccount(
   ctx: SecondaryDouyinVerifyContext,
 ): Promise<SecondaryDouyinVerifyResult> {
   if (!ctx.isCurrent()) return unverifiedResult(ctx);
+  if (!ctx.allowAccountChangedRecheck && (ctx.currentState === 'ACCOUNT_CHANGED' || isAccountChangedEmergencyStopped(ctx.store, ctx.accountId))) {
+    ctx.clearIdentities();
+    return { state: 'ACCOUNT_CHANGED', uid: null, errorCode: 'ACCOUNT_CHANGED' };
+  }
   const now = ctx.now ?? Date.now;
   const runtimeRoot = resolveRuntimeRoot(ctx);
   const accountStore = ctx.store && ctx.store.schemaVersion() === 4
@@ -454,13 +652,12 @@ export async function verifySecondaryDouyinAccount(
 
   const cookieProbe = await hasDouyinSessionCookie(ctx.owner, now);
   if (!ctx.isCurrent()) return unverifiedResult(ctx);
+  if (ctx.allowAccountChangedRecheck && cookieProbe.supported && !cookieProbe.hasSession) {
+    return unverifiedResult(ctx);
+  }
 
   // Path A: accountRoot already has calibrated reply or legacy mapping.
   if (dmReply || commentReply || legacyMapping) {
-    for (const channel of ['COMMENT_NOTIFICATION', 'DIRECT_MESSAGE'] as const) {
-      await ctx.refreshChannelIdentity(channel).catch(() => null);
-    }
-    if (!ctx.isCurrent()) return unverifiedResult(ctx);
     const mappingUids = new Set(
       [dmReply?.observation.self.uid, commentReply?.observation.self.uid, localObs?.self.uid, legacyMapping?.ownId]
         .filter((value): value is string => typeof value === 'string' && value.length > 0),
@@ -478,24 +675,27 @@ export async function verifySecondaryDouyinAccount(
     if (!ctx.isCurrent()) return unverifiedResult(ctx);
     if (domProbe.blocked) return unverifiedResult(ctx);
     if (domProbe.uidConflict) return conflictResult(ctx, 'ACCOUNT_CHANGED');
-    if (domProbe.uid) {
-      if (domProbe.uid !== mappingUid || (obsMapping && domProbe.secUid && domProbe.secUid !== obsMapping.self.secUid)) {
+    if (obsMapping) {
+      if (!domProbe.uid) return unverifiedResult(ctx);
+      if (domProbe.uid !== mappingUid || (domProbe.secUid && domProbe.secUid !== obsMapping.self.secUid)) {
         return conflictResult(ctx, 'ACCOUNT_CHANGED');
       }
-      if (obsMapping && (domProbe.matchedPage || ObservedReader.prototype.guard !== ORIGINAL_OBSERVED_GUARD)) {
-        const guardResult = await runObservedGuard(ctx.owner, domProbe.matchedPage ?? ctx.owner.dm, obsMapping, ctx.accountId);
-        if (guardResult === 'ACCOUNT_CHANGED') return conflictResult(ctx, 'ACCOUNT_CHANGED');
-        if (guardResult === 'UNVERIFIED') return unverifiedResult(ctx);
-      }
-    } else if (cookieProbe.supported && !cookieProbe.hasSession) {
-      return unverifiedResult(ctx);
-    } else if (obsMapping && ObservedReader.prototype.guard !== ORIGINAL_OBSERVED_GUARD) {
-      const guardResult = await runObservedGuard(ctx.owner, ctx.owner.dm, obsMapping, ctx.accountId);
+      const guardResult = await runObservedGuard(ctx.owner, domProbe.matchedPage ?? ctx.owner.dm, obsMapping, ctx.accountId);
       if (guardResult === 'ACCOUNT_CHANGED') return conflictResult(ctx, 'ACCOUNT_CHANGED');
       if (guardResult === 'UNVERIFIED') return unverifiedResult(ctx);
+    } else if (legacyMapping) {
+      const guardResult = await runLegacyDomGuard(ctx.owner, legacyMapping, ctx.accountId);
+      if (guardResult === 'ACCOUNT_CHANGED') return conflictResult(ctx, 'ACCOUNT_CHANGED');
+      if (guardResult === 'UNVERIFIED') return unverifiedResult(ctx);
+    } else {
+      return unverifiedResult(ctx);
     }
     const bindOutcome = bindOwnIdSafely(accountStore, ctx.accountId, mappingUid);
     if (bindOutcome !== 'OK') return conflictResult(ctx, bindOutcome);
+    for (const channel of ['COMMENT_NOTIFICATION', 'DIRECT_MESSAGE'] as const) {
+      await ctx.refreshChannelIdentity(channel).catch(() => null);
+    }
+    if (!ctx.isCurrent()) return unverifiedResult(ctx);
     return { state: 'OPEN', uid: mappingUid, errorCode: null };
   }
 
@@ -506,6 +706,7 @@ export async function verifySecondaryDouyinAccount(
   if (!ctx.isCurrent()) return unverifiedResult(ctx);
 
   let alreadyCheckedSecurity = false;
+  let evaluatedCount = 0;
   if (rootObs) {
     const domProbe = await probeOpenDouyinPages(ctx.owner, ctx.isCurrent, {
       selfAvatar: rootObs.selectors.selfAvatar,
@@ -515,6 +716,7 @@ export async function verifySecondaryDouyinAccount(
       waitForFiber: cookieProbe.hasSession,
     });
     alreadyCheckedSecurity = true;
+    evaluatedCount = domProbe.evaluatedCount;
     if (!ctx.isCurrent()) return unverifiedResult(ctx);
     if (domProbe.blocked) return unverifiedResult(ctx);
     if (domProbe.uidConflict) return conflictResult(ctx, 'ACCOUNT_CHANGED');
@@ -547,7 +749,9 @@ export async function verifySecondaryDouyinAccount(
       securityBlockers: observedSecurityBlockers,
     });
     if (!ctx.isCurrent() || securityProbe.blocked) return unverifiedResult(ctx);
+    evaluatedCount = securityProbe.evaluatedCount;
   }
+  if (evaluatedCount === 0) return unverifiedResult(ctx);
   ctx.clearIdentities();
   return { state: 'OPEN', uid: null, errorCode: null };
 }

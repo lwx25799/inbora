@@ -3,6 +3,7 @@ import type {EventStore} from '../storage/store.js';
 import type {AutomationStore} from '../storage/automation-store.js';
 import type {WorkbenchAuthority} from './authority.js';
 import type {PlatformConnector} from '../platform/platform-connector.js';
+import {hasPendingAccountIdentityLocks} from './douyin-account-identity.js';
 
 /** A failed, cancelled or stale read-only check must never clear a persistent stop. */
 export async function recoverEmergency(input:{store:EventStore;data:AutomationStore;authority:WorkbenchAuthority;
@@ -18,11 +19,13 @@ export async function recoverEmergency(input:{store:EventStore;data:AutomationSt
     requireSafe(!input.closing()&&!signal.aborted,
       signal.reason instanceof Error&&signal.reason.name==='TimeoutError'?'EMERGENCY_RECOVERY_TIMEOUT':'EMERGENCY_RECOVERY_CANCELLED');
     requireSafe(store.accountOwnId(browser.accountId)===own,'ACCOUNT_CHANGED');
+    requireSafe(!hasPendingAccountIdentityLocks(store.db),'ACCOUNT_CHANGED');
   };
   check();
   let committed=false;
   const complete=()=>store.db.transaction(()=>{
     check();requireSafe(!committed,'EMERGENCY_RECOVERY_CHANGED');
+    requireSafe(!hasPendingAccountIdentityLocks(store.db),'ACCOUNT_CHANGED');
     requireSafe(data.resumeEmergency(revision),'EMERGENCY_RECOVERY_CHANGED');
     authority.pause(token,null,false);committed=true;
   }).immediate();

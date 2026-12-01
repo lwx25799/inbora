@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { DEFAULT_ACCOUNT_ID } from '../../src/contracts/account.js';
 import { AccountPlatformPanel } from './AccountPlatformPanel';
 import { AddAccountSheet } from './components/AddAccountSheet';
+import { WebAccountBrowserCard } from './components/WebAccountBrowserCard';
 import { WorkspaceSheets } from './components/WorkspaceSheets';
 import {
   BILIBILI_PLATFORM_ID,
@@ -488,5 +489,30 @@ test('AddAccountSheet forwards selected platform to WebChannelCreator and Accoun
     expect(typeof WorkspaceSheets).toBe('function');
   } finally {
     panel.unmount();
+  }
+});
+
+test('WebAccountBrowserCard exposes close button under ACCOUNT_CHANGED and ACCOUNT_IDENTITY_CONFLICT', () => {
+  const noop = () => {};
+  for (const [connectorState, canClose] of [
+    ['ACCOUNT_CHANGED', true],
+    ['ACCOUNT_IDENTITY_CONFLICT', true],
+    ['CLOSED', false],
+  ] as const) {
+    const html = renderToStaticMarkup(
+      <WebAccountBrowserCard
+        platformName="抖音"
+        busy={false}
+        isHeaded={false}
+        browserConnected={false}
+        connectorState={connectorState}
+        calibrated={true}
+        onOpenLoginWindow={noop}
+        onResumeBackground={noop}
+        onCloseBrowser={noop}
+      />,
+    );
+    if (canClose) expect(html).toContain('关闭浏览器');
+    else expect(html).not.toContain('关闭浏览器');
   }
 });

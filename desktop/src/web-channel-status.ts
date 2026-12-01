@@ -22,6 +22,7 @@ const nonRunningConnectorStates = new Set([
   'OPEN_UNVERIFIED',
   'OPEN_IDENTITY_UNVERIFIED',
   'ACCOUNT_CHANGED',
+  'ACCOUNT_IDENTITY_CONFLICT',
   'ERROR',
   'LOGIN_RECOVERY',
   'MANUAL_VISIBLE',
@@ -171,6 +172,19 @@ export function resolveWebChannelPresentation({
       stateLabel: '账号不一致',
       headline: '已停止同步',
       summaryText: '检测到浏览器当前账号与绑定账号不一致，已停止运行',
+      calibrationLabel,
+      showUncalibratedAlert,
+      showUnknownCalibration,
+      showStatusErrorAlert: false,
+    };
+  }
+
+  if (state === 'ACCOUNT_IDENTITY_CONFLICT') {
+    return {
+      badgeVariant: 'error',
+      stateLabel: '账号身份冲突',
+      headline: '已停止同步',
+      summaryText: '检测到该账号的平台身份已被同平台其他账号绑定，已拒绝复用；请关闭浏览器或核对账号后重试',
       calibrationLabel,
       showUncalibratedAlert,
       showUnknownCalibration,

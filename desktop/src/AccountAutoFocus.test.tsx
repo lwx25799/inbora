@@ -250,6 +250,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   activeHooks = undefined;
   syncRoutingStatus(null);
 });
@@ -447,6 +448,18 @@ describe('resolveFallbackWorkbenchAccount pure helper', () => {
       account: null,
     });
     expect(resolveFallbackWorkbenchAccount([], secondaryDouyinA.accountRef)).toEqual({
+      shouldSwitch: false,
+    });
+  });
+
+  test('skips failed candidates listed in excludedRefs', () => {
+    const excluded = new Set([secondaryDouyinA.accountRef]);
+    expect(resolveFallbackWorkbenchAccount([secondaryDouyinA, secondaryDouyinB], null, excluded)).toEqual({
+      shouldSwitch: true,
+      account: secondaryDouyinB,
+    });
+    excluded.add(secondaryDouyinB.accountRef);
+    expect(resolveFallbackWorkbenchAccount([secondaryDouyinA, secondaryDouyinB], null, excluded)).toEqual({
       shouldSwitch: false,
     });
   });
@@ -664,9 +677,72 @@ describe('useAccountAutoFocus integration with directory and switcher', () => {
       h.hook.unmount();
     }
   });
+
+  test('immediately falls back to second active candidate when first candidate fails', async () => {
+    const attempted: string[] = [];
+    invokeMock.mockImplementation(async (_cmd, args) => {
+      const { scope, body } = args as { scope?: { accountRef?: string }; body?: { action?: string; command?: string } };
+      if (body?.action === 'listAccounts') return { accounts: [secondaryDouyinA, secondaryDouyinB], schemaVersion: 4 };
+      if (body?.command === 'getStatus') {
+        const ref = scope?.accountRef ?? '';
+        attempted.push(ref);
+        if (ref === secondaryDouyinA.accountRef) throw 'ACCOUNT_STATUS_UNAVAILABLE';
+        return makeStatus({ account: { id: ref, identity: 'dy-uid-b' } });
+      }
+      return {};
+    });
+
+    const h = createHarness({ connected: true, status: makeStatus({ runtime: 'rt-fallback-b' }), hasUnsavedDraft: false });
+    try {
+      await vi.waitFor(() => expect(h.hook.result().switcher.activeAccount?.accountRef).toBe(secondaryDouyinB.accountRef));
+      expect(attempted).toEqual([secondaryDouyinA.accountRef, secondaryDouyinB.accountRef]);
+      expect(h.errors).toEqual([]);
+    } finally {
+      h.hook.unmount();
+    }
+  });
+
+  test('retries transiently failing candidates with bounded backoff and clears timers on draft or unmount', async () => {
+    vi.useFakeTimers();
+    let getStatusCalls = 0;
+    invokeMock.mockImplementation(async (_cmd, args) => {
+      const { body } = args as { body?: { action?: string; command?: string } };
+      if (body?.action === 'listAccounts') return { accounts: [secondaryDouyinA, secondaryDouyinB], schemaVersion: 4 };
+      if (body?.command === 'getStatus') {
+        getStatusCalls += 1;
+        throw 'ACCOUNT_STATUS_UNAVAILABLE';
+      }
+      return {};
+    });
+
+    const status = makeStatus({ runtime: 'rt-bounded' });
+    const h = createHarness({ connected: true, status, hasUnsavedDraft: false });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(getStatusCalls).toBe(2);
+
+      h.hook.updateProps({ connected: true, status, hasUnsavedDraft: true });
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(getStatusCalls).toBe(2);
+
+      h.hook.updateProps({ connected: true, status, hasUnsavedDraft: false });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(getStatusCalls).toBe(2);
+
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(getStatusCalls).toBe(4);
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(getStatusCalls).toBe(6);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(getStatusCalls).toBe(6);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      h.hook.unmount();
+    }
+  });
 });
 
-describe('resolveWebChannelPresentation connected but uncalibrated semantics', () => {
+describe('resolveWebChannelPresentation semantics', () => {
   test('communicates logged-in connection while enforcing send block without jargon', () => {
     const presentation = resolveWebChannelPresentation({
       emergencyStopped: false,
@@ -683,6 +759,24 @@ describe('resolveWebChannelPresentation connected but uncalibrated semantics', (
     expect(presentation.summaryText).toContain('已连接');
     expect(presentation.summaryText).toContain('未校准');
     expect(presentation.summaryText).toContain('拦截外发');
+    expect(`${presentation.stateLabel} ${presentation.headline} ${presentation.summaryText}`).not.toMatch(
+      /无头|有头|schema3|schema4|DPAPI|协议\s*v2/iu,
+    );
+  });
+
+  test('renders error presentation for ACCOUNT_IDENTITY_CONFLICT without jargon', () => {
+    const presentation = resolveWebChannelPresentation({
+      emergencyStopped: false,
+      platformName: '抖音',
+      webStatus: { connected: false, connectorState: 'ACCOUNT_IDENTITY_CONFLICT', calibrated: true },
+      statusReadError: false,
+      accountStatus: 'ACTIVE',
+    });
+    expect(presentation.badgeVariant).toBe('error');
+    expect(presentation.stateLabel).toBe('账号身份冲突');
+    expect(presentation.headline).toBe('已停止同步');
+    expect(presentation.summaryText).toContain('其他账号');
+    expect(presentation.summaryText).toContain('关闭浏览器');
     expect(`${presentation.stateLabel} ${presentation.headline} ${presentation.summaryText}`).not.toMatch(
       /无头|有头|schema3|schema4|DPAPI|协议\s*v2/iu,
     );

@@ -149,12 +149,21 @@ export type FallbackWorkbenchResolution =
 export function resolveFallbackWorkbenchAccount(
   accounts: readonly AccountSummary[],
   activeAccountRef: string | null | undefined,
+  excludedRefs?: ReadonlySet<string>,
 ): FallbackWorkbenchResolution {
   if (accounts.length === 0) return { shouldSwitch: false };
   const isPrimary = (item: AccountSummary) =>
     item.id === DEFAULT_ACCOUNT_ID || item.accountRef === DEFAULT_ACCOUNT_ID;
-  const primaryActive = accounts.find((item) => isPrimary(item) && item.status === "ACTIVE") ?? null;
-  const firstActive = accounts.find((item) => item.status === "ACTIVE") ?? null;
+  const isExcluded = (item: AccountSummary) =>
+    Boolean(
+      excludedRefs?.has(item.accountRef) ||
+        (isPrimary(item) && excludedRefs?.has(DEFAULT_ACCOUNT_ID)),
+    );
+  const primaryActive =
+    accounts.find((item) => isPrimary(item) && item.status === "ACTIVE" && !isExcluded(item)) ??
+    null;
+  const firstActive =
+    accounts.find((item) => item.status === "ACTIVE" && !isExcluded(item)) ?? null;
   const currentRef = activeAccountRef?.trim() || null;
 
   if (!currentRef || currentRef === DEFAULT_ACCOUNT_ID) {
@@ -169,6 +178,7 @@ export function resolveFallbackWorkbenchAccount(
 
   if (primaryActive) return { shouldSwitch: true, account: null };
   if (firstActive) return { shouldSwitch: true, account: firstActive };
+  if (excludedRefs?.has(DEFAULT_ACCOUNT_ID)) return { shouldSwitch: false };
   return { shouldSwitch: true, account: null };
 }
 
@@ -373,7 +383,7 @@ export function useWorkbenchAccountSwitcher({
             return "superseded";
           }
           options?.onResult?.("failed");
-          setError(explain(cause));
+          if (!options?.silent) setError(explain(cause));
           return "failed";
         } finally {
           if (accountSwitchSeq.current === seq && pendingSwitchRef.current === nextKey) {
@@ -430,6 +440,8 @@ export interface UseAccountAutoFocusParams {
   ) => Promise<SwitchOutcome>;
 }
 
+const AUTO_FOCUS_RETRY_DELAYS_MS = [1500, 3000] as const;
+
 /** Silently moves workbench focus away from deleted or inactive accounts when safe. */
 export function useAccountAutoFocus({
   connected,
@@ -443,10 +455,30 @@ export function useAccountAutoFocus({
   pendingSwitchRef,
   runSwitch,
 }: UseAccountAutoFocusParams): void {
-  const failedTargetsRef = useRef<{ scopeKey: string; targets: Set<string | null> }>({
+  const [attemptTick, setAttemptTick] = useState(0);
+  const retryStateRef = useRef<{
+    scopeKey: string;
+    failedTargets: Set<string>;
+    retryCount: number;
+  }>({
     scopeKey: "",
-    targets: new Set(),
+    failedTargets: new Set(),
+    retryCount: 0,
   });
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, []);
+
   const schema = status?.schema ?? 0;
   const runtime = status?.runtime ?? "";
   const accountsSignature = accounts.map((item) => `${item.accountRef}:${item.status}`).join("|");
@@ -454,37 +486,96 @@ export function useAccountAutoFocus({
   const activeRef = activeAccount?.accountRef ?? null;
 
   useEffect(() => {
-    if (failedTargetsRef.current.scopeKey !== scopeKey) {
-      failedTargetsRef.current = { scopeKey, targets: new Set() };
+    const clearPendingTimer = () => {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+
+    clearPendingTimer();
+
+    if (retryStateRef.current.scopeKey !== scopeKey) {
+      retryStateRef.current = {
+        scopeKey,
+        failedTargets: new Set(),
+        retryCount: 0,
+      };
     }
-    if (!connected || schema < 4 || accountsLoading || !accountsReady || accounts.length === 0) {
-      return;
+
+    if (!connected || schema < 4 || accounts.length === 0) {
+      retryStateRef.current.failedTargets.clear();
+      retryStateRef.current.retryCount = 0;
+      return clearPendingTimer;
     }
+
+    if (accountsLoading || !accountsReady) {
+      return clearPendingTimer;
+    }
+
     if (hasUnsavedDraft || hasUnsavedDraftRef.current) {
-      return;
+      return clearPendingTimer;
     }
-    const resolution = resolveFallbackWorkbenchAccount(accounts, activeRef);
-    if (!resolution.shouldSwitch) return;
 
-    const targetKey = resolution.account?.accountRef ?? null;
-    if (failedTargetsRef.current.targets.has(targetKey)) return;
-    if (pendingSwitchRef.current === targetKey) return;
+    const unexcludedResolution = resolveFallbackWorkbenchAccount(accounts, activeRef);
+    if (!unexcludedResolution.shouldSwitch) {
+      retryStateRef.current.failedTargets.clear();
+      retryStateRef.current.retryCount = 0;
+      return clearPendingTimer;
+    }
 
+    const resolution = resolveFallbackWorkbenchAccount(
+      accounts,
+      activeRef,
+      retryStateRef.current.failedTargets,
+    );
+
+    if (!resolution.shouldSwitch) {
+      const retryIndex = retryStateRef.current.retryCount;
+      if (retryIndex < AUTO_FOCUS_RETRY_DELAYS_MS.length) {
+        const delayMs = AUTO_FOCUS_RETRY_DELAYS_MS[retryIndex]!;
+        const scheduledScopeKey = scopeKey;
+        timerRef.current = setTimeout(() => {
+          timerRef.current = null;
+          if (!mountedRef.current || retryStateRef.current.scopeKey !== scheduledScopeKey) {
+            return;
+          }
+          retryStateRef.current.retryCount += 1;
+          retryStateRef.current.failedTargets.clear();
+          setAttemptTick((tick) => tick + 1);
+        }, delayMs);
+      }
+      return clearPendingTimer;
+    }
+
+    if (pendingSwitchRef.current !== undefined) {
+      return clearPendingTimer;
+    }
+
+    const targetRef = resolution.account?.accountRef ?? DEFAULT_ACCOUNT_ID;
     const attemptScopeKey = scopeKey;
-    void runSwitch(resolution.account, {
-      stayOnPage: true,
-      silent: true,
-      onResult: (outcome) => {
-        if (outcome === "failed" && failedTargetsRef.current.scopeKey === attemptScopeKey) {
-          failedTargetsRef.current.targets.add(targetKey);
+    void Promise.resolve(
+      runSwitch(resolution.account, {
+        stayOnPage: true,
+        silent: true,
+      }),
+    ).then((outcome) => {
+      if (!mountedRef.current) return;
+      if (outcome === "failed") {
+        if (retryStateRef.current.scopeKey === attemptScopeKey) {
+          retryStateRef.current.failedTargets.add(targetRef);
         }
-      },
+        setAttemptTick((tick) => tick + 1);
+      }
     });
+
+    return clearPendingTimer;
   }, [
     accounts,
     accountsLoading,
     accountsReady,
     activeRef,
+    attemptTick,
     connected,
     hasUnsavedDraft,
     hasUnsavedDraftRef,

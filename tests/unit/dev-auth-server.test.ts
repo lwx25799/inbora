@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, type RequestListener, type Server as HttpServer } from 'node:http';
 import { createServer as createNetServer, type Server as NetServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -131,6 +131,120 @@ describe('dev-auth-server', () => {
     expect(resolveLocalDevAuthTarget({ INBORA_AUTH_HOST: '127.0.0.1', INBORA_AUTH_PORT: 'abc' })).toBeNull();
   });
 
+  test('prefers valid auth-client.json over env vars, respects INBORA_AUTH_CLIENT_ROOT/LOCALAPPDATA, and skips remote HTTPS', async () => {
+    const clientRoot = makeTempDir();
+    const localAppData = makeTempDir();
+    const localAppDataConfigDir = join(localAppData, 'inbora');
+    mkdirSync(localAppDataConfigDir, { recursive: true });
+
+    // LOCALAPPDATA/inbora/auth-client.json overrides INBORA_AUTH_SERVER_URL.
+    writeFileSync(
+      join(localAppDataConfigDir, 'auth-client.json'),
+      JSON.stringify({ version: 1, serverUrl: 'http://127.0.0.1:19201' }),
+      'utf8',
+    );
+    expect(
+      resolveLocalDevAuthTarget({
+        LOCALAPPDATA: localAppData,
+        INBORA_AUTH_SERVER_URL: 'http://127.0.0.1:18790',
+      }),
+    ).toEqual({
+      origin: 'http://127.0.0.1:19201',
+      host: '127.0.0.1',
+      port: '19201',
+    });
+
+    // INBORA_AUTH_CLIENT_ROOT takes precedence over LOCALAPPDATA.
+    writeFileSync(
+      join(clientRoot, 'auth-client.json'),
+      JSON.stringify({ version: 1, serverUrl: 'http://localhost:19202' }),
+      'utf8',
+    );
+    expect(
+      resolveLocalDevAuthTarget({
+        INBORA_AUTH_CLIENT_ROOT: clientRoot,
+        LOCALAPPDATA: localAppData,
+        INBORA_AUTH_SERVER_URL: 'http://127.0.0.1:18790',
+      }),
+    ).toEqual({
+      origin: 'http://localhost:19202',
+      host: 'localhost',
+      port: '19202',
+    });
+
+    // Remote HTTPS in auth-client.json skips local auth server startup even if env has localhost.
+    writeFileSync(
+      join(clientRoot, 'auth-client.json'),
+      JSON.stringify({ version: 1, serverUrl: 'https://auth.example.com' }),
+      'utf8',
+    );
+    expect(
+      resolveLocalDevAuthTarget({
+        INBORA_AUTH_CLIENT_ROOT: clientRoot,
+        INBORA_AUTH_SERVER_URL: 'http://127.0.0.1:18790',
+      }),
+    ).toBeNull();
+    let probed = false;
+    const skippedHandle = await ensureDevelopmentAuthServer(
+      resolve('.'),
+      { INBORA_AUTH_CLIENT_ROOT: clientRoot, INBORA_AUTH_SERVER_URL: 'http://127.0.0.1:18790' },
+      {
+        transport: (async () => {
+          probed = true;
+          throw new Error('SHOULD_NOT_PROBE');
+        }) as typeof fetch,
+      },
+    );
+    handles.push(skippedHandle);
+    expect(probed).toBe(false);
+    expect(skippedHandle).toMatchObject({ started: false, reused: false, skipped: true, url: null });
+
+    // Corrupted, schema-invalid, or URL-invalid auth-client.json falls back to env / default.
+    for (const payload of [
+      '{not-json',
+      JSON.stringify({ version: 2, serverUrl: 'http://127.0.0.1:19203' }),
+      JSON.stringify({ version: 1, serverUrl: 'http://127.0.0.1:19203', extra: true }),
+      JSON.stringify({ version: 1, serverUrl: 'http://public.example.com' }),
+    ]) {
+      writeFileSync(join(clientRoot, 'auth-client.json'), payload, 'utf8');
+      expect(
+        resolveLocalDevAuthTarget({
+          INBORA_AUTH_CLIENT_ROOT: clientRoot,
+          INBORA_AUTH_HOST: '127.0.0.1',
+          INBORA_AUTH_PORT: '19204',
+        }),
+      ).toEqual({
+        origin: 'http://127.0.0.1:19204',
+        host: '127.0.0.1',
+        port: '19204',
+      });
+    }
+
+    // Custom local loopback port in auth-client.json spawns dev auth server on that port.
+    const customPort = await allocateFreePort('127.0.0.1');
+    const dataDir = makeTempDir();
+    writeFileSync(
+      join(clientRoot, 'auth-client.json'),
+      JSON.stringify({ version: 1, serverUrl: `http://127.0.0.1:${customPort}` }),
+      'utf8',
+    );
+    const customHandle = await ensureDevelopmentAuthServer(resolve('.'), {
+      ...process.env,
+      INBORA_AUTH_CLIENT_ROOT: clientRoot,
+      INBORA_AUTH_DATA_DIR: dataDir,
+    });
+    handles.push(customHandle);
+    expect(customHandle).toMatchObject({
+      started: true,
+      reused: false,
+      skipped: false,
+      url: `http://127.0.0.1:${customPort}`,
+    });
+    const customHealth = await fetch(`http://127.0.0.1:${customPort}/api/v1/health`);
+    expect(customHealth.status).toBe(200);
+    await customHandle.close();
+  });
+
   test('skips when INBORA_DEV_BYPASS_AUTH=1', async () => {
     let called = false;
     const handle = await ensureDevelopmentAuthServer(
@@ -229,6 +343,7 @@ describe('dev-auth-server', () => {
     const dataDir = makeTempDir();
     const handle = await ensureDevelopmentAuthServer(resolve('.'), {
       ...process.env,
+      INBORA_AUTH_CLIENT_ROOT: makeTempDir(),
       INBORA_AUTH_HOST: '127.0.0.1',
       INBORA_AUTH_PORT: String(port),
       INBORA_AUTH_DATA_DIR: dataDir,
@@ -272,7 +387,7 @@ describe('dev-auth-server', () => {
     await expect(
       ensureDevelopmentAuthServer(
         resolve('.'),
-        { ...process.env, INBORA_AUTH_SERVER_URL: `http://127.0.0.1:${port}` },
+        { ...process.env, INBORA_AUTH_CLIENT_ROOT: dir, INBORA_AUTH_SERVER_URL: `http://127.0.0.1:${port}` },
         { entry: failingEntry, startupTimeoutMs: 8000 },
       ),
     ).rejects.toThrow(/DEV_AUTH_SERVER_EXITED.*early-boom/u);

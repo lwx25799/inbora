@@ -36,7 +36,13 @@ export function renderWebAccountBrowserCard({
   onCloseBrowser,
   onNavigate,
 }: WebAccountBrowserCardProps): React.ReactElement {
-  const canClose = browserConnected || isHeaded || connectorState === 'OPEN_UNVERIFIED';
+  const canClose =
+    browserConnected ||
+    isHeaded ||
+    connectorState === 'OPEN_UNVERIFIED' ||
+    connectorState === 'OPEN_IDENTITY_UNVERIFIED' ||
+    connectorState === 'ACCOUNT_CHANGED' ||
+    connectorState === 'ACCOUNT_IDENTITY_CONFLICT';
 
   return (
     <CardFrame>

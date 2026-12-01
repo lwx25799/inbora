@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { accountIdSchema, DEFAULT_ACCOUNT_ID, DOUYIN_PLATFORM_ID, isDouyinSecondaryAccount, type AccountId } from "../contracts/account.js";
-import { readDouyinChannelIdentity, runSerializedSecondarySync, verifySecondaryDouyinAccount } from "./douyin-account-identity.js";
+import { isAccountChangedEmergencyStopped, readDouyinChannelIdentity, syncSecondaryDouyinIdentity } from "./douyin-account-identity.js";
 import {BrowserRecoveryLocations,inspectRecoveryNavigation,recoveryComposerSelectors} from './browser-recovery-locations.js';
 import { BrowserProfileOwner } from "../browser/profile-owner.js";
 import { ObservedReader } from "../adapters/observed-reader.js";
@@ -104,7 +104,7 @@ export class BrowserService {
   get loginRecovery(){return this.recoveringLogin||this.viewRequests.size>0||this.manualRecoveryActive;}
   get ownerEpoch() { return this.epoch; }
   resourceIdentity() {
-    return {open:!!this.owner&&this.state.startsWith('OPEN'),epoch:this.epoch,mode:this.mode,pageCount:this.owner?.context.pages().length??0};
+    return {open:!!this.owner&&!['CLOSED','BROWSER_START_FAILED','STARTING'].includes(this.state),epoch:this.epoch,mode:this.mode,pageCount:this.owner?.context.pages().length??0};
   }
   constructor(
     readonly root: string,
@@ -534,18 +534,25 @@ export class BrowserService {
       dispose: () => adapter.dispose(),
     };
   }
-  async syncSecondaryIdentity(targetOwner = this.owner, targetEpoch = this.epoch, allowOpening = false): Promise<void> {
+  clearAccountChangedOnResume(): void {
+    if (this.state !== 'ACCOUNT_CHANGED' || isAccountChangedEmergencyStopped(this.safety?.store, this.accountId)) return;
+    this.currentIdentity.clear(); this.state = this.owner ? 'OPEN_IDENTITY_UNVERIFIED' : 'CLOSED';
+  }
+  async verifyAccountChangedForResume(): Promise<void> {
+    if (!isDouyinSecondaryAccount(this.accountId, DOUYIN_PLATFORM_ID)) return;
+    requireSafe(!this.loginRecovery && !this.closing && !this.closeRequests && !this.modeTransition, this.loginRecovery ? 'LOGIN_RECOVERY_IN_PROGRESS' : 'BROWSER_CLOSED');
+    if (!this.owner || this.opening) await this.open('headless');
+    await this.syncSecondaryIdentity(this.owner, this.epoch, false, true);
+  }
+  async syncSecondaryIdentity(targetOwner = this.owner, targetEpoch = this.epoch, allowOpening = false, forResume = false): Promise<void> {
     const isCurrent = () => this.owner === targetOwner && this.epoch === targetEpoch && this.mode === 'headless' && !this.loginRecovery && !this.closing && !this.closeRequests;
-    if (!isDouyinSecondaryAccount(this.accountId, DOUYIN_PLATFORM_ID) || !targetOwner || !isCurrent() || this.modeTransition || (!allowOpening && this.opening)) return;
-    await runSerializedSecondarySync(this, allowOpening, async () => {
-      if (!isCurrent()) return;
-      const res = await verifySecondaryDouyinAccount({ accountId: this.accountId, accountRoot: this.root, runtimeRoot: this.runtimeRoot, owner: targetOwner, store: this.safety?.store, now: this.now, isCurrent, refreshChannelIdentity: c => this.readIdentity(c), clearIdentities: () => { this.currentIdentity.clear(); } });
-      if (isCurrent()) this.state = res.state === 'OPEN' && this.state === 'OPEN_LAST_READ_VERIFIED' ? 'OPEN_LAST_READ_VERIFIED' : res.state;
-    });
+    if (!isDouyinSecondaryAccount(this.accountId, DOUYIN_PLATFORM_ID) || (!forResume && (this.modeTransition || !allowOpening && this.opening || !targetOwner || !isCurrent() || this.state === 'ACCOUNT_CHANGED'))) return;
+    requireSafe(!this.modeTransition && (allowOpening || !this.opening) && targetOwner && isCurrent(), this.loginRecovery ? 'LOGIN_RECOVERY_IN_PROGRESS' : 'BROWSER_CLOSED');
+    await syncSecondaryDouyinIdentity({ key: this, allowOpening, forResume, accountId: this.accountId, accountRoot: this.root, runtimeRoot: this.runtimeRoot, owner: targetOwner, store: this.safety?.store, currentState: this.state, now: this.now, isCurrent, refreshChannelIdentity: c => this.readIdentity(c), clearIdentities: () => { this.currentIdentity.clear(); }, applyState: next => { this.state = next === 'OPEN' && this.state === 'OPEN_LAST_READ_VERIFIED' ? 'OPEN_LAST_READ_VERIFIED' : next; } });
   }
   async refreshIdentity(channel: Channel): Promise<CapabilityIdentity | null> {
     if(this.recoveringLogin)return null;
-    if(isDouyinSecondaryAccount(this.accountId,DOUYIN_PLATFORM_ID)&&['OPEN_IDENTITY_UNVERIFIED','ACCOUNT_CHANGED','ACCOUNT_IDENTITY_CONFLICT'].includes(this.state)){
+    if(this.state==='ACCOUNT_CHANGED'||this.state==='ACCOUNT_IDENTITY_CONFLICT'||isDouyinSecondaryAccount(this.accountId,DOUYIN_PLATFORM_ID)&&!['OPEN','OPEN_LAST_READ_VERIFIED'].includes(this.state)){
       this.currentIdentity.delete(channel);return null;
     }
     return this.readIdentity(channel);

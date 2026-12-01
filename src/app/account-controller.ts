@@ -39,6 +39,7 @@ import { OfficialChannelManager, type OfficialChannelManagerOptions } from './of
 import { type BrowserSlotScheduler, createAccountSlotScheduler, mergeAccountSlotStatus, startAccountSlotLifecycle, syncAccountControllerSlots } from './browser-slot-scheduler.js';
 import { attachFleetBrowserResources, detachFleetBrowserResources, type FleetBrowserResources } from '../observability/fleet-browser-resources.js';
 import { readAccountAvatarPreview, readAnalyticsSummary } from './service-guards.js';
+import { recoverSecondaryGlobalEmergency } from './douyin-account-identity.js';
 import { WebAccountRuntime } from './web-account-runtime.js';
 
 export { createRuntimeConnector, createWorkerDispatchLedger, runtimeWorkerMode };
@@ -312,8 +313,9 @@ export class AccountController {
         () => { this.primaryAuthority.operator(parentToken, 'READ'); },
         this.globalRecover ? async () => {
           this.recoveringWebAccounts.add(accountId);
-          try { await this.globalRecover!(parentToken); }
-          finally { this.recoveringWebAccounts.delete(accountId); }
+          try {
+            await recoverSecondaryGlobalEmergency({ events: this.events, primaryAccountId: this.primary.accountId, storage: this.storage, primaryAuthority: this.primaryAuthority, parentToken, now: this.now, onGlobalEmergencyResumed: () => this.onGlobalEmergencyResumed(), emitPrimaryUpdate: () => { this.updates.emit('update', this.primary.accountId, { event: 'status_updated' }); }, globalRecover: this.globalRecover });
+          } finally { this.recoveringWebAccounts.delete(accountId); }
         } : undefined,
         () => { this.primaryAuthority.requireGuiControl(parentToken, 'CONTROL'); },
       );

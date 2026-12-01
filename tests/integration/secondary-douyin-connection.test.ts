@@ -21,10 +21,12 @@ import {
 } from '../../src/contracts/account.js';
 import type { ProtocolScope } from '../../src/contracts/protocol-v2.js';
 import { AccountStore } from '../../src/storage/account-store.js';
+import { isEmergencyStopped, readEmergencyStop } from '../../src/storage/emergency-stop.js';
 import { migrateAutomation } from '../../src/storage/automation-migration.js';
 import { migrateClient } from '../../src/storage/client-migration.js';
 import { EventStore } from '../../src/storage/store.js';
 import { dmReplyMapping, observedMapping } from '../fixtures/observed-site.js';
+import { mapping as legacySiteMapping } from '../fixtures/site.js';
 import { candidate, privateTemp } from '../helpers.js';
 
 const secret = 'ef'.repeat(32);
@@ -46,51 +48,94 @@ interface MockCookie {
 
 interface MockPageControls {
   url?: () => string;
-  uid?: () => string | null;
-  secUid?: () => string | null;
+  uid?: (profileDir?: string) => string | null;
+  secUid?: (profileDir?: string) => string | null;
   blocked?: () => boolean;
   hasDomFiber?: boolean;
+  omitWaitForFunction?: boolean;
+  legacyDomMatch?: () => boolean;
 }
 
-function createMockDouyinPage(controls: MockPageControls = {}) {
+function createMockDouyinPage(controls: MockPageControls = {}, profileDir?: string) {
   const getUrl = controls.url ?? (() => 'https://www.douyin.com/');
-  const getUid = controls.uid ?? (() => null);
-  const getSecUid = controls.secUid ?? (() => 'self-sec');
+  const getUid = () => (controls.uid ? controls.uid(profileDir) : null);
+  const getSecUid = () => (controls.secUid ? controls.secUid(profileDir) : 'self-sec');
   const isBlocked = controls.blocked ?? (() => false);
+  const buildDomEnv = (selfAvatar?: string) => {
+    const uid = getUid();
+    const secUid = uid ? getSecUid() : null;
+    const rawUrl = getUrl();
+    const parsedUrl = rawUrl && rawUrl !== 'about:blank' ? new URL(rawUrl) : null;
+    return {
+      location: { origin: parsedUrl?.origin ?? '', href: rawUrl },
+      performance: { timeOrigin: 1000 },
+      innerWidth: 1280,
+      innerHeight: 800,
+      document: {
+        title: isBlocked() ? '安全验证' : '抖音',
+        querySelectorAll: (selector: string) => {
+          if (selfAvatar && selector === selfAvatar && uid) {
+            const el = {
+              isConnected: true,
+              getClientRects: () => [{ left: 0, top: 0, width: 10, height: 10 }],
+            };
+            Object.defineProperty(el, '__reactFiber$mock', {
+              value: { return: { memoizedProps: { uid, secUid } } },
+            });
+            return [el];
+          }
+          return [];
+        },
+      },
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    };
+  };
   return {
     isClosed: () => false,
     url: () => getUrl(),
+    locator: (selector: string) => {
+      const matched = () => {
+        if (controls.legacyDomMatch) return controls.legacyDomMatch();
+        return Boolean(getUid());
+      };
+      return {
+        count: async () => (matched() ? 1 : 0),
+        isVisible: async () => matched(),
+        elementHandle: async () => ({}),
+        getAttribute: async () => (matched() ? getUid() : null),
+        textContent: async () => (matched() && selector ? getUid() : null),
+      };
+    },
+    ...(controls.omitWaitForFunction ? {} : {
+      waitForFunction: vi.fn(async (fn: unknown, arg?: unknown) => {
+        if (typeof fn !== 'function') return;
+        const selfAvatar = (arg && typeof arg === 'object' && 'selector' in arg)
+          ? (arg as { selector?: string }).selector
+          : undefined;
+        const ok = runInNewContext(`(${fn.toString()})`, buildDomEnv(selfAvatar))(arg);
+        if (!ok) throw new Error('TimeoutError');
+      }),
+    }),
     evaluate: vi.fn(async (fn: unknown, input?: unknown) => {
       if (typeof fn === 'function' && fn.name === 'inspectRecoveryNavigation') {
         return { originMatches: true, empty: true };
+      }
+      if (typeof fn === 'function' && fn.name === 'hasVisibleSecurityComponent') {
+        return isBlocked();
       }
       if (typeof fn === 'function' && fn.name === 'evaluateDouyinPageProbe') {
         const uid = getUid();
         const secUid = uid ? getSecUid() : null;
         if (controls.hasDomFiber) {
           const inputObj = (input ?? {}) as { selfAvatar?: string };
-          const env = {
-            document: {
-              title: isBlocked() ? '安全验证' : '抖音',
-              querySelectorAll: (selector: string) => {
-                if (selector === inputObj.selfAvatar && uid) {
-                  const el = {
-                    isConnected: true,
-                    getClientRects: () => [{ left: 0, top: 0, width: 10, height: 10 }],
-                  };
-                  Object.defineProperty(el, '__reactFiber$mock', {
-                    value: { return: { memoizedProps: { uid, secUid } } },
-                  });
-                  return [el];
-                }
-                return [];
-              },
-            },
-            getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
-          };
-          return runInNewContext(`(${fn.toString()})`, env)(input);
+          return runInNewContext(`(${fn.toString()})`, buildDomEnv(inputObj.selfAvatar))(input);
         }
         return { uid, secUid, blocked: isBlocked() };
+      }
+      if (typeof fn === 'function' && fn.name === 'captureObserved') {
+        const selfAvatar = (input as { mapping?: { selectors?: { selfAvatar?: string } } } | undefined)
+          ?.mapping?.selectors?.selfAvatar;
+        return runInNewContext(`(${fn.toString()})`, buildDomEnv(selfAvatar))(input);
       }
       return { empty: true };
     }),
@@ -103,9 +148,9 @@ function createMockDouyinLaunch(options: {
   omitCookiesMethod?: boolean;
 }) {
   const launches: boolean[] = [];
-  const launch = (async (_profileDir: string, headless: boolean) => {
+  const launch = (async (profileDir: string, headless: boolean) => {
     launches.push(headless);
-    const dm = createMockDouyinPage(options.page);
+    const dm = createMockDouyinPage(options.page, profileDir);
     const notification = createMockDouyinPage({ url: () => 'about:blank' });
     const context = {
       pages: () => [notification, dm],
@@ -273,12 +318,15 @@ test('1. calibrated secondary Douyin promotes to OPEN, connected:true, calibrate
     });
   expect(mock.launches).toEqual([false, true]);
 
-  // Direct headless open on a calibrated account with minimal owner mock also promotes cleanly.
+  // Direct headless open on a calibrated account with live page UID promotes cleanly.
   const directId = 'acc_dy_direct_cal';
   const dmDirect = dmReplyMapping('https://www.douyin.com');
   dmDirect.observation.environment = 'douyin';
   dmDirect.observation.self = { uid: '10088', secUid: 'sec-10088' };
-  const directMock = createMockDouyinLaunch({ omitCookiesMethod: true });
+  const directMock = createMockDouyinLaunch({
+    omitCookiesMethod: true,
+    page: { uid: () => '10088', secUid: () => 'sec-10088', hasDomFiber: true },
+  });
   const ws2 = await createBlankWorkspace();
   const ws2Dir = join(ws2.root, 'accounts', directId);
   mkdirSync(ws2Dir, { recursive: true });
@@ -290,6 +338,54 @@ test('1. calibrated secondary Douyin promotes to OPEN, connected:true, calibrate
     .toMatchObject({ ok: true, result: { browser: { state: 'OPEN' }, calibrated: true, account: { id: directId, identity: '10088' } } });
   expect(await ws2Req({ command: 'accounts', action: 'getAccountStatus', accountRef: directId }, directScope))
     .toMatchObject({ ok: true, result: { connected: true, connectorState: 'OPEN', calibrated: true, ownId: '10088' } });
+
+  // Path A without live page UID or without waitForFunction MUST NOT bind own_id or promote to OPEN.
+  for (const variant of [
+    { id: 'acc_dy_no_live_uid', page: { uid: () => null, hasDomFiber: true } },
+    { id: 'acc_dy_no_wait_fn', page: { uid: () => '10088', secUid: () => 'sec-10088', hasDomFiber: true, omitWaitForFunction: true } },
+  ]) {
+    const wsMissing = await createBlankWorkspace();
+    const missingDir = join(wsMissing.root, 'accounts', variant.id);
+    mkdirSync(missingDir, { recursive: true });
+    writeFileSync(join(missingDir, 'dm-reply-mapping.json'), JSON.stringify(dmDirect), 'utf8');
+    const missingMock = createMockDouyinLaunch({
+      cookies: () => [{ name: 'sessionid', value: 'synthetic-cookie-missing' }],
+      page: variant.page,
+    });
+    wsMissing.service.accounts.configureWebOptions({ workerMode: 'synthetic', douyinLaunch: missingMock.launch });
+    const missingReq = createHarness(wsMissing.service, wsMissing.token).request;
+    const missingScope = await registerSecondaryDouyin(missingReq, variant.id);
+    expect(await missingReq({ command: 'browser', open: true, mode: 'headless' }, missingScope, randomUUID()))
+      .toMatchObject({ ok: true, result: { browser: { state: 'OPEN_IDENTITY_UNVERIFIED' }, calibrated: true } });
+    expect(await missingReq({ command: 'accounts', action: 'getAccountStatus', accountRef: variant.id }, missingScope))
+      .toMatchObject({ ok: true, result: { connected: false, connectorState: 'OPEN_UNVERIFIED', calibrated: true, ownId: null } });
+    expect(wsMissing.service.accounts.storage?.getAccount(variant.id)?.ownId).toBeNull();
+    expect(wsMissing.service.accounts.getWebRuntime(variant.id)?.connector.resourceIdentity().open).toBe(true);
+  }
+
+  // Legacy-only site-mapping.json in Path A requires DomAdapter.guard() confirmation before binding own_id.
+  const wsLegacy = await createBlankWorkspace();
+  const legacyId = 'acc_dy_legacy_only';
+  const legacyDir = join(wsLegacy.root, 'accounts', legacyId);
+  mkdirSync(legacyDir, { recursive: true });
+  const legacyMap = legacySiteMapping('https://www.douyin.com');
+  legacyMap.environment = 'douyin';
+  legacyMap.ownId = '55001';
+  writeFileSync(join(legacyDir, 'site-mapping.json'), JSON.stringify(legacyMap), 'utf8');
+  let legacyDomVerified = false;
+  const legacyMock = createMockDouyinLaunch({
+    cookies: () => [{ name: 'sessionid', value: 'synthetic-cookie-legacy' }],
+    page: { uid: () => '55001', legacyDomMatch: () => legacyDomVerified },
+  });
+  wsLegacy.service.accounts.configureWebOptions({ workerMode: 'synthetic', douyinLaunch: legacyMock.launch });
+  const legacyReq = createHarness(wsLegacy.service, wsLegacy.token).request;
+  const legacyScope = await registerSecondaryDouyin(legacyReq, legacyId);
+  expect(await legacyReq({ command: 'browser', open: true, mode: 'headless' }, legacyScope, randomUUID()))
+    .toMatchObject({ ok: true, result: { browser: { state: 'OPEN_IDENTITY_UNVERIFIED' } } });
+  expect(wsLegacy.service.accounts.storage?.getAccount(legacyId)?.ownId).toBeNull();
+  legacyDomVerified = true;
+  expect(await legacyReq({ command: 'accounts', action: 'getAccountStatus', accountRef: legacyId }, legacyScope))
+    .toMatchObject({ ok: true, result: { connected: true, connectorState: 'OPEN', calibrated: true, ownId: '55001' } });
 });
 
 test('2. Path B probes live fiber UID via runtimeRoot mapping: new UID stays calibrated:false & send-blocked, while matching UID safely reuses calibration', async () => {
@@ -395,14 +491,22 @@ test('2. Path B probes live fiber UID via runtimeRoot mapping: new UID stays cal
   expect(existsSync(join(root, 'accounts', sameUidAcc, 'dm-reply-mapping.json'))).toBe(true);
 });
 
-test('3. probed UID mismatching bound ownId refuses overwrite and reports ACCOUNT_CHANGED with connected:false', async () => {
-  const { root, service, token } = await createBlankWorkspace();
+test('3. probed UID mismatching bound ownId enforces per-account lock, rejects wrong/unverified resume, isolates other accounts, and recovers unbound/deleted primary only after live verification', async () => {
+  const { root, store, service, token } = await createBlankWorkspace();
   const rootObs = { ...observedMapping('https://www.douyin.com'), environment: 'douyin' as const };
   writeFileSync(join(root, 'observation-mapping.json'), JSON.stringify(rootObs), 'utf8');
 
+  let liveUid: string | null = '2002';
+  let liveSecUid: string | null = 'sec-2002';
+  let calLiveUid: string | null = '2002';
+  let calLiveSecUid: string | null = 'sec-2002';
   const mock = createMockDouyinLaunch({
     cookies: () => [{ name: 'sessionid', value: 'sess-mismatch' }],
-    page: { uid: () => '2002', secUid: () => 'sec-2002', hasDomFiber: true },
+    page: {
+      uid: profileDir => (profileDir?.includes('acc_dy_cal_mismatch') ? calLiveUid : liveUid),
+      secUid: profileDir => (profileDir?.includes('acc_dy_cal_mismatch') ? calLiveSecUid : liveSecUid),
+      hasDomFiber: true,
+    },
   });
   service.accounts.configureWebOptions({ workerMode: 'synthetic', douyinLaunch: mock.launch });
   const { request } = createHarness(service, token);
@@ -414,9 +518,47 @@ test('3. probed UID mismatching bound ownId refuses overwrite and reports ACCOUN
   expect(await request({ command: 'accounts', action: 'getAccountStatus', accountRef: accountId }, accScope))
     .toMatchObject({ ok: true, result: { connected: false, connectorState: 'ACCOUNT_CHANGED', ownId: '1001', calibrated: false } });
   expect(service.accounts.storage?.getAccount(accountId)?.ownId).toBe('1001');
-  await expect(service.accounts.getWebRuntime(accountId)!.connector.adapter(candidate({ accountId }))).rejects.toMatchObject({ code: 'ACCOUNT_CHANGED' });
+  const mismatchRuntime = service.accounts.getWebRuntime(accountId)!;
+  expect(mismatchRuntime.connector.resourceIdentity().open).toBe(true);
+  expect(await mismatchRuntime.connector.refreshIdentity('DIRECT_MESSAGE')).toBeNull();
+  expect(isEmergencyStopped(store)).toBe(true);
+  expect(readEmergencyStop(store)).toMatchObject({ reason: 'ACCOUNT_CHANGED', source: 'CONNECTION' });
+  await expect(mismatchRuntime.connector.adapter(candidate({ accountId }))).rejects.toMatchObject({ code: 'ACCOUNT_CHANGED' });
 
-  // Path A calibrated mismatch against live DOM UID also triggers ACCOUNT_CHANGED without binding.
+  // Resume MUST reject while still on wrong UID or unverified page, keeping global stop locked.
+  expect(await request({ command: 'resume', eventId: null }, accScope, randomUUID()))
+    .toMatchObject({ ok: false, error: 'ACCOUNT_CHANGED' });
+  expect(isEmergencyStopped(store)).toBe(true);
+  liveUid = null;
+  liveSecUid = null;
+  expect(await request({ command: 'resume', eventId: null }, accScope, randomUUID()))
+    .toMatchObject({ ok: false, error: 'ACCOUNT_NOT_VERIFIED' });
+  expect(isEmergencyStopped(store)).toBe(true);
+
+  // Switching live page back to original UID MUST NOT self-heal via getAccountStatus / getStatus or close+reopen.
+  liveUid = '1001';
+  liveSecUid = 'self-sec';
+  expect(await request({ command: 'accounts', action: 'getAccountStatus', accountRef: accountId }, accScope))
+    .toMatchObject({ ok: true, result: { connected: false, connectorState: 'ACCOUNT_CHANGED', ownId: '1001' } });
+  expect(await request({ command: 'getStatus' }, accScope))
+    .toMatchObject({ ok: true, result: { browser: { state: 'ACCOUNT_CHANGED' } } });
+  expect(await request({ command: 'browser', open: false, mode: 'headless' }, accScope, randomUUID()))
+    .toMatchObject({ ok: true, result: { browser: { state: 'CLOSED' } } });
+  expect(await request({ command: 'browser', open: true, mode: 'headless' }, accScope, randomUUID()))
+    .toMatchObject({ ok: true, result: { browser: { state: 'ACCOUNT_CHANGED' } } });
+  expect(isEmergencyStopped(store)).toBe(true);
+
+  // With primary unbound (no own_id), explicit resume verifies this secondary account and lifts global stop directly.
+  expect(await request({ command: 'resume', eventId: null }, accScope, randomUUID()))
+    .toMatchObject({ ok: true, result: { paused: false, browser: { state: 'OPEN' } } });
+  expect(isEmergencyStopped(store)).toBe(false);
+  expect(await request({ command: 'accounts', action: 'getAccountStatus', accountRef: accountId }, accScope))
+    .toMatchObject({ ok: true, result: { connected: true, connectorState: 'OPEN', ownId: '1001' } });
+
+  // Prior MANUAL_EMERGENCY_STOP + Path A mismatch writes per-account lock and blocks sibling resume until fixed.
+  expect(await request({ command: 'emergencyStop' }, globalScope, randomUUID())).toMatchObject({ ok: true });
+  calLiveUid = '2002';
+  calLiveSecUid = 'sec-2002';
   const calMismatchId = 'acc_dy_cal_mismatch';
   const calDir = join(root, 'accounts', calMismatchId);
   mkdirSync(calDir, { recursive: true });
@@ -424,12 +566,45 @@ test('3. probed UID mismatching bound ownId refuses overwrite and reports ACCOUN
   dmMap.observation.environment = 'douyin';
   writeFileSync(join(calDir, 'dm-reply-mapping.json'), JSON.stringify(dmMap), 'utf8');
   const calScope = await registerSecondaryDouyin(request, calMismatchId);
-  expect(await request({ command: 'accounts', action: 'getAccountStatus', accountRef: calMismatchId }, calScope))
-    .toMatchObject({ ok: true, result: { connected: false, connectorState: 'CLOSED', ownId: null } });
   await service.accounts.getWebRuntime(calMismatchId)!.connector.open('headless');
   expect(await request({ command: 'accounts', action: 'getAccountStatus', accountRef: calMismatchId }, calScope))
     .toMatchObject({ ok: true, result: { connected: false, connectorState: 'ACCOUNT_CHANGED', ownId: null } });
   expect(service.accounts.storage?.getAccount(calMismatchId)?.ownId).toBeNull();
+  expect(await request({ command: 'resume', eventId: null }, accScope, randomUUID()))
+    .toMatchObject({ ok: false, error: 'ACCOUNT_CHANGED' });
+  expect(isEmergencyStopped(store)).toBe(true);
+
+  // Verified calMismatchId resume clears its per-account lock and lifts global stop.
+  calLiveUid = '100';
+  calLiveSecUid = 'self-sec';
+  expect(await request({ command: 'resume', eventId: null }, calScope, randomUUID()))
+    .toMatchObject({ ok: true, result: { paused: false, browser: { state: 'OPEN' } } });
+  expect(isEmergencyStopped(store)).toBe(false);
+  expect(service.accounts.storage?.getAccount(calMismatchId)?.ownId).toBe('100');
+
+  // Deleting bound primary account_001 also lets verified secondary resume recover cleanly.
+  const wsDel = await createBlankWorkspace();
+  wsDel.store.bindAccount(DEFAULT_ACCOUNT_ID, '999');
+  let delLiveUid = '2002';
+  const delMock = createMockDouyinLaunch({
+    cookies: () => [{ name: 'sessionid', value: 'sess-del' }],
+    page: { uid: () => delLiveUid, secUid: () => (delLiveUid === '1001' ? 'self-sec' : 'sec-2002'), hasDomFiber: true },
+  });
+  wsDel.service.accounts.configureWebOptions({ workerMode: 'synthetic', douyinLaunch: delMock.launch });
+  const delReq = createHarness(wsDel.service, wsDel.token).request;
+  writeFileSync(join(wsDel.root, 'observation-mapping.json'), JSON.stringify(rootObs), 'utf8');
+  const delSecScope = await registerSecondaryDouyin(delReq, 'acc_dy_del', '1001');
+  expect(await delReq({
+    command: 'accounts', action: 'deleteAccount', accountRef: DEFAULT_ACCOUNT_ID, confirmed: true, commandId: randomUUID(),
+  }, { kind: 'ACCOUNT', accountRef: DEFAULT_ACCOUNT_ID })).toMatchObject({ ok: true });
+  expect(await delReq({ command: 'browser', open: true, mode: 'headless' }, delSecScope, randomUUID()))
+    .toMatchObject({ ok: true, result: { browser: { state: 'ACCOUNT_CHANGED' } } });
+  expect(await delReq({ command: 'resume', eventId: null }, delSecScope, randomUUID()))
+    .toMatchObject({ ok: false, error: 'ACCOUNT_CHANGED' });
+  delLiveUid = '1001';
+  expect(await delReq({ command: 'resume', eventId: null }, delSecScope, randomUUID()))
+    .toMatchObject({ ok: true, result: { paused: false, browser: { state: 'OPEN' } } });
+  expect(isEmergencyStopped(wsDel.store)).toBe(false);
 });
 
 test('4. probed UID colliding with another same-platform account refuses binding with ACCOUNT_IDENTITY_CONFLICT and connected:false', async () => {
@@ -458,9 +633,13 @@ test('4. probed UID colliding with another same-platform account refuses binding
       ok: true,
       result: { connected: false, connectorState: 'ACCOUNT_IDENTITY_CONFLICT', ownId: null, calibrated: false },
     });
+  expect(isEmergencyStopped(store)).toBe(false);
+  const conflictRuntime = service.accounts.getWebRuntime(conflictAcc)!;
+  expect(conflictRuntime.connector.resourceIdentity().open).toBe(true);
+  expect(await conflictRuntime.connector.refreshIdentity('DIRECT_MESSAGE')).toBeNull();
   expect(service.accounts.storage?.getAccount(conflictAcc)?.ownId).toBeNull();
   expect(existsSync(join(root, 'accounts', conflictAcc, 'dm-reply-mapping.json'))).toBe(false);
-  await expect(service.accounts.getWebRuntime(conflictAcc)!.connector.adapter(candidate({ accountId: conflictAcc }))).rejects.toMatchObject({ code: 'ACCOUNT_IDENTITY_CONFLICT' });
+  await expect(conflictRuntime.connector.adapter(candidate({ accountId: conflictAcc }))).rejects.toMatchObject({ code: 'ACCOUNT_IDENTITY_CONFLICT' });
 });
 
 test('5. blank isolated workspace (Path C) connects without ownId on valid Douyin session cookie, blocks unauthenticated/captcha states, and preserves primary OPEN_IDENTITY_UNVERIFIED', async () => {
@@ -521,8 +700,11 @@ test('5. blank isolated workspace (Path C) connects without ownId on valid Douyi
   expect(await request({ command: 'accounts', action: 'getAccountStatus', accountRef: accountId }, accScope))
     .toMatchObject({ ok: true, result: { connected: false, connectorState: 'OPEN_UNVERIFIED', calibrated: false, ownId: null } });
 
-  // Primary account_001 preserves its legacy OPEN_IDENTITY_UNVERIFIED state semantics.
+  // Primary account_001 preserves its legacy OPEN_IDENTITY_UNVERIFIED state semantics and identity refresh.
   const primaryRoot = privateTemp('sec-dy-primary-');
+  const dmPrimary = dmReplyMapping('https://www.douyin.com');
+  dmPrimary.observation.environment = 'douyin';
+  writeFileSync(join(primaryRoot, 'dm-reply-mapping.json'), JSON.stringify(dmPrimary), 'utf8');
   const primaryBrowser = new BrowserService(primaryRoot, mock.launch);
   cleanups.push(async () => {
     await primaryBrowser.close();
@@ -531,4 +713,45 @@ test('5. blank isolated workspace (Path C) connects without ownId on valid Douyi
   cookies = [{ name: 'sessionid', value: 'synthetic-primary-cookie' }];
   await primaryBrowser.open('headless');
   expect(primaryBrowser.status()).toMatchObject({ state: 'OPEN_IDENTITY_UNVERIFIED', mode: 'headless' });
+  expect(await primaryBrowser.refreshIdentity('DIRECT_MESSAGE')).not.toBeNull();
+});
+
+test('6. STARTING phase keeps resourceIdentity().open false and blocks secondary refreshIdentity from pre-attesting SEND_AVAILABLE', async () => {
+  const secRoot = privateTemp('sec-dy-starting-');
+  const dmMap = dmReplyMapping('https://www.douyin.com');
+  dmMap.observation.environment = 'douyin';
+  writeFileSync(join(secRoot, 'dm-reply-mapping.json'), JSON.stringify(dmMap), 'utf8');
+  let releaseOpen!: () => void;
+  const openGate = new Promise<void>(resolve => { releaseOpen = resolve; });
+  let enteredOpen!: () => void;
+  const openEntered = new Promise<void>(resolve => { enteredOpen = resolve; });
+  const gatingLaunch = (async (_profileDir: string, _headless: boolean) => {
+    const dm = createMockDouyinPage({ uid: () => '100', secUid: () => 'self-sec', hasDomFiber: true });
+    const notification = createMockDouyinPage({ url: () => 'about:blank' });
+    return {
+      context: { pages: () => [notification, dm], once: vi.fn(), close: vi.fn(async () => {}), cookies: vi.fn(async () => [{ name: 'sessionid', value: 'sess-start' }]) },
+      notification,
+      dm,
+      actor: { idle: true, run: <T>(fn: () => Promise<T>) => fn() },
+      open: vi.fn(async () => { enteredOpen(); await openGate; }),
+      close: vi.fn(async () => {}),
+      version: () => '130.0.0.0',
+    } as unknown as BrowserProfileOwner;
+  }) as typeof import('../../src/browser/profile-owner.js').BrowserProfileOwner.launch;
+  const secBrowser = new BrowserService(secRoot, gatingLaunch, 'acc_dy_starting');
+  cleanups.push(async () => {
+    releaseOpen();
+    await secBrowser.close().catch(() => {});
+    await rm(secRoot, { recursive: true, force: true });
+  });
+  const openingPromise = secBrowser.open('headless');
+  await openEntered;
+  expect(secBrowser.status().state).toBe('STARTING');
+  expect(secBrowser.resourceIdentity().open).toBe(false);
+  expect(await secBrowser.refreshIdentity('DIRECT_MESSAGE')).toBeNull();
+  releaseOpen();
+  await openingPromise;
+  expect(secBrowser.status().state).toBe('OPEN');
+  expect(secBrowser.resourceIdentity().open).toBe(true);
+  expect(await secBrowser.refreshIdentity('DIRECT_MESSAGE')).not.toBeNull();
 });

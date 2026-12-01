@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -11,24 +12,86 @@ const POLL_INTERVAL_MS = 100;
 const MAX_HEALTH_BYTES = 4096;
 const MAX_STDERR_BYTES = 4096;
 
-/** Resolve loopback HTTP origin/host/port when local dev auth server management applies. */
-export function resolveLocalDevAuthTarget(env = process.env) {
-  const rawUrl = env.INBORA_AUTH_SERVER_URL?.trim();
+function isPrivateOrLoopbackIpv4(host) {
+  const parts = host.split('.');
+  if (parts.length !== 4) return false;
+  const nums = parts.map((p) => (/^\d{1,3}$/u.test(p) ? Number(p) : -1));
+  if (nums.some((n) => n < 0 || n > 255)) return false;
+  const [a, b] = nums;
+  return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
+function isLinkLocalOrUnspecified(host) {
+  const bare = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1).toLowerCase() : host.toLowerCase();
+  return bare === '0.0.0.0' || bare === '::' || bare.startsWith('169.254.') || bare.startsWith('fe80:');
+}
+
+function parseValidatedAuthServerUrl(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
   let parsed;
   try {
-    if (rawUrl) {
-      parsed = new URL(rawUrl);
-    } else {
-      const rawHost = env.INBORA_AUTH_HOST?.trim() || DEFAULT_AUTH_HOST;
-      const rawPort = env.INBORA_AUTH_PORT?.trim() || DEFAULT_AUTH_PORT;
-      if (!/^\d+$/u.test(rawPort)) return null;
-      const portNum = Number(rawPort);
-      if (portNum < 1 || portNum > 65535) return null;
-      const bracketed = rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost;
-      parsed = new URL(`http://${bracketed}:${rawPort}`);
-    }
+    parsed = new URL(trimmed);
   } catch {
     return null;
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+  if (parsed.pathname !== '/' && parsed.pathname !== '') return null;
+  const host = parsed.hostname.toLowerCase();
+  if (!host || isLinkLocalOrUnspecified(host)) return null;
+  if (parsed.protocol === 'https:') return parsed;
+  if (parsed.protocol === 'http:') {
+    const bare = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+    const isAllowed = bare === 'localhost' || bare === '::1' || isPrivateOrLoopbackIpv4(bare);
+    return isAllowed ? parsed : null;
+  }
+  return null;
+}
+
+function resolveAuthClientConfigPath(env) {
+  const explicitRoot = env.INBORA_AUTH_CLIENT_ROOT?.trim();
+  if (explicitRoot) return join(resolve(explicitRoot), 'auth-client.json');
+  const localAppData = env.LOCALAPPDATA?.trim();
+  if (localAppData) return join(resolve(localAppData), 'inbora', 'auth-client.json');
+  return null;
+}
+
+function readSavedAuthServerUrl(env) {
+  const filePath = resolveAuthClientConfigPath(env);
+  if (!filePath || !existsSync(filePath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const keys = Object.keys(parsed);
+    if (keys.length !== 2 || parsed.version !== 1 || typeof parsed.serverUrl !== 'string' || !parsed.serverUrl.length) {
+      return null;
+    }
+    return parseValidatedAuthServerUrl(parsed.serverUrl);
+  } catch {
+    return null;
+  }
+}
+
+/** Resolve loopback HTTP origin/host/port when local dev auth server management applies. */
+export function resolveLocalDevAuthTarget(env = process.env) {
+  let parsed = readSavedAuthServerUrl(env);
+  if (!parsed) {
+    const rawUrl = env.INBORA_AUTH_SERVER_URL?.trim();
+    try {
+      if (rawUrl) {
+        parsed = new URL(rawUrl);
+      } else {
+        const rawHost = env.INBORA_AUTH_HOST?.trim() || DEFAULT_AUTH_HOST;
+        const rawPort = env.INBORA_AUTH_PORT?.trim() || DEFAULT_AUTH_PORT;
+        if (!/^\d+$/u.test(rawPort)) return null;
+        const portNum = Number(rawPort);
+        if (portNum < 1 || portNum > 65535) return null;
+        const bracketed = rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost;
+        parsed = new URL(`http://${bracketed}:${rawPort}`);
+      }
+    } catch {
+      return null;
+    }
   }
 
   if (parsed.protocol !== 'http:') return null;
