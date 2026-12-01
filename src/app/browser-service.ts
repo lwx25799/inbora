@@ -1,5 +1,6 @@
 import { join } from "node:path";
-import { accountIdSchema, DEFAULT_ACCOUNT_ID, type AccountId } from "../contracts/account.js";
+import { accountIdSchema, DEFAULT_ACCOUNT_ID, DOUYIN_PLATFORM_ID, isDouyinSecondaryAccount, type AccountId } from "../contracts/account.js";
+import { readDouyinChannelIdentity, runSerializedSecondarySync, verifySecondaryDouyinAccount } from "./douyin-account-identity.js";
 import {BrowserRecoveryLocations,inspectRecoveryNavigation,recoveryComposerSelectors} from './browser-recovery-locations.js';
 import { BrowserProfileOwner } from "../browser/profile-owner.js";
 import { ObservedReader } from "../adapters/observed-reader.js";
@@ -109,6 +110,7 @@ export class BrowserService {
     readonly root: string,
     private readonly launch = BrowserProfileOwner.launch,
     readonly accountId: AccountId = DEFAULT_ACCOUNT_ID, private readonly profileDir = join(root, 'profile'),
+    private readonly runtimeRoot?: string, private readonly now: () => number = Date.now,
   ) {
     requireSafe(accountIdSchema.safeParse(accountId).success, 'ACCOUNT_ID_INVALID');
     this.recoveryLocations=new BrowserRecoveryLocations(root);
@@ -266,7 +268,8 @@ export class BrowserService {
     if(generation!==this.loginGeneration)return false;
     this.recoveringLogin=false;
     this.autoFinishLogin=true;
-    return true;
+    await this.syncSecondaryIdentity(this.owner, this.epoch);
+    return generation===this.loginGeneration;
   }
   async completeLoginIfVerified(ownId:string):Promise<boolean>{
     if(!this.recoveringLogin||this.modeTransition)return false;
@@ -384,6 +387,8 @@ export class BrowserService {
       }
       requireSafe(this.owner === owner, "BROWSER_CLOSED");
       this.state = "OPEN_IDENTITY_UNVERIFIED";
+      await this.syncSecondaryIdentity(owner, this.epoch, true);
+      requireSafe(this.owner === owner, "BROWSER_CLOSED");
     } catch (error) {
       const closed = !!created && this.owner !== created;
       if (created && this.owner === created) { this.safety?.release(created);this.owner = undefined; this.epoch++; }
@@ -426,6 +431,7 @@ export class BrowserService {
   }
   async adapter(e: InboundEvent, store?:EventStore, signal?:AbortSignal,options:AdapterOptions={}): Promise<AdapterHandle> {
     requireSafe(e.accountId===this.accountId,'ACCOUNT_CHANGED');
+    requireSafe(this.state!=='ACCOUNT_CHANGED'&&this.state!=='ACCOUNT_IDENTITY_CONFLICT',this.state);
     if(store)this.bindStore(store);
     const safety=this.safety;
     safety?.check(e.channel);
@@ -444,8 +450,10 @@ export class BrowserService {
     beforeOpen();
     requireSafe(native||!options.nativeCommentOnly,'NATIVE_COMMENT_REPLY_MAPPING_REQUIRED');
     requireSafe(native||!options.nativeReplyOnly,'NATIVE_REPLY_MAPPING_REQUIRED');
-    const mapping=native?null:await loadMapping(this.root);
+    const mapping=native?null:await loadMapping(this.root).catch(e=>(e as NodeJS.ErrnoException).code==='ENOENT'?null:Promise.reject(e));
+    requireSafe(native||mapping,'MAPPING_REQUIRED');
     beforeOpen();await this.open(this.mode,openSignal,native?.observation.entryUrl??mapping!.origin);beforeOpen();
+    requireSafe(this.state!=='ACCOUNT_CHANGED'&&this.state!=='ACCOUNT_IDENTITY_CONFLICT',this.state);
     const owner=this.owner,epoch=this.epoch;
     requireSafe(owner,'BROWSER_CLOSED');
     const active=()=>requireSafe(this.owner===owner&&this.epoch===epoch&&this.safety===safety&&!this.closeRequests,'BROWSER_CLOSED');
@@ -526,41 +534,28 @@ export class BrowserService {
       dispose: () => adapter.dispose(),
     };
   }
+  async syncSecondaryIdentity(targetOwner = this.owner, targetEpoch = this.epoch, allowOpening = false): Promise<void> {
+    const isCurrent = () => this.owner === targetOwner && this.epoch === targetEpoch && this.mode === 'headless' && !this.loginRecovery && !this.closing && !this.closeRequests;
+    if (!isDouyinSecondaryAccount(this.accountId, DOUYIN_PLATFORM_ID) || !targetOwner || !isCurrent() || this.modeTransition || (!allowOpening && this.opening)) return;
+    await runSerializedSecondarySync(this, allowOpening, async () => {
+      if (!isCurrent()) return;
+      const res = await verifySecondaryDouyinAccount({ accountId: this.accountId, accountRoot: this.root, runtimeRoot: this.runtimeRoot, owner: targetOwner, store: this.safety?.store, now: this.now, isCurrent, refreshChannelIdentity: c => this.readIdentity(c), clearIdentities: () => { this.currentIdentity.clear(); } });
+      if (isCurrent()) this.state = res.state === 'OPEN' && this.state === 'OPEN_LAST_READ_VERIFIED' ? 'OPEN_LAST_READ_VERIFIED' : res.state;
+    });
+  }
   async refreshIdentity(channel: Channel): Promise<CapabilityIdentity | null> {
     if(this.recoveringLogin)return null;
+    if(isDouyinSecondaryAccount(this.accountId,DOUYIN_PLATFORM_ID)&&['OPEN_IDENTITY_UNVERIFIED','ACCOUNT_CHANGED','ACCOUNT_IDENTITY_CONFLICT'].includes(this.state)){
+      this.currentIdentity.delete(channel);return null;
+    }
     return this.readIdentity(channel);
   }
   private async readIdentity(channel:Channel):Promise<CapabilityIdentity|null>{
     const owner = this.owner,epoch=this.epoch;
     if (!owner) return null;
-    const native =
-      channel === "DIRECT_MESSAGE"
-        ? await loadDmReplyMapping(this.root)
-        : await loadCommentReplyMapping(this.root);
-    let mapping:
-      NonNullable<typeof native> | Awaited<ReturnType<typeof loadMapping>>;
-    if (native) mapping = native;
-    else {
-      try {
-        mapping = await loadMapping(this.root);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-          if (this.owner === owner&&this.epoch===epoch) this.currentIdentity.delete(channel);
-          return null;
-        }
-        throw error;
-      }
-    }
-    const own = native
-      ? native.observation.self.uid
-      : (mapping as Awaited<ReturnType<typeof loadMapping>>).ownId;
+    const identity = await readDouyinChannelIdentity(this.root, owner, this.mode, channel);
     if (this.owner !== owner||this.epoch!==epoch) return null;
-    const identity = {
-      identityDigest: digest(own),
-      mappingDigest: digest(mapping),
-      browserVersion: owner.version(),
-      browserMode: this.mode,
-    };
+    if (!identity) { this.currentIdentity.delete(channel); return null; }
     this.currentIdentity.set(channel, identity);
     return identity;
   }
@@ -583,6 +578,7 @@ export class BrowserService {
     requireSafe(source!=='works'||observation,'OBSERVATION_MAPPING_REQUIRED');
     const mapping=observation?null:await loadMapping(this.root);
     check();await this.open('headless',signal,observation?.entryUrl??mapping!.origin);
+    requireSafe(this.state!=='ACCOUNT_CHANGED'&&this.state!=='ACCOUNT_IDENTITY_CONFLICT',this.state);
     const owner=this.owner,epoch=this.epoch;
     requireSafe(owner,'BROWSER_CLOSED');
     const active=()=>{requireSafe(this.owner===owner&&this.epoch===epoch&&this.safety===safety,'BROWSER_CLOSED');check();};
