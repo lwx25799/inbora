@@ -1,3 +1,4 @@
+import { accountRefSchema } from '../contracts/account.js';
 import { modelIdSchema, modelPresetIdSchema } from '../contracts/model-providers.js';
 import {z} from 'zod';
 import {channelSchema} from '../core/contracts.js';
@@ -7,7 +8,7 @@ import type {AssistantToolRegistry} from './bridge-contracts.js';
 const id=z.uuid(), count=z.number().int().nonnegative(), hash=z.string().regex(/^[a-f0-9]{64}$/u);
 const code=z.string().regex(/^[A-Z][A-Z0-9_]{0,159}$/u);
 const text=z.string().max(10_000), time=z.string().max(100).nullable();
-const empty=z.object({}).strict();
+const accountRef=accountRefSchema.optional();
 const replyStatus=z.enum(['WAITING','REPLIED','NOT_REQUIRED','MANUAL_ONLY']);
 export const previewSchema=z.object({previewId:hash.nullable(),state:z.enum(['READY','UNAVAILABLE']),
   reason:code.nullable(),width:count.nullable(),height:count.nullable()}).strict();
@@ -74,39 +75,41 @@ const operation={operationId:id};
 const bound={eventId:id,selectionId:id,generation:count,contextVersion:hash};
 const edit={...operation,...bound,expectedVersion:count};
 export const assistantTools={
-  inbora_get_status:{description:'Read body-free status of the running inbora client, backend instance, permissions, budgets and sync progress.',inputSchema:empty,outputSchema:statusSchema},
+  inbora_get_status:{description:'Read body-free status of the running inbora client, backend instance, permissions, budgets and sync progress.',
+    inputSchema:z.object({accountRef}).strict(),outputSchema:statusSchema},
   inbora_list_inbox:{description:'Read a bounded inbox page within the connected client\'s current account, channels and collection range. The client must allow the local assistant connection.',
-    inputSchema:z.object({channel:z.enum(['ALL','COMMENT_NOTIFICATION','DIRECT_MESSAGE']).default('ALL'),
+    inputSchema:z.object({accountRef,channel:z.enum(['ALL','COMMENT_NOTIFICATION','DIRECT_MESSAGE']).default('ALL'),
       status:z.enum(['ALL','UNREAD','PENDING','MANUAL_ONLY','REVIEW','UNCERTAIN','CONFIRMED']).default('ALL'),page:count.max(100000).default(0)}).strict(),
     outputSchema:z.object({page:count,pageSize:z.literal(20),hasMore:z.boolean(),items:z.array(z.object({eventId:id,channel:channelSchema,
       author:z.string().max(1000).nullable(),text,time,unread:z.boolean(),replyStatus,
       resumeEventId:id.nullable(),previews:z.array(previewSchema).max(4)}).strict()).max(20)}).strict()},
   inbora_get_thread:{description:'Read the exact authorized thread, draft, bounded timeline, context version and editing ownership.',
-    inputSchema:z.object({eventId:id,timelineBefore:z.string().min(1).max(300).optional()}).strict(),outputSchema:threadSchema},
-  inbora_get_diagnostics:{description:'Read cumulative diagnostics without message bodies, targets, URLs or credentials.',inputSchema:empty,outputSchema:diagnosticsSchema},
+    inputSchema:z.object({accountRef,eventId:id,timelineBefore:z.string().min(1).max(300).optional()}).strict(),outputSchema:threadSchema},
+  inbora_get_diagnostics:{description:'Read cumulative diagnostics without message bodies, targets, URLs or credentials.',
+    inputSchema:z.object({accountRef}).strict(),outputSchema:diagnosticsSchema},
   inbora_inspect_preview:{description:'Inspect private preview availability, dimensions and reasons only. Never returns an image, file path or URL.',
-    inputSchema:z.object({eventId:id}).strict(),outputSchema:z.object({eventId:id,previews:z.array(previewSchema).max(4)}).strict()},
+    inputSchema:z.object({accountRef,eventId:id}).strict(),outputSchema:z.object({eventId:id,previews:z.array(previewSchema).max(4)}).strict()},
   inbora_sync_inbox:{description:'Start or join the authorized inbox sync. Poll get_operation and get_status for progress; do not resubmit after timeout.',
-    inputSchema:z.object(operation).strict(),outputSchema:operationSchema},
+    inputSchema:z.object({...operation,accountRef}).strict(),outputSchema:operationSchema},
   inbora_mark_all_read:{description:'Mark the authorized inbox read without changing reply status, drafts or receipts. New arrivals become unread.',
-    inputSchema:z.object(operation).strict(),outputSchema:operationSchema},
+    inputSchema:z.object({...operation,accountRef}).strict(),outputSchema:operationSchema},
   inbora_set_automatic_reply:{description:'Switch the existing automatic reply policy on or off within assistant control scope. Cannot create or enlarge policy.',
-    inputSchema:z.object({...operation,enabled:z.boolean()}).strict(),outputSchema:operationSchema},
+    inputSchema:z.object({...operation,accountRef,enabled:z.boolean()}).strict(),outputSchema:operationSchema},
   inbora_refresh_preview:{description:'Schedule bounded refresh for an exact authorized preview. No image is returned or sent to a model.',
-    inputSchema:z.object({...operation,eventId:id}).strict(),outputSchema:operationSchema},
+    inputSchema:z.object({...operation,accountRef,eventId:id}).strict(),outputSchema:operationSchema},
   inbora_emergency_stop:{description:'Persist the global emergency stop. Does not resume it or grant any permission.',
     inputSchema:z.object(operation).strict(),outputSchema:operationSchema},
   inbora_open_reply:{description:'Open an independent assistant editing session for an exact text event. Never takes over an active GUI editor. Poll get_operation for versions.',
-    inputSchema:z.object({...operation,eventId:id}).strict(),outputSchema:operationSchema},
+    inputSchema:z.object({...operation,accountRef,eventId:id}).strict(),outputSchema:operationSchema},
   inbora_save_draft:{description:'Save an MCP_ASSISTED draft with exact ownership, context and draft versions. Cannot qualify media for human-only sending.',
-    inputSchema:z.object({...edit,text:z.string().max(2000)}).strict(),outputSchema:operationSchema},
+    inputSchema:z.object({...edit,accountRef,text:z.string().max(2000)}).strict(),outputSchema:operationSchema},
   inbora_generate_suggestion:{description:'Generate one text suggestion using the existing model permission and remaining global budgets; preserves the draft.',
-    inputSchema:z.object(edit).strict(),outputSchema:operationSchema},
+    inputSchema:z.object({...edit,accountRef}).strict(),outputSchema:operationSchema},
   inbora_send_reply:{description:'Submit text once within the connected client\'s current account, collection range and global budgets. operationId is the durable command ID. After timeout/restart query it; never retry with a new ID.',
-    inputSchema:z.object({...edit,text:z.string().min(1).max(2000)}).strict(),outputSchema:operationSchema},
+    inputSchema:z.object({...edit,accountRef,text:z.string().min(1).max(2000)}).strict(),outputSchema:operationSchema},
   inbora_get_operation:{description:'Query a previously accepted operation, including across disconnect/restart, without replay. Revocation redacts stored private results.',
     inputSchema:z.object(operation).strict(),outputSchema:operationSchema},
   inbora_close_reply:{description:'Release only this assistant session\'s matching editing lease. Preserves saved drafts and existing intents.',
-    inputSchema:z.object({...operation,eventId:id,generation:count}).strict(),outputSchema:operationSchema},
+    inputSchema:z.object({...operation,accountRef,eventId:id,generation:count}).strict(),outputSchema:operationSchema},
 } satisfies AssistantToolRegistry;
 export type AssistantTool=keyof typeof assistantTools;
