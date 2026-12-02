@@ -2,9 +2,15 @@ import * as React from "react";
 import { ActivityIcon, ArrowRightIcon, LayersIcon, PlusIcon, SearchIcon } from "lucide-react";
 import { DEFAULT_ACCOUNT_ID } from "../../../src/contracts/account.js";
 import type { AnalyticsSummary } from "../../../src/contracts/analytics.js";
-import type { AccountSummary, Status } from "@/api";
+import {
+  requestForAccount,
+  type AccountSummary,
+  type SchedulerRuntimeSnapshot,
+  type Status,
+} from "@/api";
 import type { DesktopPageId } from "@/components/AppSidebar";
 import { QuotaProgress } from "@/components/DataWidgets";
+import { describeAccountPulse } from "@/components/FleetSchedulerCard";
 import { AccountAvatar, PLATFORM_META, normalizePlatformId } from "@/components/PlatformBadge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -18,16 +24,18 @@ import {
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import { compactTime } from "@/presentation";
+import { compactTime, time } from "@/presentation";
 
 export interface OverviewAccountMatrixProps {
   status: Status;
   accounts: AccountSummary[];
   analytics: AnalyticsSummary | null;
   activeAccountRef?: string;
+  scheduler?: SchedulerRuntimeSnapshot | null | undefined;
   busy: string;
   pendingAutoReply: boolean | null;
   onToggleAuto: (enabled: boolean) => void | Promise<void>;
+  onToggleAccountAuto?: ((accountRef: string, enabled: boolean) => void | Promise<void>) | undefined;
   onNavigate: (page: DesktopPageId) => void;
   onOpenAddAccount?: (() => void) | undefined;
   onOpenAccountDetail?: ((account: AccountSummary) => void) | undefined;
@@ -38,25 +46,33 @@ export function OverviewAccountMatrix({
   accounts,
   analytics,
   activeAccountRef,
+  scheduler,
   busy,
   pendingAutoReply,
   onToggleAuto,
+  onToggleAccountAuto,
   onNavigate,
   onOpenAddAccount,
   onOpenAccountDetail,
 }: OverviewAccountMatrixProps): React.ReactElement {
   const [accFilter, setAccFilter] = React.useState("");
+  const [pendingByAccount, setPendingByAccount] = React.useState<Record<string, boolean>>({});
 
   const resolvedActiveRef = activeAccountRef?.trim() || DEFAULT_ACCOUNT_ID;
   const isViewingPrimary = resolvedActiveRef === DEFAULT_ACCOUNT_ID;
   const sendBudget = isViewingPrimary ? status.budgets.find((b) => b.kind === "SEND") : undefined;
   const hasPolicy = isViewingPrimary && Boolean(status.automation?.replyPolicy);
-  const emergencyStopped = Boolean(status.automation?.emergencyStopped || status.paused);
+  const emergencyStopped = Boolean(
+    status.automation?.emergencyStopped || status.paused || scheduler?.pausedByEmergency,
+  );
   const primaryAutoOn = isViewingPrimary && status.configuredMode === "LIMITED_AUTO" && hasPolicy;
   const effectivePrimaryAuto = isViewingPrimary ? (pendingAutoReply ?? primaryAutoOn) : false;
 
   const breakdownMap = new Map(
     (analytics?.accountBreakdown ?? []).map((row) => [row.accountId, row]),
+  );
+  const pulseMap = new Map(
+    (scheduler?.accounts ?? []).map((item) => [item.accountId, item]),
   );
 
   const fallbackPrimary: AccountSummary = {
@@ -179,18 +195,68 @@ export function OverviewAccountMatrix({
                     ? "异常"
                     : "已暂停";
 
+              const pulse = pulseMap.get(acc.accountRef) ?? pulseMap.get(acc.id);
+              const resolvedTier = pulse?.effectiveTier ?? pulse?.configuredTier;
               const tierLabel =
                 pf.runtimeKind === "OFFICIAL_API"
                   ? "官方直连"
                   : pf.runtimeKind === "FOREGROUND_UIA"
                     ? "桌面协作"
-                    : "持续在线";
+                    : resolvedTier === "ROTATING"
+                      ? "轮转节能"
+                      : resolvedTier === "RESIDENT"
+                        ? "常驻值守"
+                        : "持续在线";
 
-              const canToggleRow = isLivePrimary;
-              const switchChecked = isLivePrimary ? effectivePrimaryAuto : acc.autoReplyEnabled;
-              const switchDisabled = canToggleRow
-                ? pendingAutoReply !== null || Boolean(busy) || !hasPolicy || emergencyStopped
-                : true;
+              const isViewingThisAccount = acc.accountRef === resolvedActiveRef;
+              const viewingThisAutoOn =
+                isViewingThisAccount &&
+                status.configuredMode === "LIMITED_AUTO" &&
+                Boolean(status.automation?.replyPolicy);
+              const rowHasPolicy = isLivePrimary
+                ? hasPolicy
+                : isViewingThisAccount && Boolean(status.automation?.replyPolicy);
+              const rowEligible = isLivePrimary
+                ? !emergencyStopped && hasPolicy
+                : acc.status === "ACTIVE" &&
+                  !emergencyStopped &&
+                  Boolean(pulse?.autoReplyReady || rowHasPolicy);
+              const pendingRow = pendingByAccount[acc.accountRef];
+              const isRowPending =
+                pendingRow !== undefined ||
+                ((isLivePrimary || isViewingThisAccount) && pendingAutoReply !== null);
+              const switchChecked =
+                pendingRow ??
+                (isLivePrimary
+                  ? effectivePrimaryAuto
+                  : isViewingThisAccount
+                    ? (pendingAutoReply ?? viewingThisAutoOn)
+                    : acc.autoReplyEnabled);
+              const switchDisabled = isRowPending || Boolean(busy) || !rowEligible;
+              const switchTitle = emergencyStopped
+                ? "全局急停生效中，已禁止自动回复切换"
+                : acc.status === "DISCONNECTED"
+                  ? "该账号已解绑，无法切换自动回复"
+                  : acc.status !== "ACTIVE"
+                    ? "该账号未启用，请先恢复连接"
+                    : isLivePrimary
+                      ? hasPolicy
+                        ? "切换主账号自动回复开关"
+                        : "请先在「自动化规则」完成自动回复授权"
+                      : rowEligible
+                        ? "切换该账号独立自动回复开关"
+                        : "请先完成通道校准与自动回复授权";
+
+              const pulseDisplay = scheduler
+                ? describeAccountPulse(acc, pulse, emergencyStopped)
+                : null;
+              const pulseText = pulseDisplay ? pulseDisplay.label : "状态同步中";
+              const pulseTitle = [
+                pulseDisplay?.detail,
+                pulse?.nextPollAt ? `下次巡检：${time(pulse.nextPollAt)}` : "",
+              ]
+                .filter(Boolean)
+                .join(" · ") || undefined;
 
               return (
                 <div
@@ -229,10 +295,13 @@ export function OverviewAccountMatrix({
                     </Badge>
                   </div>
 
-                  <div className="flex items-center gap-1.5 text-[11.5px] text-muted-foreground">
+                  <div
+                    className="flex items-center gap-1.5 text-[11.5px] text-muted-foreground"
+                    title={pulseTitle}
+                  >
                     <ActivityIcon className="size-3.5 shrink-0 text-muted-foreground" />
                     <span>{statusLabel}</span>
-                    <span>· 脉搏待接入</span>
+                    <span>· {pulseText}</span>
                   </div>
 
                   {isLivePrimary ? (
@@ -257,15 +326,29 @@ export function OverviewAccountMatrix({
                       checked={switchChecked}
                       disabled={switchDisabled}
                       onCheckedChange={(checked) => {
-                        if (canToggleRow) void onToggleAuto(checked);
+                        if (!rowEligible || isRowPending) return;
+                        if (isLivePrimary && !onToggleAccountAuto) {
+                          void onToggleAuto(checked);
+                          return;
+                        }
+                        const handler = onToggleAccountAuto
+                          ? () => onToggleAccountAuto(acc.accountRef, checked)
+                          : () =>
+                              requestForAccount(acc.accountRef, {
+                                command: "setAutomaticReply",
+                                enabled: checked,
+                              });
+                        setPendingByAccount((prev) => ({ ...prev, [acc.accountRef]: checked }));
+                        void Promise.resolve(handler()).finally(() => {
+                          setPendingByAccount((prev) => {
+                            if (!(acc.accountRef in prev)) return prev;
+                            const next = { ...prev };
+                            delete next[acc.accountRef];
+                            return next;
+                          });
+                        });
                       }}
-                      title={
-                        canToggleRow
-                          ? "主账号自动回复总开关"
-                          : isPrimary
-                            ? "请先切回主账号工作台后再调整主号开关"
-                            : "单号独立开关待后端接入"
-                      }
+                      title={switchTitle}
                       aria-label={`${acc.displayLabel} 自动回复开关`}
                     />
                     <Button

@@ -13,12 +13,19 @@ import { SystemSettingsView } from "@/views/SystemSettingsView";
 import type { useBusinessPrompts } from "@/useBusinessPrompts";
 import type { AuditRow } from "@/useWorkbenchRefresh";
 import type { AuthSessionState } from "@/auth-client";
-import type { AccountSummary, ActiveWorkbenchAccount, Inbox, Status } from "@/api";
+import type {
+  AccountSummary,
+  ActiveWorkbenchAccount,
+  DiagnosticsSnapshot,
+  Inbox,
+  Status,
+} from "@/api";
 
 export interface PageContentProps {
   page: Exclude<DesktopPageId, "inbox">;
   sessionKey: string;
   status: Status;
+  diagnostics?: DiagnosticsSnapshot | null | undefined;
   runtime: string;
   inboxSummary: Inbox;
   busy: string;
@@ -42,6 +49,8 @@ export interface PageContentProps {
   onSync: () => void;
   onSelectEvent: (eventId: string) => void;
   onToggleAuto: (enabled: boolean) => Promise<void>;
+  onToggleAccountAuto?: ((accountRef: string, enabled: boolean) => Promise<void>) | undefined;
+  onResourceTierChanged?: (() => void | Promise<void>) | undefined;
   onSelectWorkbenchAccount: (account: AccountSummary | null, options?: { stayOnPage?: boolean }) => void;
   onAccountsChanged?: ((accounts: AccountSummary[]) => void) | undefined;
   onOpenAddAccount?: (() => void) | undefined;
@@ -59,6 +68,7 @@ export function PageContent({
   page,
   sessionKey,
   status,
+  diagnostics,
   runtime,
   inboxSummary,
   busy,
@@ -82,6 +92,8 @@ export function PageContent({
   onSync,
   onSelectEvent,
   onToggleAuto,
+  onToggleAccountAuto,
+  onResourceTierChanged,
   onSelectWorkbenchAccount,
   onAccountsChanged,
   onOpenAddAccount,
@@ -105,10 +117,16 @@ export function PageContent({
           activeAccountRef={activeAccount?.accountRef ?? DEFAULT_ACCOUNT_ID}
           accounts={accounts}
           audit={audit}
+          scheduler={diagnostics?.scheduler ?? null}
           onNavigate={onNavigate}
           onSync={onSync}
           onSelectEvent={onSelectEvent}
           onToggleAuto={(enabled) => act("更新自动回复", () => onToggleAuto(enabled))}
+          onToggleAccountAuto={
+            onToggleAccountAuto
+              ? (accountRef, enabled) => act("更新自动回复", () => onToggleAccountAuto(accountRef, enabled))
+              : undefined
+          }
           onOpenAddAccount={onOpenAddAccount}
           onOpenAccountDetail={onOpenAccountDetail}
         />
@@ -124,6 +142,8 @@ export function PageContent({
           activeAccount={activeAccount}
           activeAccountRef={activeAccount?.accountRef}
           accounts={accounts}
+          scheduler={diagnostics?.scheduler ?? null}
+          onResourceTierChanged={onResourceTierChanged}
           onAccountsChanged={onAccountsChanged}
           onOpenAddAccount={onOpenAddAccount}
           onOpenAccountDetail={onOpenAccountDetail}
@@ -166,6 +186,8 @@ export function PageContent({
           tab={runtimeTab}
           onTabChange={onRuntimeTabChange}
           accounts={accounts}
+          scheduler={diagnostics?.scheduler ?? null}
+          fleetBrowserResources={diagnostics?.fleetBrowserResources ?? null}
         />
       );
     case "analytics":

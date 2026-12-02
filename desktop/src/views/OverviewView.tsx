@@ -17,6 +17,7 @@ import {
   requestForAccount,
   type AccountSummary,
   type Inbox,
+  type SchedulerRuntimeSnapshot,
   type Status,
 } from "@/api";
 import type { DesktopPageId } from "@/components/AppSidebar";
@@ -38,10 +39,12 @@ export interface OverviewViewProps {
   activeAccountRef?: string | null | undefined;
   accounts?: AccountSummary[];
   audit?: AuditRow[];
+  scheduler?: SchedulerRuntimeSnapshot | null | undefined;
   onNavigate: (page: DesktopPageId) => void;
   onSync: () => void | Promise<void>;
   onSelectEvent: (eventId: string) => void;
   onToggleAuto: (enabled: boolean) => void | Promise<void>;
+  onToggleAccountAuto?: ((accountRef: string, enabled: boolean) => void | Promise<void>) | undefined;
   onOpenAddAccount?: (() => void) | undefined;
   onOpenAccountDetail?: ((account: AccountSummary) => void) | undefined;
 }
@@ -70,10 +73,12 @@ export function OverviewView({
   activeAccountRef,
   accounts = [],
   audit = [],
+  scheduler,
   onNavigate,
   onSync,
   onSelectEvent,
   onToggleAuto,
+  onToggleAccountAuto,
   onOpenAddAccount,
   onOpenAccountDetail,
 }: OverviewViewProps): React.ReactElement {
@@ -428,9 +433,11 @@ export function OverviewView({
         accounts={accounts}
         analytics={analytics}
         activeAccountRef={resolvedAccountRef}
+        scheduler={scheduler}
         busy={busy}
         pendingAutoReply={pendingAutoReply}
         onToggleAuto={onToggleAuto}
+        onToggleAccountAuto={onToggleAccountAuto}
         onNavigate={onNavigate}
         onOpenAddAccount={onOpenAddAccount}
         onOpenAccountDetail={onOpenAccountDetail}

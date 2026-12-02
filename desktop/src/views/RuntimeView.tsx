@@ -3,6 +3,11 @@ import type * as React from 'react';
 import { DownloadIcon, ShieldAlertIcon, ShieldCheckIcon } from 'lucide-react';
 import { DiagnosticsPanel } from '@/DiagnosticsPanel';
 import { SecurityRuntimeDetails } from '@/SecurityRuntimeDetails';
+import {
+  FleetSchedulerCard,
+  describeAccountPulse,
+  formatNextPollTime,
+} from '@/components/FleetSchedulerCard';
 import { PageHeader } from '@/components/PageHeader';
 import { PLATFORM_META, PlatformMedallion, normalizePlatformId } from '@/components/PlatformBadge';
 import { Badge } from '@/components/ui/badge';
@@ -23,7 +28,15 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { Tabs, TabsList, TabsPanel, TabsTab } from '@/components/ui/tabs';
-import { capabilityNames, reasons, type AccountSummary, type Status } from '@/api';
+import {
+  capabilityNames,
+  reasons,
+  type AccountSummary,
+  type DiagnosticsSnapshot,
+  type FleetBrowserResourcesSnapshot,
+  type SchedulerRuntimeSnapshot,
+  type Status,
+} from '@/api';
 import { browserState, time } from '@/presentation';
 import { sanitizeCsvCell } from '@/views/AnalyticsView';
 import type { AuditRow } from '@/useWorkbenchRefresh';
@@ -38,6 +51,8 @@ export interface RuntimeViewProps {
   tab?: RuntimeTabId;
   onTabChange?: (tab: RuntimeTabId) => void;
   accounts?: AccountSummary[];
+  scheduler?: SchedulerRuntimeSnapshot | null | undefined;
+  fleetBrowserResources?: FleetBrowserResourcesSnapshot | null | undefined;
 }
 
 const AUDIT_EVENT_LABELS: Record<string, string> = {
@@ -172,8 +187,11 @@ export function RuntimeView({
   tab: controlledTab,
   onTabChange,
   accounts = [],
+  scheduler,
+  fleetBrowserResources,
 }: RuntimeViewProps): React.ReactElement {
   const [internalTab, setInternalTab] = useState<RuntimeTabId>('diagnostics');
+  const [liveDiagnostics, setLiveDiagnostics] = useState<DiagnosticsSnapshot | null>(null);
   const tab = controlledTab ?? internalTab;
   const setTab = (next: RuntimeTabId) => {
     setInternalTab(next);
@@ -181,6 +199,14 @@ export function RuntimeView({
   };
   const holds = status.securityHolds ?? [];
   const unresolvedSends = status.automation?.unresolvedSends ?? [];
+  const effectiveScheduler = scheduler ?? liveDiagnostics?.scheduler ?? null;
+  const effectiveFleetResources = fleetBrowserResources ?? liveDiagnostics?.fleetBrowserResources ?? null;
+  const emergencyStopped = Boolean(
+    effectiveScheduler?.pausedByEmergency || status.automation?.emergencyStopped || status.paused,
+  );
+  const pulseMap = new Map(
+    (effectiveScheduler?.accounts ?? []).map(item => [item.accountId, item]),
+  );
 
   function exportAuditCsv() {
     if (!audit.length || typeof URL === 'undefined' || typeof Blob === 'undefined') return;
@@ -282,6 +308,11 @@ export function RuntimeView({
             </Card>
           </CardFrame>
 
+          <FleetSchedulerCard
+            fleetBrowserResources={effectiveFleetResources}
+            scheduler={effectiveScheduler}
+          />
+
           <CardFrame>
             <CardFrameHeader>
               <CardFrameTitle>进程隔离与通道形态拓扑</CardFrameTitle>
@@ -297,13 +328,32 @@ export function RuntimeView({
                     <TableHead>接入平台</TableHead>
                     <TableHead>运行形态</TableHead>
                     <TableHead>隔离工作区</TableHead>
-                    <TableHead className="text-right">当前状态</TableHead>
+                    <TableHead>运行脉搏</TableHead>
+                    <TableHead className="text-right">下次巡检</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   {accounts.map(acc => {
                     const pid = normalizePlatformId(acc.platform);
                     const meta = PLATFORM_META[pid];
+                    const pulse = pulseMap.get(acc.accountRef) ?? pulseMap.get(acc.id);
+                    const hasLivePulse = Boolean(effectiveScheduler && pulse);
+                    const pulseDisplay = hasLivePulse
+                      ? describeAccountPulse(acc, pulse, emergencyStopped)
+                      : {
+                          label: acc.status === 'ACTIVE' ? '已启用' : acc.status === 'ERROR' ? '异常' : '已暂停',
+                          badgeVariant: (acc.status === 'ERROR' ? 'error' : 'secondary') as
+                            | 'error'
+                            | 'secondary',
+                        };
+                    const nextPollText =
+                      acc.status !== 'ACTIVE' || emergencyStopped
+                        ? '--'
+                        : pulse?.nextPollAt != null && pulse.nextPollAt > 0
+                          ? formatNextPollTime(pulse.nextPollAt)
+                          : pulse && (pulse.effectiveTier === 'RESIDENT' || pulse.transport === 'official_api')
+                            ? '持续待命'
+                            : '--';
                     return (
                       <TableRow key={acc.accountRef}>
                         <TableCell className="font-medium text-foreground">
@@ -321,13 +371,20 @@ export function RuntimeView({
                         <TableCell className="font-mono text-[11px] text-muted-foreground">
                           {acc.profileRef}
                         </TableCell>
-                        <TableCell className="text-right">
+                        <TableCell>
                           <Badge
-                            variant={acc.status === 'ACTIVE' ? 'secondary' : acc.status === 'ERROR' ? 'error' : 'secondary'}
+                            variant={pulseDisplay.badgeVariant}
                             size="sm"
+                            title={pulseDisplay.detail}
                           >
-                            {acc.status === 'ACTIVE' ? '已启用' : acc.status === 'ERROR' ? '异常' : '已暂停'}
+                            {pulseDisplay.label}
                           </Badge>
+                        </TableCell>
+                        <TableCell
+                          className="text-right text-xs text-muted-foreground tabular-nums"
+                          title={pulse?.nextPollAt ? time(pulse.nextPollAt) : undefined}
+                        >
+                          {nextPollText}
                         </TableCell>
                       </TableRow>
                     );
@@ -348,10 +405,13 @@ export function RuntimeView({
                     <TableCell className="font-mono text-[11px] text-muted-foreground">
                       按需独立隔离
                     </TableCell>
-                    <TableCell className="text-right">
+                    <TableCell>
                       <Badge variant="outline" size="sm">
                         未启用 · 待接入
                       </Badge>
+                    </TableCell>
+                    <TableCell className="text-right text-xs text-muted-foreground tabular-nums">
+                      --
                     </TableCell>
                   </TableRow>
                 </TableBody>
@@ -359,7 +419,9 @@ export function RuntimeView({
             </Card>
           </CardFrame>
 
-          {tab === 'diagnostics' && <DiagnosticsPanel />}
+          {tab === 'diagnostics' && (
+            <DiagnosticsPanel includeFleetCard={false} onSnapshot={setLiveDiagnostics} />
+          )}
         </TabsPanel>
 
         {/* Tab 2: Capabilities, Holds, SecurityRuntimeDetails */}
