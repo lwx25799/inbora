@@ -278,7 +278,8 @@ function finalizePreparedCommand(
   commandId:string,
   rhythmGate:PersistentRhythmGate,
   pipelineConfig:ResolvedReplyPipelineConfig,
-):void{
+  onCommitted?:(sentAt:number)=>void,
+):boolean{
   const command=c.authority.command(commandId);
   const updatedAt=c.authority.now();
   c.store.db.transaction(()=>{
@@ -292,8 +293,11 @@ function finalizePreparedCommand(
   }).immediate();
   if(command.intent_id!==null){
     rhythmGate.recordAction(c.store.accountId,pipelineConfig.rhythm,{intentId:command.intent_id});
-    c.platformStagger?.recordSent(c.browser.platformId,c.store.accountId,updatedAt);
+    if(onCommitted)onCommitted(updatedAt);
+    else c.platformStagger?.recordSent(c.browser.platformId,c.store.accountId,updatedAt);
+    return true;
   }
+  return false;
 }
 
 async function qualifyPolicyTarget(c:AutomaticReplyContext,grant:Grant<ReplyPolicy>,event:StoredEvent,signal:AbortSignal,allowVisionImage=false):Promise<void>{
@@ -312,13 +316,14 @@ async function qualifyPolicyTarget(c:AutomaticReplyContext,grant:Grant<ReplyPoli
 async function recoverUnpaidCommentRoot(c:AutomaticReplyContext,grant:Grant<ReplyPolicy>):Promise<void>{
   if(!c.automation.allowance(grant.version,'MODEL')||!c.automation.allowance(grant.version,'SEND'))return;
   const jobs=c.store.db.prepare(`SELECT j.event_id,j.context_version,j.grant_version,g.scope_json,g.scope_digest FROM automation_jobs j
+    JOIN inbound_events e ON e.id=j.event_id
     JOIN automation_grants g ON g.version=j.grant_version AND g.kind='AUTO_REPLY'
-    WHERE j.state='REVIEW' AND j.reason='COMMENT_REPLY_ROOT_NOT_UNIQUE' AND j.draft_version=0
+    WHERE e.account_id=? AND j.state='REVIEW' AND j.reason='COMMENT_REPLY_ROOT_NOT_UNIQUE' AND j.draft_version=0
     AND NOT EXISTS(SELECT 1 FROM grant_reservations r WHERE r.job_key=j.event_id AND r.kind IN ('MODEL','SEND'))
     AND NOT EXISTS(SELECT 1 FROM reply_drafts d WHERE d.event_id=j.event_id)
     AND NOT EXISTS(SELECT 1 FROM send_intents i WHERE i.event_id=j.event_id)
     AND NOT EXISTS(SELECT 1 FROM audit_events a WHERE a.event_type='AUTO_QUALIFICATION_RESUMED' AND a.entity_id=j.event_id)`)
-    .all() as {event_id:string;context_version:string;grant_version:number;scope_json:string;scope_digest:string}[];
+    .all(c.store.accountId) as {event_id:string;context_version:string;grant_version:number;scope_json:string;scope_digest:string}[];
   const {selection,route}=c.models.guard.current();
   for(const job of jobs){
     let previous:ReplyPolicy;
@@ -395,11 +400,19 @@ export async function runAutomaticReply(c:AutomaticReplyContext):Promise<Automat
       activePlatformAccountCount:resolveActivePlatformCount(),
       now:c.authority.now(),
     })??({allowed:true} as const);
+    const reserveStagger=()=>c.platformStagger?.reserve({
+      platformId:c.browser.platformId,
+      accountId:c.store.accountId,
+      activePlatformAccountCount:resolveActivePlatformCount(),
+      now:c.authority.now(),
+    });
     let nextWakeAtMs:number|null=null;
-    const heldJobs=c.store.db.prepare(`SELECT event_id,reason FROM automation_jobs WHERE state='REVIEW' AND draft_version=0
-      AND NOT EXISTS(SELECT 1 FROM grant_reservations r WHERE r.job_key=automation_jobs.event_id)
-      AND NOT EXISTS(SELECT 1 FROM reply_drafts d WHERE d.event_id=automation_jobs.event_id)
-      AND NOT EXISTS(SELECT 1 FROM send_intents i WHERE i.event_id=automation_jobs.event_id)`).all() as {event_id:string;reason:string}[];
+    const heldJobs=c.store.db.prepare(`SELECT j.event_id,j.reason FROM automation_jobs j
+      JOIN inbound_events e ON e.id=j.event_id
+      WHERE e.account_id=? AND j.state='REVIEW' AND j.draft_version=0
+      AND NOT EXISTS(SELECT 1 FROM grant_reservations r WHERE r.job_key=j.event_id)
+      AND NOT EXISTS(SELECT 1 FROM reply_drafts d WHERE d.event_id=j.event_id)
+      AND NOT EXISTS(SELECT 1 FROM send_intents i WHERE i.event_id=j.event_id)`).all(c.store.accountId) as {event_id:string;reason:string}[];
     for(const job of heldJobs)if((securityCandidateCodes.has(job.reason)||job.reason==='SECURITY_CHANNEL_HELD')&&
       c.automation.policyMatches(grant,c.store.event(job.event_id)))
       c.store.db.prepare("DELETE FROM automation_jobs WHERE event_id=? AND state='REVIEW' AND draft_version=0").run(job.event_id);
@@ -418,29 +431,46 @@ export async function runAutomaticReply(c:AutomaticReplyContext):Promise<Automat
       if(!s.allowed)wake=minWake(wake,s.deferUntilMs);
       return minWake(base,wake??c.authority.now());
     };
+    const hasPreparing=()=>Boolean(c.store.db.prepare(
+      "SELECT 1 FROM automation_jobs j JOIN inbound_events e ON e.id=j.event_id WHERE e.account_id=? AND j.state='PREPARING' LIMIT 1",
+    ).get(c.store.accountId));
     const rhythmRecovery=pipelineConfig.rhythm.profile==='off'?null:rhythmGate.evaluateOrTriggerCooloff(c.store.accountId,pipelineConfig.rhythm);
-    const staggerRecovery=evaluateStagger();
-    if((!rhythmRecovery||rhythmRecovery.allowed)&&staggerRecovery.allowed){
-      if(await recoverPolicyDraft(c.store,c.authority,c.automation,c.humanReplies,grant,c.beforeWork,c.models.guard,{
-        pipelineConfig,
-        attributionStore,
-        onIntentSubmitted:intentId=>{
-          const sentAt=c.authority.now();
-          rhythmGate.recordAction(c.store.accountId,pipelineConfig.rhythm,{intentId,actionAtMs:sentAt});
-          c.platformStagger?.recordSent(c.browser.platformId,c.store.accountId,sentAt);
-        },
-      })){
-        c.updated();return{processed:1,nextWakeAtMs:computeFollowUpWake(null)};
+    if(!rhythmRecovery||rhythmRecovery.allowed){
+      const staggerRecovery=reserveStagger();
+      if(!staggerRecovery||staggerRecovery.allowed){
+        let recoverySubmitted=false;
+        try{
+          if(await recoverPolicyDraft(c.store,c.authority,c.automation,c.humanReplies,grant,c.beforeWork,c.models.guard,{
+            pipelineConfig,
+            attributionStore,
+            onIntentSubmitted:intentId=>{
+              recoverySubmitted=true;
+              const sentAt=c.authority.now();
+              rhythmGate.recordAction(c.store.accountId,pipelineConfig.rhythm,{intentId,actionAtMs:sentAt});
+              if(staggerRecovery)staggerRecovery.commit(sentAt);
+              else c.platformStagger?.recordSent(c.browser.platformId,c.store.accountId,sentAt);
+            },
+          })){
+            c.updated();return{processed:1,nextWakeAtMs:computeFollowUpWake(null)};
+          }
+        }finally{
+          if(!recoverySubmitted)staggerRecovery?.release();
+        }
+      }else if(hasPreparing()){
+        nextWakeAtMs=minWake(nextWakeAtMs,staggerRecovery.deferUntilMs);
       }
-    }else if(c.store.db.prepare("SELECT 1 FROM automation_jobs WHERE state='PREPARING' LIMIT 1").get()){
-      if(rhythmRecovery&&!rhythmRecovery.allowed)nextWakeAtMs=minWake(nextWakeAtMs,rhythmRecovery.nextAllowedAt);
-      if(!staggerRecovery.allowed)nextWakeAtMs=minWake(nextWakeAtMs,staggerRecovery.deferUntilMs);
+    }else if(hasPreparing()){
+      nextWakeAtMs=minWake(nextWakeAtMs,rhythmRecovery.nextAllowedAt);
+      const staggerEval=evaluateStagger();
+      if(!staggerEval.allowed)nextWakeAtMs=minWake(nextWakeAtMs,staggerEval.deferUntilMs);
     }
     await recoverUnpaidCommentRoot(c,grant);
-    const readable=c.store.db.prepare(`SELECT event_id FROM automation_jobs WHERE state='REVIEW' AND reason IN ('DM_CONTENT_UNVERIFIED','OBSERVATION_DM_CONTENT_DOM_NOT_READY','COMMENT_ROOT_CONTEXT_REQUIRED','COMMENT_THREAD_CONTEXT_UNVERIFIED') AND draft_version=0
-      AND NOT EXISTS(SELECT 1 FROM grant_reservations r WHERE r.kind='MODEL' AND r.job_key=automation_jobs.event_id)
-      AND NOT EXISTS(SELECT 1 FROM audit_events a WHERE a.event_type='AUTO_QUALIFICATION_RESUMED' AND a.entity_id=automation_jobs.event_id)
-      AND NOT EXISTS(SELECT 1 FROM send_intents i WHERE i.event_id=automation_jobs.event_id)`).all() as {event_id:string}[];
+    const readable=c.store.db.prepare(`SELECT j.event_id FROM automation_jobs j
+      JOIN inbound_events e ON e.id=j.event_id
+      WHERE e.account_id=? AND j.state='REVIEW' AND j.reason IN ('DM_CONTENT_UNVERIFIED','OBSERVATION_DM_CONTENT_DOM_NOT_READY','COMMENT_ROOT_CONTEXT_REQUIRED','COMMENT_THREAD_CONTEXT_UNVERIFIED') AND j.draft_version=0
+      AND NOT EXISTS(SELECT 1 FROM grant_reservations r WHERE r.kind='MODEL' AND r.job_key=j.event_id)
+      AND NOT EXISTS(SELECT 1 FROM audit_events a WHERE a.event_type='AUTO_QUALIFICATION_RESUMED' AND a.entity_id=j.event_id)
+      AND NOT EXISTS(SELECT 1 FROM send_intents i WHERE i.event_id=j.event_id)`).all(c.store.accountId) as {event_id:string}[];
     for(const pending of readable)try{
       const event=c.store.event(pending.event_id);c.store.assertModelObservation(event.payload);
       if(event.payload.kind==='REPLY')commentThreadModelHistory(readCommentThreadContext(c.store,event.payload),event.payload);
@@ -502,14 +532,18 @@ export async function runAutomaticReply(c:AutomaticReplyContext):Promise<Automat
       break;
     }
     if(!selectedPre)return{processed:0,nextWakeAtMs};
-    const staggerBeforeSend=evaluateStagger();
-    if(!staggerBeforeSend.allowed){
+    const staggerBeforeSend=reserveStagger();
+    if(staggerBeforeSend&&!staggerBeforeSend.allowed){
       return{processed:0,nextWakeAtMs:minWake(nextWakeAtMs,staggerBeforeSend.deferUntilMs)};
     }
+    let staggerCommitted=false;
     const event=selectedPre.anchorEvent;
     const generation=c.authority.ownership(event).generation,context=c.authority.contextVersion(event),now=c.authority.now();
     if((selectedPre.ownershipGeneration!==null&&selectedPre.ownershipGeneration!==generation)||
-      (selectedPre.contextVersion!==null&&selectedPre.contextVersion!==context))return{processed:0,nextWakeAtMs};
+      (selectedPre.contextVersion!==null&&selectedPre.contextVersion!==context)){
+      staggerBeforeSend?.release();
+      return{processed:0,nextWakeAtMs};
+    }
     c.beforeWork();
     const security=securityRevision(c.store,event.payload.channel);
     c.store.db.prepare('INSERT INTO automation_jobs VALUES(?,?,?,?,?,?,NULL,NULL,?,?)').run(event.id,grant.version,'QUALIFYING',context,generation,0,now,now);
@@ -569,7 +603,10 @@ export async function runAutomaticReply(c:AutomaticReplyContext):Promise<Automat
             c.store.audit('AUTO_PIPELINE_EXACT_FAQ_MATCHED',event.id,{entryId:selectedPre.directFaqReply!.entryId,direct:true});
           }).immediate();
           await c.humanReplies.prepare(token,commandId);
-          finalizePreparedCommand(c,event.id,commandId,rhythmGate,latestFaqConfig);
+          if(finalizePreparedCommand(c,event.id,commandId,rhythmGate,latestFaqConfig,sentAt=>{
+            staggerCommitted=true;
+            staggerBeforeSend?.commit(sentAt);
+          }))staggerCommitted=true;
         }finally{c.authority.revoke(token);}
         return{processed:1,nextWakeAtMs:computeFollowUpWake(nextWakeAtMs)};
       }
@@ -728,7 +765,10 @@ export async function runAutomaticReply(c:AutomaticReplyContext):Promise<Automat
         }).immediate();
         callId=undefined;
         await c.humanReplies.prepare(token,commandId);
-        finalizePreparedCommand(c,event.id,commandId,rhythmGate,latestPipelineConfig);
+        if(finalizePreparedCommand(c,event.id,commandId,rhythmGate,latestPipelineConfig,sentAt=>{
+          staggerCommitted=true;
+          staggerBeforeSend?.commit(sentAt);
+        }))staggerCommitted=true;
       }finally{c.authority.revoke(token);}
       return{processed:1,nextWakeAtMs:computeFollowUpWake(nextWakeAtMs)};
     }catch(error){
@@ -758,5 +798,5 @@ export async function runAutomaticReply(c:AutomaticReplyContext):Promise<Automat
       if(shouldStopGlobally(code)){c.stop(code);return{processed:0,nextWakeAtMs:null};}
       c.store.audit('AUTO_REPLY_STOPPED',event.id);
       return{processed:0,nextWakeAtMs};
-    }finally{c.modelPending.delete(event.id);c.updated();}
+    }finally{if(!staggerCommitted)staggerBeforeSend?.release();c.modelPending.delete(event.id);c.updated();}
 }

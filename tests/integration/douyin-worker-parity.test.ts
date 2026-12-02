@@ -367,11 +367,12 @@ test('Douyin Worker contracts, capabilities, workUrl, and runtimeWorkerMode pari
     await rm(root, { recursive: true, force: true });
   });
 
-  expect(runtimeWorkerMode(store, undefined)).toBe('browser');
-  expect(runtimeWorkerMode(store, '')).toBe('browser');
+  expect(runtimeWorkerMode(store, undefined)).toBeUndefined();
+  expect(runtimeWorkerMode(store, '')).toBeUndefined();
   expect(runtimeWorkerMode(store, '1')).toBe('browser');
   expect(runtimeWorkerMode(store, '0')).toBeUndefined();
 
+  vi.stubEnv('INBORA_BROWSER_WORKER', '1');
   const connector = createRuntimeConnector(root, store, 'synthetic');
   expect(connector.capabilities).toMatchObject({
     channels: ['COMMENT_NOTIFICATION', 'DIRECT_MESSAGE'],

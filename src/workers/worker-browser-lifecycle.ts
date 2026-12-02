@@ -89,10 +89,21 @@ export class WorkerBrowserLifecycle {
     requireSafe(this.browserMode === 'headless', 'LOGIN_RECOVERY_IN_PROGRESS');
   }
 
+  async assertNoUnsavedInput(): Promise<void> {
+    if (this.syntheticMode || !this.context) return;
+    for (const page of this.context.pages()) {
+      if (page.isClosed()) continue;
+      requireSafe(await hasNoUnsavedHumanInput(page), 'BROWSER_HAS_HUMAN_INPUT');
+    }
+  }
+
   async open(mode: 'headless' | 'headed' = 'headless', entryUrl?: string, resourcePolicy?: HeadlessResourcePolicy): Promise<void> {
     if (entryUrl !== undefined) requireSafe(isAllowedWorkerLoginUrl(this.platformId, entryUrl), 'INVALID_ORIGIN');
     requireSafe(!this.hooks.hasPrepared() && !this.sendWindow, 'WORKER_PREPARATION_IN_PROGRESS');
-    if ((this.syntheticOpen || this.context) && this.browserMode !== mode) await this.closeBrowser();
+    if ((this.syntheticOpen || this.context) && this.browserMode !== mode) {
+      await this.assertNoUnsavedInput();
+      await this.closeBrowser();
+    }
     if (this.syntheticMode) {
       if (!this.syntheticOpen || resourcePolicy !== undefined) {
         this.resourcePolicy = resourcePolicy ?? DEFAULT_HEADLESS_RESOURCE_POLICY;

@@ -610,3 +610,50 @@ test('AccountsView shows resource tier toggle for web accounts, dispatches setRe
     expect(officialHtml).not.toContain('轮转节能');
   }
 });
+
+test('AccountsView shows accurate resident notice when rotating tier keeps effectiveTier RESIDENT under <= 3 accounts', async () => {
+  const xhsAccount = makeAccount({
+    id: 'account_xhs_3',
+    accountRef: 'account_xhs_3',
+    platform: XIAOHONGSHU_PLATFORM_ID,
+    connector: XIAOHONGSHU_PLATFORM_ID,
+    displayLabel: '小红书三号',
+    profileRef: 'profiles/account_xhs_3',
+  });
+  const xhsActive = {
+    accountRef: xhsAccount.accountRef,
+    displayLabel: xhsAccount.displayLabel,
+    platform: XIAOHONGSHU_PLATFORM_ID,
+  };
+  setActiveWorkbenchAccount(xhsActive);
+  invokeMock.mockImplementation(async (_cmd, args) => {
+    const body = (args as { body?: { command?: string; action?: string } })?.body;
+    if (body?.action === 'listAccounts') return { accounts: [xhsAccount], schemaVersion: 4 };
+    if (body?.action === 'getAccountStatus') return { connected: true, connectorState: 'OPEN', calibrated: true };
+    if (body?.action === 'setResourceTier') {
+      return { accountId: xhsAccount.accountRef, tier: 'ROTATING', effectiveTier: 'RESIDENT' };
+    }
+    if (body?.command === 'getStatus') return baseStatus({ account: { id: xhsAccount.accountRef, identity: 'xhs-3' } });
+    return {};
+  });
+
+  const view = mount(AccountsView, {
+    status: baseStatus({ account: { id: xhsAccount.accountRef, identity: 'xhs-3' } }),
+    busy: '',
+    act: async (_label, fn) => fn(),
+    update: () => {},
+    activeAccount: xhsActive,
+    accounts: [xhsAccount],
+    webAccountStatus: { connected: true, connectorState: 'OPEN', calibrated: true },
+  });
+  try {
+    const rotatingBtn = findButtons(view.tree(), '轮转节能')[0]!;
+    (rotatingBtn.props.onClick as () => void)();
+    await vi.waitFor(() =>
+      expect(view.markup()).toContain('已保存「轮转节能」偏好；当前活跃网页号不超过 3 个，仍保持常驻值守。'),
+    );
+    expect(view.markup().replace(/<[^>]+>/gu, ' ')).not.toMatch(/RESIDENT|ROTATING/u);
+  } finally {
+    view.unmount();
+  }
+});

@@ -27,14 +27,15 @@ import {
 import { isEmergencyStopped, recordEmergencyStop } from '../storage/emergency-stop.js';
 import { hasActiveMediaUploads } from '../storage/media-asset-store.js';
 import { isWebBrowserAccount, ResourceTierStore } from '../storage/resource-tier-store.js';
-import type { EventStore } from '../storage/store.js';
+import { EventStore } from '../storage/store.js';
 import type { WorkerMode } from '../workers/worker-protocol.js';
 import {
   cleanupDeletedAccountFiles, collectAccountCleanupTargets, flushPendingAccountCleanups,
   hasCalibratedDouyinMapping, hasPendingCleanupOverlap,
 } from './account-cleanup.js';
+import { ASSISTANT_ALLOWED_ACCOUNT_COMMANDS } from './account-runtime-primitives.js';
 import { AccountWorkScheduler } from './account-work-scheduler.js';
-import type { WorkbenchAuthority } from './authority.js';
+import { WorkbenchAuthority } from './authority.js';
 import type { ClientCommand } from './contracts.js';
 import {
   createRuntimeConnector, createWorkerDispatchLedger, IsolatedDouyinConnector,
@@ -352,9 +353,34 @@ export class AccountController {
     const account = this.storage?.getAccount(accountId);
     requireSafe(account, 'ACCOUNT_NOT_FOUND');
     requireSafe(account.status === 'ACTIVE', account.status === 'DISCONNECTED' ? 'ACCOUNT_DISCONNECTED' : 'ACCOUNT_NOT_ACTIVE');
-    const operator = this.primaryAuthority.requireGuiControl(parentToken, 'READ');
+    let operator: ReturnType<WorkbenchAuthority['operator']>;
+    let assistantGrantVersion: number | null = null;
+    let checkReadOperator: () => void;
+    let checkControlOperator: () => void;
+    try {
+      operator = this.primaryAuthority.operator(parentToken, 'READ');
+      const primaryAssistantVer = this.primaryAuthority.assistantVersion(parentToken);
+      if (primaryAssistantVer !== null) {
+        requireSafe(ASSISTANT_ALLOWED_ACCOUNT_COMMANDS.has(command.command), 'ASSISTANT_PERMISSION_REQUIRED');
+        assistantGrantVersion = primaryAssistantVer;
+      }
+      checkReadOperator = () => { this.primaryAuthority.operator(parentToken, 'READ'); };
+      checkControlOperator = () => { this.primaryAuthority.requireGuiControl(parentToken, 'CONTROL'); };
+    } catch (primaryErr) {
+      if (primaryErr instanceof Blocked && primaryErr.code === 'ASSISTANT_PERMISSION_REQUIRED') throw primaryErr;
+      if (this.schemaVersion < 4) throw primaryErr;
+      const scopedStore = EventStore.scopedView(this.events, accountId);
+      const scopedAuth = new WorkbenchAuthority(scopedStore, this.now, accountId);
+      operator = scopedAuth.operator(parentToken, 'READ');
+      const scopedAssistantVer = scopedAuth.assistantVersion(parentToken);
+      requireSafe(scopedAssistantVer !== null, 'ASSISTANT_PERMISSION_REQUIRED');
+      requireSafe(ASSISTANT_ALLOWED_ACCOUNT_COMMANDS.has(command.command), 'ASSISTANT_PERMISSION_REQUIRED');
+      assistantGrantVersion = scopedAssistantVer;
+      checkReadOperator = () => { scopedAuth.operator(parentToken, 'READ'); };
+      checkControlOperator = () => { requireSafe(false, 'ASSISTANT_PERMISSION_REQUIRED'); };
+    }
     if (isOfficialApiPlatform(account.platform) && account.connector === account.platform) {
-      return this.official.dispatch(account, operator, command, () => { this.primaryAuthority.operator(parentToken, 'READ'); });
+      return this.official.dispatch(account, operator, command, checkReadOperator, assistantGrantVersion);
     }
     if (this.usesWebBrowser(account)) {
       requireSafe(!this.closingWebAccounts.has(accountId), 'ACCOUNT_OPERATION_IN_PROGRESS');
@@ -363,14 +389,15 @@ export class AccountController {
       return runtime.dispatch(
         operator,
         command,
-        () => { this.primaryAuthority.operator(parentToken, 'READ'); },
+        checkReadOperator,
         this.globalRecover ? async () => {
           this.recoveringWebAccounts.add(accountId);
           try {
             await recoverSecondaryGlobalEmergency({ events: this.events, primaryAccountId: this.primary.accountId, storage: this.storage, primaryAuthority: this.primaryAuthority, parentToken, now: this.now, onGlobalEmergencyResumed: () => this.onGlobalEmergencyResumed(), emitPrimaryUpdate: () => { this.updates.emit('update', this.primary.accountId, { event: 'status_updated' }); }, globalRecover: this.globalRecover });
           } finally { this.recoveringWebAccounts.delete(accountId); }
         } : undefined,
-        () => { this.primaryAuthority.requireGuiControl(parentToken, 'CONTROL'); },
+        checkControlOperator,
+        assistantGrantVersion,
       );
     }
     const connector = this.getMockConnector(accountId);
@@ -381,7 +408,7 @@ export class AccountController {
         event => this.updates.emit('update', accountId, { event }), auditPage);
       this.mockRuntimes.set(accountId, runtime);
     }
-    return runtime.dispatch(operator, command, () => { this.primaryAuthority.operator(parentToken, 'READ'); });
+    return runtime.dispatch(operator, command, checkReadOperator, assistantGrantVersion);
   }
 
   hasMultipleActiveAccounts(): boolean {

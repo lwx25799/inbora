@@ -266,7 +266,7 @@ export function AccountsView({
     const baselineSampledAt = schedulerSampledAt;
     setTierNotice('');
     void act(nextTier === 'RESIDENT' ? '切换为常驻值守' : '切换为轮转节能', async () => {
-      await setAccountResourceTier(expectedRef, nextTier);
+      const result = (await setAccountResourceTier(expectedRef, nextTier)) as { effectiveTier?: AccountResourceTier } | null | undefined;
       if (!mountedRef.current || latestRuntimeRef.current !== expectedRuntime) return;
       setTierOverrides(prev => ({
         ...prev,
@@ -275,7 +275,9 @@ export function AccountsView({
       setTierNotice(
         nextTier === 'RESIDENT'
           ? '已切换为「常驻值守」，该账号将保持在线随时响应。'
-          : '已切换为「轮转节能」，闲时将自动休眠释放浏览器内存。',
+          : result?.effectiveTier === 'RESIDENT'
+            ? '已保存「轮转节能」偏好；当前活跃网页号不超过 3 个，仍保持常驻值守。'
+            : '已切换为「轮转节能」，闲时将自动休眠释放浏览器内存。',
       );
       const nextStatus = await requestForAccount<Status>(expectedRef, {
         command: 'getStatus',

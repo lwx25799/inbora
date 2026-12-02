@@ -610,6 +610,100 @@ describe('FleetSchedulerCard and multi-account scheduler UI', () => {
     }
   });
 
+  test('OverviewAccountMatrix distinguishes autoReplyActive from unrevoked grant, guards uncalibrated viewed accounts, and allows turning off', () => {
+    const accounts = [
+      makeAccount({ id: DEFAULT_ACCOUNT_ID, accountRef: DEFAULT_ACCOUNT_ID, displayLabel: '抖音主号' }),
+      makeAccount({
+        id: 'account_xhs_1',
+        accountRef: 'account_xhs_1',
+        platform: 'xiaohongshu',
+        connector: 'xiaohongshu',
+        displayLabel: '小红书休眠授权号',
+        autoReplyEnabled: true,
+      }),
+      makeAccount({
+        id: 'account_bili_1',
+        accountRef: 'account_bili_1',
+        platform: 'bilibili',
+        connector: 'bilibili',
+        displayLabel: 'B站未校准号',
+        autoReplyEnabled: true,
+      }),
+    ];
+    const baseScheduler = makeScheduler();
+    const scheduler: SchedulerRuntimeSnapshot = {
+      ...baseScheduler,
+      accounts: [
+        baseScheduler.accounts[0]!,
+        { ...baseScheduler.accounts[1]!, autoReplyReady: true, autoReplyActive: false },
+        { ...baseScheduler.accounts[2]!, autoReplyReady: false, autoReplyActive: true },
+      ],
+    };
+    const baseStatusWithPolicy = makeStatus();
+    const viewedUncalibratedStatus = makeStatus({
+      account: { id: 'account_bili_1', identity: 'bili-1' },
+      configuredMode: 'MANUAL',
+      automation: baseStatusWithPolicy.automation,
+    });
+    const view = mount(OverviewAccountMatrix, {
+      status: viewedUncalibratedStatus,
+      activeAccountRef: 'account_bili_1',
+      accounts,
+      analytics: null,
+      scheduler,
+      busy: '',
+      pendingAutoReply: null,
+      onToggleAuto: () => {},
+      onNavigate: () => {},
+    });
+    try {
+      const switches = findElements(
+        view.tree(),
+        el => typeof el.props['aria-label'] === 'string' && String(el.props['aria-label']).includes('自动回复开关'),
+      );
+      const xhsSwitch = switches.find(s => s.props['aria-label'] === '小红书休眠授权号 自动回复开关')!;
+      const biliSwitch = switches.find(s => s.props['aria-label'] === 'B站未校准号 自动回复开关')!;
+      // Unrevoked grant in MANUAL mode renders checked=false instead of misreading acc.autoReplyEnabled
+      expect(xhsSwitch.props.checked).toBe(false);
+      expect(xhsSwitch.props.disabled).toBe(false);
+      // Uncalibrated active row remains turn-off-able
+      expect(biliSwitch.props.checked).toBe(true);
+      expect(biliSwitch.props.disabled).toBe(false);
+    } finally {
+      view.unmount();
+    }
+
+    const uncalibratedOffScheduler: SchedulerRuntimeSnapshot = {
+      ...scheduler,
+      accounts: [
+        scheduler.accounts[0]!,
+        scheduler.accounts[1]!,
+        { ...scheduler.accounts[2]!, autoReplyReady: false, autoReplyActive: false },
+      ],
+    };
+    const offView = mount(OverviewAccountMatrix, {
+      status: viewedUncalibratedStatus,
+      activeAccountRef: 'account_bili_1',
+      accounts,
+      analytics: null,
+      scheduler: uncalibratedOffScheduler,
+      busy: '',
+      pendingAutoReply: null,
+      onToggleAuto: () => {},
+      onNavigate: () => {},
+    });
+    try {
+      const biliSwitch = findElements(
+        offView.tree(),
+        el => el.props['aria-label'] === 'B站未校准号 自动回复开关',
+      )[0]!;
+      expect(biliSwitch.props.checked).toBe(false);
+      expect(biliSwitch.props.disabled).toBe(true);
+    } finally {
+      offView.unmount();
+    }
+  });
+
   test('DiagnosticsPanel mounts FleetSchedulerCard when diagnostics snapshot includes fleet and scheduler data', async () => {
     vi.stubGlobal('window', {
       addEventListener: () => {},

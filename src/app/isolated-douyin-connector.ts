@@ -8,7 +8,7 @@ import type { BrowserMode } from '../contracts/browser-resources.js';
 import type { WorkerResourcePolicy, WorkerSendBinding } from '../contracts/browser-worker.js';
 import type { ManualRecoveryCommand, ManualRecoveryResult } from '../contracts/manual-recovery.js';
 import {
-  Blocked, digest, eventBinding, requireSafe, targetKey,
+  Blocked, DEFAULT_ACCOUNT_ID, digest, eventBinding, requireSafe, targetKey,
   type Channel, type Draft, type InboundEvent, type SendProof, type TargetSnapshot,
 } from '../core/contracts.js';
 import { evidenceSchema, recordEvidence } from '../observability/evidence.js';
@@ -99,9 +99,15 @@ export function createWorkerDispatchLedger(store: EventStore): WorkerDispatchLed
   };
 }
 
-export function runtimeWorkerMode(_store: EventStore, override = process.env.INBORA_BROWSER_WORKER): WorkerMode | undefined {
+export function runtimeWorkerMode(store: EventStore, override = process.env.INBORA_BROWSER_WORKER): WorkerMode | undefined {
   if (override === '0') return undefined;
-  return 'browser';
+  if (override === '1') return 'browser';
+  if (store.accountId !== DEFAULT_ACCOUNT_ID) return 'browser';
+  if (store.schemaVersion() === 4 && store.db.prepare(`SELECT 1 FROM accounts
+    WHERE status='ACTIVE' AND platform=? AND connector=? AND id<>? LIMIT 1`).get(DOUYIN_PLATFORM_ID, DOUYIN_PLATFORM_ID, DEFAULT_ACCOUNT_ID)) {
+    return 'browser';
+  }
+  return undefined;
 }
 
 export function createRuntimeConnector(root: string, store: EventStore, workerMode: WorkerMode): IsolatedDouyinConnector;
@@ -273,6 +279,11 @@ export class IsolatedDouyinConnector implements PlatformConnector {
     requireSafe(!this.closing, 'BROWSER_CLOSED');
     check?.();
     signal?.throwIfAborted();
+    if (this.resourceIdentity().open && this.activeBrowserMode !== 'headed') {
+      await this.host.assertNoUnsavedInput();
+      check?.();
+      signal?.throwIfAborted();
+    }
     if (this.resourceIdentity().open || this.opening) await this.shutdownWorkerProcess();
     check?.();
     signal?.throwIfAborted();
@@ -291,6 +302,9 @@ export class IsolatedDouyinConnector implements PlatformConnector {
 
   async finishLoginRecovery(): Promise<boolean> {
     if (!this.recoveringLogin) return false;
+    if (this.resourceIdentity().open && this.activeBrowserMode !== 'headless') {
+      await this.host.assertNoUnsavedInput();
+    }
     this.finishingRecovery = true;
     this.recoveringLogin = false;
     this.autoFinishLogin = true;
@@ -313,6 +327,9 @@ export class IsolatedDouyinConnector implements PlatformConnector {
     this.finishingRecovery = true;
     try {
       if (!this.resourceIdentity().open || this.activeBrowserMode !== 'headless') {
+        if (this.resourceIdentity().open) {
+          await this.host.assertNoUnsavedInput();
+        }
         await this.shutdownWorkerProcess();
         await this.open('headless');
       }
@@ -445,6 +462,7 @@ export class IsolatedDouyinConnector implements PlatformConnector {
     }
     if (this.resourceIdentity().open) {
       if (this.activeBrowserMode === mode) return;
+      await this.host.assertNoUnsavedInput();
       await this.shutdownWorkerProcess();
       signal?.throwIfAborted();
       requireSafe(!this.closing, 'BROWSER_CLOSED');
@@ -615,11 +633,15 @@ export class IsolatedDouyinConnector implements PlatformConnector {
       this.lastPreviewPriority = { id: hint.conversationId, at: data.now() };
       await this.actor.run(async () => {
         signal.throwIfAborted();
+        requireSafe(!isEmergencyStopped(data.store), 'EMERGENCY_STOPPED');
         assertSecurityChannelClear(data.store, 'DIRECT_MESSAGE');
         const targetEvent = hint.display
           ? resolvePreviewDisplay(data.store, hint.eventId!, hint.display.source).event
           : hint.event ?? data.store.event(hint.eventId!).payload;
         const result = await this.invoke('DIRECT_MESSAGE', () => this.host.capturePreview(targetEvent, hint.ownId));
+        signal.throwIfAborted();
+        requireSafe(!isEmergencyStopped(data.store), 'EMERGENCY_STOPPED');
+        assertSecurityChannelClear(data.store, 'DIRECT_MESSAGE');
         if (result.changed) {
           data.store.audit('MESSAGE_DISPLAY_CHANGED', digest([this.accountId, `dm:${hint.conversationId}`]));
         }
@@ -651,14 +673,20 @@ export class IsolatedDouyinConnector implements PlatformConnector {
         await this.actor.run(async () => {
           for (const event of pendingByBinding.values()) {
             signal.throwIfAborted();
+            requireSafe(!isEmergencyStopped(data.store), 'EMERGENCY_STOPPED');
             assertSecurityChannelClear(data.store, 'DIRECT_MESSAGE');
             const result = await this.invoke('DIRECT_MESSAGE', () => this.host.capturePreview(event, config.ownId));
+            signal.throwIfAborted();
+            requireSafe(!isEmergencyStopped(data.store), 'EMERGENCY_STOPPED');
+            assertSecurityChannelClear(data.store, 'DIRECT_MESSAGE');
             if (result.changed && event.conversationId) {
               data.store.audit('MESSAGE_DISPLAY_CHANGED', digest([this.accountId, `dm:${event.conversationId}`]));
             }
           }
         }, 'background');
       }
+      signal.throwIfAborted();
+      requireSafe(!isEmergencyStopped(data.store), 'EMERGENCY_STOPPED');
       classifyStoredShares(data.store, this.root);
     } finally {
       if (!signal.aborted && hasCursorRow) {

@@ -70,7 +70,9 @@ export class AssistantFacade {
         assistant:assistantStore,
         assistantVersion:(tok:string)=>{
           try{
-            const opId=this.service.authority.operator(tok).id;
+            const opId=usesPrimaryAssistant
+              ? this.service.authority.operator(tok).id
+              : this.scopedAuthority(accountRef).operator(tok).id;
             return assistantStore.session(opId);
           }catch{return null;}
         },
@@ -126,10 +128,6 @@ export class AssistantFacade {
     const scopedAssistant=this.scopedAssistant(accountRef);
     if(scopedAssistant.active()||scopedAssistant.hasGrantHistory()){
       const grant=scopedAssistant.require(permission);
-      const primaryActive=primaryAssistant.active();
-      if(primaryActive){
-        return {grant,assistant:scopedAssistant,token:this.session(sessionId,primaryActive.version)};
-      }
       const scopedAuthority=this.scopedAuthority(accountRef);
       return {grant,assistant:scopedAssistant,token:this.session(sessionId,grant.version,scopedAuthority,accountRef)};
     }
@@ -181,7 +179,7 @@ export class AssistantFacade {
     }
     const id=request.input.operationId;
     const existing=this.service.store.db.prepare('SELECT 1 FROM assistant_operations WHERE operation_id=?').get(id);
-    if(!existing)requireSafe(this.pending.size<MAX_CONCURRENT_OPERATIONS,'ASSISTANT_BUSY');
+    if(!existing&&request.tool!=='inbora_emergency_stop')requireSafe(this.pending.size<MAX_CONCURRENT_OPERATIONS,'ASSISTANT_BUSY');
     if(!this.operations.begin(id,request.tool,request.input,grant.version,eventId))return this.operation(id);
     this.busy.set(token,(this.busy.get(token)??0)+1);
     // Acceptance is committed before starting asynchronous work. Repeated requests only query this record.

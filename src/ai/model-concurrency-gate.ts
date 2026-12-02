@@ -213,14 +213,12 @@ export class ModelConcurrencyGate {
     const queuedByPriority: Record<ModelCallPriority, number> = { HUMAN: 0, AUTO: 0, UTILITY: 0 };
     let coolingConnections = 0;
 
-    for (const [connectionId, bucket] of this.buckets) {
-      this.pruneCooldown(bucket, now);
+    for (const bucket of this.buckets.values()) {
       inFlightTotal += bucket.inFlight;
       queuedByPriority.HUMAN += laneSize(bucket.queues.HUMAN);
       queuedByPriority.AUTO += laneSize(bucket.queues.AUTO);
       queuedByPriority.UTILITY += laneSize(bucket.queues.UTILITY);
       if (bucket.cooldownUntil > now) coolingConnections += 1;
-      this.maybeCleanupBucket(connectionId, bucket, now);
     }
 
     return {

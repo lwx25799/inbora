@@ -35,7 +35,8 @@ const defaultMemoryPressure = () => {
 };
 const nextBackoffMs = (pollMs: number, failures: number) =>
   Math.min(MAX_BACKOFF_MS, Math.max(pollMs, MIN_ROTATING_INTERVAL_MS) * 2 ** Math.min(Math.max(failures, 1) - 1, 5));
-const isRotatingManaged = (slot: ManagedWebSlot) => slot.tier === 'ROTATING' && slot.pollIntervalMs() >= MIN_ROTATING_INTERVAL_MS;
+const isRotatingManaged = (slot: ManagedWebSlot) =>
+  slot.tier === 'ROTATING' && (slot.pollIntervalMs() === 0 || slot.pollIntervalMs() >= MIN_ROTATING_INTERVAL_MS);
 export const canHibernateSlot = (slot: ManagedWebSlot): boolean => isRotatingManaged(slot);
 export const canCollectSlot = (slot: ManagedWebSlot): boolean => slot.pollIntervalMs() > 0;
 export type SlotAcquirePriority = 'interactive' | 'background';
@@ -150,6 +151,7 @@ export class BrowserSlotScheduler {
   private readonly waitQueue: AcquireWaiter[] = [];
   private waiterSeq = 0;
   private drainingQueue = false;
+  private drainPending = false;
   private timer: ReturnType<typeof setInterval> | undefined;
   private ticking: Promise<void> | null = null;
   private startingTick = false;
@@ -173,7 +175,7 @@ export class BrowserSlotScheduler {
     return underPressure ? MEMORY_PRESSURE_SLOT_CAP : this.maxRotatingSlots;
   }
   private isOccupyingRotating(entry: SlotEntry): boolean {
-    return entry.slot.tier === 'ROTATING' && (entry.activeLeases > 0 || entry.turning || entry.slot.connector.resourceIdentity().open);
+    return isRotatingManaged(entry.slot) && (entry.activeLeases > 0 || entry.turning || entry.slot.connector.resourceIdentity().open);
   }
   private occupiedRotatingCount(): number {
     let count = 0;
@@ -291,7 +293,7 @@ export class BrowserSlotScheduler {
     for (const e of this.entries.values()) {
       const activeOpen = e.turning || e.activeLeases > 0 || e.slot.connector.resourceIdentity().open;
       if (e.slot.tier === 'RESIDENT') activeResidentCount++;
-      else if (e.slot.pollIntervalMs() < MIN_ROTATING_INTERVAL_MS) { if (activeOpen) activeResidentCount++; }
+      else if (!isRotatingManaged(e.slot)) { if (activeOpen) activeResidentCount++; }
       else if (activeOpen) activeRotatingSlots++;
       else if (e.hibernating) hibernatingCount++;
     }
@@ -370,43 +372,50 @@ export class BrowserSlotScheduler {
   }
 
   private async drainAcquireQueue(): Promise<void> {
-    if (this.drainingQueue) return;
+    if (this.drainingQueue) {
+      this.drainPending = true;
+      return;
+    }
     this.drainingQueue = true;
     try {
-      while (this.waitQueue.length > 0) {
-        if (this.closed) { this.rejectWaiters('CLIENT_CLOSING'); break; }
-        if (this.isStopped()) { this.rejectWaiters('EMERGENCY_STOPPED'); break; }
-        this.waitQueue.sort((a, b) =>
-          (a.priority === b.priority ? 0 : a.priority === 'interactive' ? -1 : 1) || (a.seq - b.seq));
-        let grantedAny = false;
-        for (const waiter of [...this.waitQueue]) {
-          if (waiter.settled) { this.settleWaiter(waiter, { error: new Blocked('SLOT_ACQUIRE_CANCELLED') }); continue; }
-          const entry = this.entries.get(waiter.accountId);
-          if (!entry) {
-            this.settleWaiter(waiter, { error: new Blocked('SLOT_UNREGISTERED') });
-            continue;
-          }
-          const cap = this.currentRotatingCap();
-          let ready = entry.slot.tier === 'RESIDENT' || this.isOccupyingRotating(entry) || this.occupiedRotatingCount() < cap;
-          if (!ready) {
-            const evictable = [...this.entries.values()]
-              .filter(e => e !== entry && isRotatingManaged(e.slot) && !e.turning && !e.closing && e.activeLeases === 0 && e.slot.connector.resourceIdentity().open)
-              .sort((a, b) => (b.slot.nextDueAt() - a.slot.nextDueAt()) || ((a.lastActiveAt ?? 0) - (b.lastActiveAt ?? 0)));
-            for (const candidate of evictable) {
-              if (await this.tryHibernateEntry(candidate, this.now()) && this.occupiedRotatingCount() < this.currentRotatingCap()) {
-                ready = true;
-                break;
+      do {
+        this.drainPending = false;
+        while (this.waitQueue.length > 0) {
+          if (this.closed) { this.rejectWaiters('CLIENT_CLOSING'); break; }
+          if (this.isStopped()) { this.rejectWaiters('EMERGENCY_STOPPED'); break; }
+          this.waitQueue.sort((a, b) =>
+            (a.priority === b.priority ? 0 : a.priority === 'interactive' ? -1 : 1) || (a.seq - b.seq));
+          let grantedAny = false;
+          for (const waiter of [...this.waitQueue]) {
+            if (waiter.settled) { this.settleWaiter(waiter, { error: new Blocked('SLOT_ACQUIRE_CANCELLED') }); continue; }
+            const entry = this.entries.get(waiter.accountId);
+            if (!entry) {
+              this.settleWaiter(waiter, { error: new Blocked('SLOT_UNREGISTERED') });
+              continue;
+            }
+            const cap = this.currentRotatingCap();
+            let ready = !isRotatingManaged(entry.slot) || this.isOccupyingRotating(entry) || this.occupiedRotatingCount() < cap;
+            if (!ready) {
+              const evictable = [...this.entries.values()]
+                .filter(e => e !== entry && isRotatingManaged(e.slot) && !e.turning && !e.closing && e.activeLeases === 0 && e.slot.connector.resourceIdentity().open)
+                .sort((a, b) => (b.slot.nextDueAt() - a.slot.nextDueAt()) || ((a.lastActiveAt ?? 0) - (b.lastActiveAt ?? 0)));
+              for (const candidate of evictable) {
+                if (await this.tryHibernateEntry(candidate, this.now()) && this.occupiedRotatingCount() < this.currentRotatingCap()) {
+                  ready = true;
+                  break;
+                }
               }
             }
+            if (!ready) continue;
+            this.settleWaiter(waiter, { lease: this.createLease(entry) });
+            grantedAny = true;
+            break;
           }
-          if (!ready) continue;
-          this.settleWaiter(waiter, { lease: this.createLease(entry) });
-          grantedAny = true;
-          break;
+          if (!grantedAny) break;
         }
-        if (!grantedAny) break;
-      }
+      } while (this.drainPending && this.waitQueue.length > 0);
     } finally {
+      this.drainPending = false;
       this.drainingQueue = false;
     }
   }

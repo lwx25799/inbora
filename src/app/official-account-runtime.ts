@@ -16,13 +16,15 @@ import { readAccountCollectionConfig } from '../storage/resource-tier-store.js';
 import { EventStore } from '../storage/store.js';
 import {
   AccountDialogLeaseTracker, DEFAULT_DIALOG_LEASE_RENEW_INTERVAL_MS, deliverAccountCommand,
+  ensureRuntimeSession, type RuntimeSessionState,
 } from './account-runtime-primitives.js';
 import {
-  type AccountWorkScheduler, isAccountAutoReplyReady, observeSourceWithProgress,
+  type AccountWorkScheduler, hasPendingAutoReplyWork, isAccountAutoReplyReady, observeSourceWithProgress,
   resolveSharedModelState, runAccountAutoReplyTurn,
 } from './account-work-scheduler.js';
 import { WorkbenchAuthority } from './authority.js';
 import type { ClientCommand, SendParams } from './contracts.js';
+import { readDiagnostics } from './diagnostics.js';
 import { HumanFollowups } from './human-followup.js';
 import { HumanReplyWorkflow } from './human-reply-workflow.js';
 import { markInboxRead } from './inbox-read-state.js';
@@ -97,6 +99,7 @@ export function dispatchOfflineOfficialRead(
   readAudit: (store: EventStore, page: number) => unknown,
 ): unknown {
   const supported = command.command === 'getStatus'
+    || command.command === 'getDiagnostics'
     || command.command === 'getInbox'
     || command.command === 'getThread'
     || command.command === 'getAudit'
@@ -154,6 +157,9 @@ export function dispatchOfflineOfficialRead(
       }
       case 'getInbox':
         return queries.inbox(command);
+      case 'getDiagnostics':
+        readonlyAuthority.operator(token, 'READ');
+        return readDiagnostics(store, account.id);
       case 'getThread': {
         const shared = sharedModels();
         return {
@@ -222,11 +228,15 @@ export class OfficialAccountRuntime {
   private automaticAbort = new AbortController();
   private readonly stopAbort = new AbortController();
   private modelController?: { primary: ModelProviderController; scoped: ModelProviderController };
-  private session?: { parentId: string; token: string; expiresAt: number };
+  private session?: RuntimeSessionState;
   private closing = false;
   private inboxRevision = 0;
   private lastLeaseRenewAt = 0;
   private connectedAt = 0;
+  private autoReplyDueAt: number | null = null;
+  private autoReplyIdleUntil = 0;
+  private lastAutoAttemptAt = 0;
+  private unsubBus: (() => void) | undefined;
   private readonly runtimeRoot: string;
 
   constructor(
@@ -264,8 +274,13 @@ export class OfficialAccountRuntime {
         isClosing: () => this.closing, emit: event => this.updated(event),
         track: task => this.track(task), errorCode: clientError,
       });
+      this.unsubBus = options.bus?.on('inbound_persisted', event => {
+        if (event.accountId === connector.accountId) this.autoReplyIdleUntil = 0;
+      });
       this.registerWorkScheduler();
     } catch (error) {
+      this.unsubBus?.();
+      this.unsubBus = undefined;
       store.close();
       throw error;
     }
@@ -296,6 +311,8 @@ export class OfficialAccountRuntime {
 
   async close(): Promise<void> {
     this.closing = true;
+    this.unsubBus?.();
+    this.unsubBus = undefined;
     this.options.workScheduler?.unregister(this.connector.accountId);
     this.abortNow('CLIENT_CLOSING');
     this.dialogs.close();
@@ -309,7 +326,12 @@ export class OfficialAccountRuntime {
     }
   }
 
-  dispatch(parent: ParentOperator, command: ClientCommand, checkOperator: () => void): Promise<unknown> {
+  dispatch(
+    parent: ParentOperator,
+    command: ClientCommand,
+    checkOperator: () => void,
+    assistantGrantVersion?: number | null,
+  ): Promise<unknown> {
     requireSafe(!this.closing, 'CLIENT_CLOSING');
     if (command.command === 'getAnalytics' || command.command === 'getAvatarPreview') {
       requireSafe(parent.expires_at > this.authority.now(), 'OPERATOR_EXPIRED');
@@ -321,17 +343,14 @@ export class OfficialAccountRuntime {
           : readAccountAvatarPreview(this.store, command.role, command.key),
       );
     }
-    if (this.session?.parentId !== parent.id || this.session.expiresAt <= this.authority.now()) {
-      if (this.session) this.authority.revoke(this.session.token);
-      const token = this.authority.issueSession(parent.permissions);
-      this.session = { parentId: parent.id, token, expiresAt: this.authority.operator(token).expires_at };
-    }
-    const { token } = this.session;
-    if (!isReadOnlySidecarCommand(command) && parent.expires_at > this.session.expiresAt) {
-      this.authority.renewTrustedSession(token);
-      this.session.expiresAt = this.authority.operator(token).expires_at;
-    }
-    return this.track(this.handle(token, command, checkOperator));
+    this.session = ensureRuntimeSession(
+      this.authority,
+      this.session,
+      parent,
+      assistantGrantVersion,
+      isReadOnlySidecarCommand(command),
+    );
+    return this.track(this.handle(this.session.token, command, checkOperator));
   }
 
   private track<T>(task: Promise<T>): Promise<T> {
@@ -349,6 +368,7 @@ export class OfficialAccountRuntime {
 
   private updated(event: string): void {
     this.inboxRevision++;
+    if (event === 'inbox_updated') this.autoReplyIdleUntil = 0;
     this.emit(event);
   }
 
@@ -410,6 +430,14 @@ export class OfficialAccountRuntime {
     return this.isConnected(true) && this.connectedAt > 0 ? this.connectedAt + intervalMs : null;
   }
 
+  private autoReplyNextDueAt(): number | null {
+    if (this.autoReplyDueAt !== null) return this.autoReplyDueAt;
+    if (!hasPendingAutoReplyWork(this.store)) return null;
+    const now = this.authority.now();
+    if (this.autoReplyIdleUntil > now) return this.autoReplyIdleUntil;
+    return this.lastAutoAttemptAt > 0 ? this.lastAutoAttemptAt + 1_000 : 0;
+  }
+
   private registerWorkScheduler(): void {
     const scheduler = this.options.workScheduler;
     if (!scheduler) return;
@@ -424,11 +452,14 @@ export class OfficialAccountRuntime {
       hibernating: false,
       getPulseState: () => {
         const progress = isKf ? this.options.progressStore?.get(accountId, 'official_sync') : null;
+        const ready = this.isConnected() && this.autoReplyReady();
         return {
           effectiveTier: null,
           configuredTier: null,
           hibernating: false,
-          autoReplyReady: this.isConnected() && this.autoReplyReady(),
+          autoReplyReady: ready,
+          autoReplyActive: ready && this.authority.mode() === 'LIMITED_AUTO'
+            && !this.authority.paused() && !isEmergencyStopped(this.store),
           ...(isKf
             ? {
                 ...(progress ? { lastSuccessAt: progress.lastSuccess, lastError: progress.lastError } : {}),
@@ -454,9 +485,12 @@ export class OfficialAccountRuntime {
             && !this.authority.paused()
             && !this.modelPending.size
             && this.autoReplyReady(),
+          nextDueAt: () => this.autoReplyNextDueAt(),
           run: async () => {
+            this.autoReplyDueAt = null;
+            this.lastAutoAttemptAt = this.authority.now();
             const shared = this.sharedModels();
-            return await runAccountAutoReplyTurn({
+            const res = await runAccountAutoReplyTurn({
               store: this.store,
               authority: this.authority,
               automation: this.automation,
@@ -483,6 +517,13 @@ export class OfficialAccountRuntime {
               platformStagger: this.options.platformStagger,
               activePlatformAccountCount: this.options.activePlatformAccountCount,
             });
+            if (res?.nextWakeAtMs !== undefined && res.nextWakeAtMs !== null) {
+              this.autoReplyDueAt = res.nextWakeAtMs;
+              this.autoReplyIdleUntil = 0;
+              return { nextWakeAtMs: res.nextWakeAtMs };
+            }
+            this.autoReplyIdleUntil = res?.processed === 0 ? this.authority.now() + 60_000 : 0;
+            return undefined;
           },
         },
         ...(isKf
@@ -591,6 +632,8 @@ export class OfficialAccountRuntime {
       case 'getStatus':
         for (const channel of connector.capabilities.channels) await this.refreshCapability(channel);
         return this.status(token);
+      case 'getDiagnostics':
+        return readDiagnostics(store, store.accountId);
       case 'observe': {
         requireSafe(!isEmergencyStopped(store), 'EMERGENCY_STOPPED');
         const startedAt = authority.now();
@@ -730,6 +773,7 @@ export class OfficialAccountRuntime {
           emit: event => this.emit(event),
           status: t => this.status(t),
         });
+        this.autoReplyIdleUntil = 0;
         this.options.bus?.emit({
           type: 'account_config_changed',
           accountId: this.connector.accountId,
@@ -780,6 +824,7 @@ export class OfficialAccountRuntime {
         }
         if (c.command === 'resume' && c.eventId === null) {
           if (authority.mode() === 'LIMITED_AUTO') {
+            this.autoReplyIdleUntil = 0;
             this.resetAutomaticAbort(false);
             this.options.workScheduler?.wake(this.connector.accountId, 'autoReply', authority.now());
           }

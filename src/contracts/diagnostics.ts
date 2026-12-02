@@ -18,6 +18,7 @@ export interface AccountPulseSnapshot {
   nextPollAt: number | null;
   lastError: string | null;
   autoReplyReady: boolean;
+  autoReplyActive?: boolean | undefined;
 }
 
 export interface ModelGateDiagnosticsSnapshot {

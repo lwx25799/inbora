@@ -44,7 +44,7 @@ import {
   type LifecycleControlCommand,
 } from "./service-guards.js";
 import { AccountDialogLeaseTracker, DEFAULT_DIALOG_LEASE_RENEW_INTERVAL_MS } from "./account-runtime-primitives.js";
-import { AccountWorkScheduler, isAccountAutoReplyReady } from "./account-work-scheduler.js";
+import { AccountWorkScheduler, hasPendingAutoReplyWork, isAccountAutoReplyReady } from "./account-work-scheduler.js";
 import { InboxSyncRunner } from "./inbox-sync-runner.js";
 import { OnlineKeeper } from "./online-keeper.js";
 import {
@@ -99,6 +99,7 @@ export class ClientService {
   private verification: VerificationScheduler | null = null;
   private autoTask: Promise<void> | null = null;
   private primaryAutoReplyDueAt: number | null = null;
+  private primaryAutoReplyIdleUntil = 0;
   private lastPrimaryLeaseRenewAt = 0;
   private lastPrimaryKeepaliveAt = 0;
   private lastPrimaryAutoAttemptAt = 0;
@@ -257,6 +258,7 @@ export class ClientService {
         cancelMaintenance: () => this.maintenance.cancel(),
         onInboxUpdated: () => {
           this.inboxRevision++;
+          this.primaryAutoReplyIdleUntil = 0;
           this.emit("inbox_updated");
           this.workScheduler.wake(this.accountId, "autoReply", this.now());
         },
@@ -289,11 +291,10 @@ export class ClientService {
   }
   private primaryAutoReplyNextDueAt(): number | null {
     if (this.primaryAutoReplyDueAt !== null) return this.primaryAutoReplyDueAt;
-    const hasWork = Boolean(
-      this.store.db.prepare("SELECT 1 FROM inbound_events WHERE account_id=? AND status='NEW' LIMIT 1").get(this.accountId)
-      || this.store.db.prepare("SELECT 1 FROM automation_jobs j JOIN inbound_events e ON e.id=j.event_id WHERE e.account_id=? AND j.state='PREPARING' LIMIT 1").get(this.accountId),
-    );
-    return hasWork ? this.lastPrimaryAutoAttemptAt + 1_000 : null;
+    if (!hasPendingAutoReplyWork(this.store)) return null;
+    const now = this.now();
+    if (this.primaryAutoReplyIdleUntil > now) return this.primaryAutoReplyIdleUntil;
+    return this.lastPrimaryAutoAttemptAt > 0 ? this.lastPrimaryAutoAttemptAt + 1_000 : 0;
   }
   private registerPrimaryWork(): void {
     this.workScheduler.register({
@@ -306,15 +307,18 @@ export class ClientService {
         const records = this.progressStore.listByAccount(this.accountId);
         const successes = records.map(r => r.lastSuccess).filter((v): v is number => typeof v === "number");
         const errors = records.map(r => r.lastError).filter((v): v is string => typeof v === "string" && v.length > 0);
+        const autoReplyReady = isAccountAutoReplyReady({
+          store: this.store, automation: this.automation, models: this.models,
+          keyPresent: Boolean(this.selectedModelState().applied?.keyPresent), modelId: this.projectedSettings().model,
+        });
         return {
           effectiveTier: effective, configuredTier: configured, hibernating: false,
           ...(successes.length > 0 ? { lastSuccessAt: Math.max(...successes) } : {}),
           nextPollAt: records.length > 0 ? Math.min(...records.map(r => r.nextAt)) : null,
           ...(errors.length > 0 ? { lastError: errors[0]! } : {}),
-          autoReplyReady: isAccountAutoReplyReady({
-            store: this.store, automation: this.automation, models: this.models,
-            keyPresent: Boolean(this.selectedModelState().applied?.keyPresent), modelId: this.projectedSettings().model,
-          }),
+          autoReplyReady,
+          autoReplyActive: this.authority.mode() === "LIMITED_AUTO" && !this.authority.paused()
+            && !isEmergencyStopped(this.store) && autoReplyReady,
         };
       },
       works: {
@@ -337,12 +341,18 @@ export class ClientService {
             this.lastPrimaryAutoAttemptAt = this.now();
             this.maintenance.cancel();
             const task = this.runAutomaticReplyTurn();
-            this.autoTask = task.then(() => {});
+            this.autoTask = task.then(() => {}, () => {});
             try {
               const res = await task;
               if (res.nextWakeAtMs !== null) {
                 this.primaryAutoReplyDueAt = res.nextWakeAtMs;
+                this.primaryAutoReplyIdleUntil = 0;
                 return { nextWakeAtMs: res.nextWakeAtMs };
+              }
+              if (res.processed === 0) {
+                this.primaryAutoReplyIdleUntil = this.now() + 60_000;
+              } else {
+                this.primaryAutoReplyIdleUntil = 0;
               }
               return undefined;
             } finally { this.autoTask = null; this.maintainEvidence(); }
@@ -427,9 +437,10 @@ export class ClientService {
           `UPDATE manual_send_commands SET status='FAILED_BEFORE_CLICK',reason=?
            WHERE command_id IN (SELECT command_id FROM policy_commands) AND intent_id IS NULL
            AND status IN ('PREPARING','QUEUED','PREFLIGHT','PREVIEW')
+           AND EXISTS (SELECT 1 FROM inbound_events e WHERE e.id=manual_send_commands.event_id AND e.account_id=?)
            AND NOT EXISTS (SELECT 1 FROM send_intents i WHERE i.event_id=manual_send_commands.event_id)`,
         )
-        .run(reason);
+        .run(reason, this.accountId);
     }
   }
   private suspendForVisible(stopUnsubmitted = true): void {
@@ -569,8 +580,8 @@ export class ClientService {
   async dispatch(token: string, raw: unknown, accountRef = this.accountId): Promise<unknown> {
     requireSafe(!this.closing, "CLIENT_CLOSING");
     const c = commandSchema.parse(raw);
-    if (c.command === "getAnalytics" || c.command === "getAvatarPreview") this.authority.checkReadOnlyOperator(token); else if (c.command !== "accounts") this.authority.operator(token);
     if (accountRef !== this.accountId) return this.accounts.dispatchMock(accountRef, token, c);
+    if (c.command === "getAnalytics" || c.command === "getAvatarPreview") this.authority.checkReadOnlyOperator(token); else if (c.command !== "accounts") this.authority.operator(token);
     this.accounts.assertPrimaryDispatchAllowed(c.command);
     if (c.command === "emergencyStop") {
       this.authority.operator(token, "CONTROL");
@@ -697,8 +708,11 @@ export class ClientService {
       case "clearModelKey":
       case "setKeyStorage":
       case "configureAi":
-      case "authorizeAi":
-        return handleConfigWriteCommand(token, c as ConfigWriteCommand, this.configContext());
+      case "authorizeAi": {
+        const res = await handleConfigWriteCommand(token, c as ConfigWriteCommand, this.configContext());
+        this.primaryAutoReplyIdleUntil = 0;
+        return res;
+      }
       case "resumeAutomation":
         this.authority.resumeAutomation(token, c.eventId);
         this.emit("takeover_updated");

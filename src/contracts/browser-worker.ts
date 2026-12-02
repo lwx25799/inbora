@@ -88,6 +88,7 @@ export const WorkerCommandSchema = z.discriminatedUnion('action', [
   }).strict(),
   z.object({ action: z.literal('cancelPreparation'), handleId: z.uuid().optional() }).strict(),
   z.object({ action: z.literal('disposeTarget'), handleId: z.uuid() }).strict(),
+  z.object({ action: z.literal('assertNoUnsavedInput') }).strict(),
   z.object({ action: z.literal('shutdown') }).strict(),
 ]);
 export type WorkerCommand = z.infer<typeof WorkerCommandSchema>;

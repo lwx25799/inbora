@@ -27,15 +27,17 @@ import { BrowserWorkerHost } from '../workers/browser-worker-host.js';
 import type { WorkerMode } from '../workers/worker-protocol.js';
 import {
   AccountDialogLeaseTracker, DEFAULT_DIALOG_LEASE_RENEW_INTERVAL_MS, deliverAccountCommand,
+  ensureRuntimeSession, type RuntimeSessionState,
 } from './account-runtime-primitives.js';
 import {
   type AccountWorkScheduler, buildWebAccountPulseState, computeWebCollectNextDueAt,
-  computeWebVerifyNextDueAt, isAccountAutoReplyReady, observeSourceWithProgress,
+  computeWebVerifyNextDueAt, hasPendingAutoReplyWork, isAccountAutoReplyReady, observeSourceWithProgress,
   resolveSharedModelState, runAccountAutoReplyTurn,
 } from './account-work-scheduler.js';
 import { hasCalibratedDouyinMapping } from './account-cleanup.js';
 import { handleBrowserCommand } from './browser-command.js';
 import { BrowserService } from './browser-service.js';
+import { readDiagnostics } from './diagnostics.js';
 import { isAccountChangedEmergencyStopped, isPrimaryAccountActiveAndBound } from './douyin-account-identity.js';
 import { handleAiRuntimeCommand } from './ai-runtime-commands.js';
 import { WorkbenchAuthority } from './authority.js';
@@ -131,7 +133,7 @@ export class WebAccountRuntime {
   private automaticAbort = new AbortController();
   private stopAbort = new AbortController();
   private modelController?: { primary: ModelProviderController; scoped: ModelProviderController };
-  private session?: { parentId: string; token: string; expiresAt: number };
+  private session?: RuntimeSessionState;
   private slotHooks: { status: () => { hibernating: boolean; nextPollAt: number | null } | null; onConfig?: (() => void) | undefined } | undefined;
   private closing = false;
   private inboxRevision = 0;
@@ -139,6 +141,9 @@ export class WebAccountRuntime {
   private lastLeaseRenewAt = 0;
   private lastKeepaliveAt = 0;
   private lastFollowupVerifyAt = 0;
+  private autoReplyDueAt: number | null = null;
+  private autoReplyIdleUntil = 0;
+  private lastAutoAttemptAt = 0;
   private syncSlotRelease: (() => void) | undefined;
   private syncStartRowId = 0;
   private readonly runtimeRoot: string;
@@ -383,6 +388,7 @@ export class WebAccountRuntime {
     checkOperator: () => void,
     onGlobalRecover?: () => Promise<void>,
     checkControl?: () => void,
+    assistantGrantVersion?: number | null,
   ): Promise<unknown> {
     requireSafe(!this.closing, 'CLIENT_CLOSING');
     if (command.command === 'getAnalytics' || command.command === 'getAvatarPreview') {
@@ -395,17 +401,14 @@ export class WebAccountRuntime {
           : readAccountAvatarPreview(this.store, command.role, command.key),
       );
     }
-    if (this.session?.parentId !== parent.id || this.session.expiresAt <= this.authority.now()) {
-      if (this.session) this.authority.revoke(this.session.token);
-      const token = this.authority.issueSession(parent.permissions);
-      this.session = { parentId: parent.id, token, expiresAt: this.authority.operator(token).expires_at };
-    }
-    const { token } = this.session;
-    if (!isReadOnlySidecarCommand(command) && parent.expires_at > this.session.expiresAt) {
-      this.authority.renewTrustedSession(token);
-      this.session.expiresAt = this.authority.operator(token).expires_at;
-    }
-    return this.track(this.handle(token, command, checkOperator, onGlobalRecover, checkControl));
+    this.session = ensureRuntimeSession(
+      this.authority,
+      this.session,
+      parent,
+      assistantGrantVersion,
+      isReadOnlySidecarCommand(command),
+    );
+    return this.track(this.handle(this.session.token, command, checkOperator, onGlobalRecover, checkControl));
   }
 
   private track<T>(task: Promise<T>): Promise<T> {
@@ -431,6 +434,7 @@ export class WebAccountRuntime {
 
   private updated(event: string): void {
     this.inboxRevision++;
+    if (event === 'inbox_updated') this.autoReplyIdleUntil = 0;
     this.recheckInFlight();
     if (!this.sync.busy && this.syncSlotRelease) {
       this.emitNewInboundSince(this.syncStartRowId, this.syncStartSource);
@@ -478,13 +482,12 @@ export class WebAccountRuntime {
     return computeWebVerifyNextDueAt(this.store, this.authority.now(), this.lastFollowupVerifyAt);
   }
 
-  private hasPendingAutoReplyWork(): boolean {
-    const { db, accountId } = this.store;
-    return Boolean(
-      db.prepare("SELECT 1 FROM inbound_events WHERE account_id=? AND status='NEW' LIMIT 1").get(accountId)
-      || db.prepare(`SELECT 1 FROM automation_jobs j JOIN inbound_events e ON e.id=j.event_id
-        WHERE e.account_id=? AND j.state='PREPARING' LIMIT 1`).get(accountId),
-    );
+  private autoReplyNextDueAt(): number | null {
+    if (this.autoReplyDueAt !== null) return this.autoReplyDueAt;
+    if (!hasPendingAutoReplyWork(this.store)) return null;
+    const now = this.authority.now();
+    if (this.autoReplyIdleUntil > now) return this.autoReplyIdleUntil;
+    return this.lastAutoAttemptAt > 0 ? this.lastAutoAttemptAt + 1_000 : 0;
   }
 
   private async withInteractiveSlot<T>(signal: AbortSignal | undefined, work: () => Promise<T>): Promise<T> {
@@ -537,15 +540,22 @@ export class WebAccountRuntime {
       accountId,
       platformId: this.platformId,
       transport: 'browser',
-      getPulseState: () => buildWebAccountPulseState({
-        store: this.store,
-        runtimeRoot: this.runtimeRoot,
-        now: this.authority.now,
-        slotScheduler: this.options.slotScheduler,
-        slotHooksStatus: this.slotHooks?.status,
-        progressStore: this.options.progressStore,
-        autoReplyReady: this.autoReplyReady(),
-      }),
+      getPulseState: () => {
+        const ready = this.autoReplyReady();
+        return {
+          ...buildWebAccountPulseState({
+            store: this.store,
+            runtimeRoot: this.runtimeRoot,
+            now: this.authority.now,
+            slotScheduler: this.options.slotScheduler,
+            slotHooksStatus: this.slotHooks?.status,
+            progressStore: this.options.progressStore,
+            autoReplyReady: ready,
+          }),
+          autoReplyActive: ready && this.authority.mode() === 'LIMITED_AUTO'
+            && !this.authority.paused() && !isEmergencyStopped(this.store),
+        };
+      },
       works: {
         leaseRenew: {
           canRun: () => !this.closing && this.dialogs.hasAny(),
@@ -556,16 +566,22 @@ export class WebAccountRuntime {
           canRun: () => !this.closing && !isEmergencyStopped(this.store) && !this.connector.loginRecovery
             && !this.connector.manualRecoveryActive && this.authority.mode() === 'LIMITED_AUTO'
             && !this.authority.paused() && !this.modelPending.size && this.autoReplyReady(),
+          nextDueAt: () => this.autoReplyNextDueAt(),
           run: async signal => {
-            if (!(await this.refreshCalibrated())) return;
+            this.autoReplyDueAt = null;
+            this.lastAutoAttemptAt = this.authority.now();
+            if (!(await this.refreshCalibrated())) {
+              this.autoReplyIdleUntil = this.authority.now() + 5_000;
+              return;
+            }
             const slot = this.options.slotScheduler?.getSlot(accountId);
-            if (slot?.tier === 'ROTATING' && !this.connector.resourceIdentity().open && !this.hasPendingAutoReplyWork()) return;
+            if (slot?.tier === 'ROTATING' && !this.connector.resourceIdentity().open && !hasPendingAutoReplyWork(this.store)) return;
             const release = slot?.tier === 'ROTATING' && this.options.slotScheduler
               ? await this.options.slotScheduler.acquireSlot(accountId, 'background', signal)
               : undefined;
             try {
               const shared = this.sharedModels();
-              return await runAccountAutoReplyTurn({
+              const res = await runAccountAutoReplyTurn({
                 store: this.store,
                 authority: this.authority,
                 automation: this.automation,
@@ -593,6 +609,13 @@ export class WebAccountRuntime {
                 platformStagger: this.options.platformStagger,
                 activePlatformAccountCount: this.options.activePlatformAccountCount,
               });
+              if (res?.nextWakeAtMs !== undefined && res.nextWakeAtMs !== null) {
+                this.autoReplyDueAt = res.nextWakeAtMs;
+                this.autoReplyIdleUntil = 0;
+                return { nextWakeAtMs: res.nextWakeAtMs };
+              }
+              this.autoReplyIdleUntil = res?.processed === 0 ? this.authority.now() + 60_000 : 0;
+              return undefined;
             } finally {
               release?.();
             }
@@ -619,9 +642,13 @@ export class WebAccountRuntime {
           nextDueAt: () => this.collectNextDueAt(),
           run: async signal => {
             if (this.options.slotScheduler?.getSlot(accountId)) {
-              await this.options.slotScheduler.collectSlot(accountId, 'background', signal);
+              const ran = await this.options.slotScheduler.collectSlot(accountId, 'background', signal);
+              const now = this.authority.now();
               const next = this.collectNextDueAt();
-              return next !== null ? { nextWakeAtMs: next } : undefined;
+              if (!ran) {
+                return { nextWakeAtMs: next !== null && next > now ? next : now + 1_000 };
+              }
+              return next !== null ? { nextWakeAtMs: Math.max(next, now + 50) } : undefined;
             }
             const cfg = readAccountCollectionConfig(this.store.db, accountId);
             if (!cfg) return;
@@ -629,7 +656,7 @@ export class WebAccountRuntime {
             if (cfg.inbox) await this.slotContext().runObserve('dm', signal);
             if (cfg.comments) await this.slotContext().runObserve('works', signal);
             const next = this.collectNextDueAt();
-            return next !== null ? { nextWakeAtMs: next } : undefined;
+            return next !== null ? { nextWakeAtMs: Math.max(next, this.authority.now() + 50) } : undefined;
           },
         },
         keepalive: {
@@ -750,6 +777,8 @@ export class WebAccountRuntime {
           for (const channel of connector.capabilities.channels) await this.refreshCapability(channel);
         }
         return this.status(token);
+      case 'getDiagnostics':
+        return readDiagnostics(store, store.accountId);
       case 'browser': {
         authority.requireGuiControl(token);
         const wasOpen = connector.resourceIdentity().open;
@@ -775,7 +804,7 @@ export class WebAccountRuntime {
         });
         let result: Awaited<ReturnType<typeof handleBrowserCommand>>;
         try {
-          const needsSlot = !('action' in c) && c.open && !isEmergencyStopped(store);
+          const needsSlot = !('action' in c) && c.open;
           const slotSignal = connector.loginRecovery ? undefined : this.stopAbort.signal;
           result = needsSlot
             ? await this.withInteractiveSlot(slotSignal, runBrowser)
@@ -964,6 +993,7 @@ export class WebAccountRuntime {
           emit: event => this.emit(event),
           status: t => this.status(t),
         });
+        this.autoReplyIdleUntil = 0;
         this.options.bus?.emit({
           type: 'account_config_changed',
           accountId: this.store.accountId,
@@ -1039,6 +1069,7 @@ export class WebAccountRuntime {
           this.abortModel();
         }
         if (c.command === 'resume' && c.eventId === null && authority.mode() === 'LIMITED_AUTO') {
+          this.autoReplyIdleUntil = 0;
           this.resetAutomaticAbort(false);
           this.options.workScheduler?.wake(this.store.accountId, 'autoReply', authority.now());
         }

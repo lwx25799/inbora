@@ -258,7 +258,9 @@ export class WorkerDouyinOps {
     const targetBatch = batch.events.some(row => row.platformEventId === event.platformEventId)
       ? { ...batch, events: batch.events.filter(row => row.platformEventId === event.platformEventId) }
       : { ...batch, events: [event] };
+    readSignal.throwIfAborted();
     await saveMessagePreviews(page, mapping, targetBatch, root, readSignal, peer);
+    readSignal.throwIfAborted();
     const after = await readPreviewEvidenceState(root, event, ownId);
     return { captured: after.captured, changed: before.stateDigest !== after.stateDigest };
   }

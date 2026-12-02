@@ -213,25 +213,29 @@ export function OverviewAccountMatrix({
                 isViewingThisAccount &&
                 status.configuredMode === "LIMITED_AUTO" &&
                 Boolean(status.automation?.replyPolicy);
-              const rowHasPolicy = isLivePrimary
-                ? hasPolicy
-                : isViewingThisAccount && Boolean(status.automation?.replyPolicy);
-              const rowEligible = isLivePrimary
-                ? !emergencyStopped && hasPolicy
-                : acc.status === "ACTIVE" &&
-                  !emergencyStopped &&
-                  Boolean(pulse?.autoReplyReady || rowHasPolicy);
               const pendingRow = pendingByAccount[acc.accountRef];
               const isRowPending =
                 pendingRow !== undefined ||
                 ((isLivePrimary || isViewingThisAccount) && pendingAutoReply !== null);
+              const liveSecondaryAuto =
+                pulse?.autoReplyActive !== undefined
+                  ? pulse.autoReplyActive
+                  : isViewingThisAccount
+                    ? viewingThisAutoOn
+                    : acc.autoReplyEnabled;
               const switchChecked =
                 pendingRow ??
                 (isLivePrimary
                   ? effectivePrimaryAuto
                   : isViewingThisAccount
-                    ? (pendingAutoReply ?? viewingThisAutoOn)
-                    : acc.autoReplyEnabled);
+                    ? (pendingAutoReply ?? liveSecondaryAuto)
+                    : liveSecondaryAuto);
+              const secondaryCanTurnOn = Boolean(pulse?.autoReplyReady);
+              const rowEligible = isLivePrimary
+                ? !emergencyStopped && (hasPolicy || effectivePrimaryAuto)
+                : acc.status === "ACTIVE" &&
+                  !emergencyStopped &&
+                  (secondaryCanTurnOn || switchChecked);
               const switchDisabled = isRowPending || Boolean(busy) || !rowEligible;
               const switchTitle = emergencyStopped
                 ? "全局急停生效中，已禁止自动回复切换"
@@ -240,7 +244,7 @@ export function OverviewAccountMatrix({
                   : acc.status !== "ACTIVE"
                     ? "该账号未启用，请先恢复连接"
                     : isLivePrimary
-                      ? hasPolicy
+                      ? rowEligible
                         ? "切换主账号自动回复开关"
                         : "请先在「自动化规则」完成自动回复授权"
                       : rowEligible

@@ -43,6 +43,7 @@ interface WorkerSession {
   cleanExit?: boolean;
   sendEpoch: number;
   activeSends: Map<string, WorkerSendBinding>;
+  activeCaptures: number;
   failure?: Error;
   exited: Promise<void>;
   termination?: Promise<void>;
@@ -207,8 +208,9 @@ export class BrowserWorkerHost {
 
   async abortInFlight(): Promise<boolean> {
     const worker = this.worker;
-    if (!worker?.ready || worker.failure ||
-        !Array.from(worker.activeSends.values()).some(binding => binding.sendEpoch === worker.sendEpoch)) return false;
+    if (!worker?.ready || worker.failure) return false;
+    const hasActiveSend = Array.from(worker.activeSends.values()).some(binding => binding.sendEpoch === worker.sendEpoch);
+    if (!hasActiveSend && worker.activeCaptures === 0) return false;
     worker.sendEpoch++;
     try {
       await this.request(worker, { action: 'abortSend' });
@@ -217,6 +219,11 @@ export class BrowserWorkerHost {
       this.abort(worker, new Blocked('WORKER_DISCONNECTED'));
       return false;
     }
+  }
+
+  async assertNoUnsavedInput(): Promise<void> {
+    if (!this.worker?.ready || this.worker.closing || this.worker.failure) return;
+    await this.call({ action: 'assertNoUnsavedInput' });
   }
 
   async readback({ intentId, baseline, notBefore, text, target }: Omit<Extract<WorkerCommand, { action: 'readback' }>, 'action'>): Promise<WorkerReadback> {
@@ -264,12 +271,21 @@ export class BrowserWorkerHost {
   capturePreview(
     input: Omit<Extract<WorkerCommand, { action: 'capturePreview' }>, 'action'>,
   ): Promise<{ captured: boolean; changed: boolean }>;
-  capturePreview(
+  async capturePreview(
     eventOrInput: InboundEvent | Omit<Extract<WorkerCommand, { action: 'capturePreview' }>, 'action'>,
     ownId?: string,
   ): Promise<{ captured: boolean; changed: boolean }> {
     const input = 'event' in eventOrInput ? eventOrInput : { event: eventOrInput, ownId: ownId! };
-    return this.call({ action: 'capturePreview', event: input.event, ownId: input.ownId });
+    const worker = this.activeWorker();
+    worker.activeCaptures += 1;
+    try {
+      return await this.request(worker, { action: 'capturePreview', event: input.event, ownId: input.ownId }) as {
+        captured: boolean;
+        changed: boolean;
+      };
+    } finally {
+      worker.activeCaptures = Math.max(0, worker.activeCaptures - 1);
+    }
   }
 
   private serialize<T>(action: () => Promise<T>): Promise<T> {
@@ -318,7 +334,7 @@ export class BrowserWorkerHost {
     // Writes have a callback, and Node also emits 'error' on the pipe when it closes mid-write.
     child.stdin.on('error', () => {});
     const worker: WorkerSession = { child, sessionId, ownerEpoch, ready: false, closing: false, pending: new Map(),
-      mayOwnBrowser: false, shutdownAcknowledged: false, sendEpoch: 0, activeSends: new Map(),
+      mayOwnBrowser: false, shutdownAcknowledged: false, sendEpoch: 0, activeSends: new Map(), activeCaptures: 0,
       exited: new Promise(resolveExit => child.once('close', () => {
         const code = diagnostics.trim();
         const failure = worker.failure ?? spawnError ?? new Blocked(

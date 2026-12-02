@@ -1,4 +1,5 @@
 import { MODEL_PRESET_IDS } from '../contracts/model-providers.js';
+import { DEFAULT_ACCOUNT_ID, type AccountId } from '../contracts/account.js';
 import type Database from 'better-sqlite3';
 import type {DiagnosticsSnapshot, DiagnosticBlocker, ModelUsageSummary, ModelUsageGroup, SchedulerRuntimeSnapshot} from '../contracts/diagnostics.js';
 import {getFleetBrowserResources} from '../observability/fleet-browser-resources.js';
@@ -68,60 +69,111 @@ function modelUsage(db:Database.Database,routed:boolean):
   const groupCount=rows[0]?.groupCount??0,groups=rows.map(({groupCount:_count,...group})=>group);
   return {model:{total,groups},...(groupCount>groups.length?{modelBreakdownTotal:groupCount,modelBreakdownTruncated:true}:{})};
 }
-function blockers(db:Database.Database):DiagnosticBlocker[] {
+function blockers(db:Database.Database,accountId?:AccountId):DiagnosticBlocker[] {
   const counts=new Map<string,DiagnosticBlocker>();
   // Match the inbox's simple per-event result: newest persistent proof wins, then inbound status.
   // Historical commands and jobs remain append-only even after a later send or proof resolves the event.
   const hasProofs=exists(db,'verification_results');
+  const eventScope=accountId?'WHERE e.account_id=?':'';
   const outcomes=`WITH ${hasProofs?`latest_proofs AS (SELECT intent_id,max(rowid) AS ordinal FROM verification_results GROUP BY intent_id),`:''}
     event_outcomes AS (SELECT e.id,coalesce(${hasProofs?'v.verified':'NULL'},CASE WHEN e.status='CONFIRMED' THEN 1 ELSE 0 END) AS replied
       FROM inbound_events e ${hasProofs?`LEFT JOIN send_intents i ON i.event_id=e.id
-      LEFT JOIN latest_proofs p ON p.intent_id=i.id LEFT JOIN verification_results v ON v.rowid=p.ordinal`:''})`;
+      LEFT JOIN latest_proofs p ON p.intent_id=i.id LEFT JOIN verification_results v ON v.rowid=p.ordinal`:''} ${eventScope})`;
   const add=(source:string,reason:unknown,count:number):void=>{
     const safe=code(reason);if(!safe)return;
     const key=source+':'+safe,item=counts.get(key)??{source,code:safe,count:0};item.count+=count;counts.set(key,item);
   };
-  for(const [table,source,column,where,eventScoped] of [
-    ['collection_progress','COLLECTION','last_error','1',false],['work_collection_progress','WORK','last_error','1',false],
-    ['automation_jobs','AUTOMATION','reason',"state='REVIEW'",true],
-    ['verification_jobs','VERIFICATION','last_error',"state IN ('PENDING','RUNNING','REVIEW','EXHAUSTED')",true],
-    ['manual_send_commands','MANUAL_SEND','reason',`status IN ('FAILED_BEFORE_CLICK','UNCERTAIN')
+  if(accountId&&exists(db,'account_collection_progress')){
+    const rows=db.prepare(`SELECT last_error AS reason,count(*) AS count FROM account_collection_progress
+      WHERE account_id=? AND last_error IS NOT NULL GROUP BY last_error`).all(accountId) as {reason:unknown;count:number}[];
+    for(const row of rows)add('COLLECTION',row.reason,row.count);
+  }
+  const tables=accountId?[
+    ['automation_jobs','AUTOMATION','reason',"blocked.state='REVIEW'",true],
+    ['verification_jobs','VERIFICATION','last_error',"blocked.state IN ('PENDING','RUNNING','REVIEW','EXHAUSTED')",true],
+    ['manual_send_commands','MANUAL_SEND','reason',`blocked.status IN ('FAILED_BEFORE_CLICK','UNCERTAIN')
       AND blocked.rowid IN (SELECT max(rowid) FROM manual_send_commands GROUP BY event_id)`,true],
-  ] as const){
+  ] as const:[
+    ['collection_progress','COLLECTION','last_error','1',false],['work_collection_progress','WORK','last_error','1',false],
+    ['automation_jobs','AUTOMATION','reason',"blocked.state='REVIEW'",true],
+    ['verification_jobs','VERIFICATION','last_error',"blocked.state IN ('PENDING','RUNNING','REVIEW','EXHAUSTED')",true],
+    ['manual_send_commands','MANUAL_SEND','reason',`blocked.status IN ('FAILED_BEFORE_CLICK','UNCERTAIN')
+      AND blocked.rowid IN (SELECT max(rowid) FROM manual_send_commands GROUP BY event_id)`,true],
+  ] as const;
+  if(accountId===DEFAULT_ACCOUNT_ID&&!exists(db,'account_collection_progress')){
+    for(const [table,source] of [['collection_progress','COLLECTION'],['work_collection_progress','WORK']] as const){
+      if(!exists(db,table))continue;
+      const rows=db.prepare(`SELECT last_error AS reason,count(*) AS count FROM ${table} WHERE last_error IS NOT NULL GROUP BY last_error`)
+        .all() as {reason:unknown;count:number}[];
+      for(const row of rows)add(source,row.reason,row.count);
+    }
+  }
+  for(const [table,source,column,where,eventScoped] of tables){
     if(!exists(db,table))continue;
+    const joinAccount=eventScoped&&accountId?'JOIN inbound_events ie ON ie.id=blocked.event_id':'';
+    const accountFilter=eventScoped&&accountId?'AND ie.account_id=?':'';
     const unresolved=eventScoped?'AND NOT EXISTS(SELECT 1 FROM event_outcomes e WHERE e.id=blocked.event_id AND e.replied=1)':'';
+    const args=eventScoped&&accountId?[accountId,accountId]:[];
     const rows=db.prepare(`${eventScoped?outcomes:''} SELECT blocked.${column} AS reason,count(*) AS count FROM ${table} blocked
-      WHERE ${where} AND blocked.${column} IS NOT NULL ${unresolved} GROUP BY blocked.${column}`)
-      .all() as {reason:unknown;count:number}[];
+      ${joinAccount}
+      WHERE ${where} AND blocked.${column} IS NOT NULL ${accountFilter} ${unresolved} GROUP BY blocked.${column}`)
+      .all(...args) as {reason:unknown;count:number}[];
     for(const row of rows)add(source,row.reason,row.count);
   }
   return [...counts.values()].sort((a,b)=>b.count-a.count||a.source.localeCompare(b.source)||a.code.localeCompare(b.code)).slice(0,10);
 }
 
 /** Read-only cumulative diagnostics. No private message, target identifier, inferred date or price is returned. */
-export function readDiagnostics(store:Store):DiagnosticsSnapshot {
+export function readDiagnostics(store:Store,accountId?:AccountId):DiagnosticsSnapshot {
   const db=store.db;
   const snapshot=db.transaction(():DiagnosticsSnapshot=>{
-    const channels=exists(db,'collection_progress')?(db.prepare(`SELECT source,next_at,last_success,last_error,failures,elapsed_ms
-      FROM collection_progress ORDER BY source`).all() as {source:string;next_at:number;last_success:number|null;last_error:unknown;failures:number;elapsed_ms:number|null}[])
-      .map(row=>({source:['dm','works'].includes(row.source)?row.source:'UNKNOWN',nextAt:row.next_at,lastSuccess:row.last_success,
-        lastError:code(row.last_error),failures:row.failures,elapsedMs:row.elapsed_ms})):[];
-    const works=exists(db,'discovered_works')?db.prepare(`SELECT
-      coalesce(sum(CASE WHEN state='INCLUDED' THEN 1 ELSE 0 END),0) AS included,
-      coalesce(sum(CASE WHEN state='HISTORICAL' THEN 1 ELSE 0 END),0) AS historical,
-      coalesce(sum(CASE WHEN state='REVIEW' THEN 1 ELSE 0 END),0) AS review FROM discovered_works`).get() as DiagnosticsSnapshot['collection']['works']:
-      {included:0,historical:0,review:0};
-    const conversations=exists(db,'discovered_conversations')?db.prepare(`SELECT count(*) AS total,
-      coalesce(sum(CASE WHEN last_read=0 THEN 1 ELSE 0 END),0) AS neverRead FROM discovered_conversations`).get() as DiagnosticsSnapshot['collection']['conversations']:
-      {total:0,neverRead:0};
+    const useAccountProgress=Boolean(accountId&&exists(db,'account_collection_progress'));
+    const channels=useAccountProgress
+      ? (db.prepare(`SELECT source,next_at,last_success,last_error,failures,elapsed_ms
+          FROM account_collection_progress WHERE account_id=? ORDER BY source LIMIT 2`).all(accountId) as {source:string;next_at:number;last_success:number|null;last_error:unknown;failures:number;elapsed_ms:number|null}[])
+          .map(row=>({source:['dm','works'].includes(row.source)?row.source:'UNKNOWN',nextAt:row.next_at,lastSuccess:row.last_success,
+            lastError:code(row.last_error),failures:row.failures,elapsedMs:row.elapsed_ms}))
+      : (!accountId||accountId===DEFAULT_ACCOUNT_ID)&&exists(db,'collection_progress')
+        ? (db.prepare(`SELECT source,next_at,last_success,last_error,failures,elapsed_ms
+            FROM collection_progress ORDER BY source`).all() as {source:string;next_at:number;last_success:number|null;last_error:unknown;failures:number;elapsed_ms:number|null}[])
+            .map(row=>({source:['dm','works'].includes(row.source)?row.source:'UNKNOWN',nextAt:row.next_at,lastSuccess:row.last_success,
+              lastError:code(row.last_error),failures:row.failures,elapsedMs:row.elapsed_ms}))
+        : [];
+    const accountOwnId=accountId&&accountId!==DEFAULT_ACCOUNT_ID&&exists(db,'accounts')
+      ? (db.prepare('SELECT own_id FROM accounts WHERE id=?').pluck().get(accountId) as string|undefined)||null
+      : null;
+    const works=!accountId||accountId===DEFAULT_ACCOUNT_ID
+      ? (exists(db,'discovered_works')?db.prepare(`SELECT
+          coalesce(sum(CASE WHEN state='INCLUDED' THEN 1 ELSE 0 END),0) AS included,
+          coalesce(sum(CASE WHEN state='HISTORICAL' THEN 1 ELSE 0 END),0) AS historical,
+          coalesce(sum(CASE WHEN state='REVIEW' THEN 1 ELSE 0 END),0) AS review FROM discovered_works`).get() as DiagnosticsSnapshot['collection']['works']:
+          {included:0,historical:0,review:0})
+      : (accountOwnId&&exists(db,'discovered_works')?db.prepare(`SELECT
+          coalesce(sum(CASE WHEN state='INCLUDED' THEN 1 ELSE 0 END),0) AS included,
+          coalesce(sum(CASE WHEN state='HISTORICAL' THEN 1 ELSE 0 END),0) AS historical,
+          coalesce(sum(CASE WHEN state='REVIEW' THEN 1 ELSE 0 END),0) AS review FROM discovered_works WHERE own_id=?`).get(accountOwnId) as DiagnosticsSnapshot['collection']['works']:
+          {included:0,historical:0,review:0});
+    const conversations=!accountId||accountId===DEFAULT_ACCOUNT_ID
+      ? (exists(db,'discovered_conversations')?db.prepare(`SELECT count(*) AS total,
+          coalesce(sum(CASE WHEN last_read=0 THEN 1 ELSE 0 END),0) AS neverRead FROM discovered_conversations`).get() as DiagnosticsSnapshot['collection']['conversations']:
+          {total:0,neverRead:0})
+      : (accountOwnId&&exists(db,'discovered_conversations')?db.prepare(`SELECT count(*) AS total,
+          coalesce(sum(CASE WHEN last_read=0 THEN 1 ELSE 0 END),0) AS neverRead FROM discovered_conversations WHERE own_id=?`).get(accountOwnId) as DiagnosticsSnapshot['collection']['conversations']:
+          {total:0,neverRead:0});
     const routed=modelExtensionReady(db);
-    const warnings=blockers(db);
+    const warnings=blockers(db,accountId);
     if(!routed)warnings.unshift({source:'MODEL_PROVIDER',code:'MODEL_PROVIDER_SCHEMA_UNAVAILABLE',count:1});
     return {version:1,timeRangeSupported:false,...modelUsage(db,routed),blockers:warnings.slice(0,10),
       collection:{channels,works,conversations}};
   })();
   const fleet=getFleetBrowserResources(db);
-  const scheduler=schedulerRegistry.get(db)?.()??null;
+  const rawScheduler=schedulerRegistry.get(db)?.()??null;
+  const scheduler=rawScheduler&&accountId&&accountId!==DEFAULT_ACCOUNT_ID
+    ? {
+        ...rawScheduler,
+        accounts: rawScheduler.accounts.filter(item=>item.accountId===accountId),
+      }
+    : rawScheduler;
   return {
     ...snapshot,
     ...(fleet?{fleetBrowserResources:fleet.snapshot()}:{}),

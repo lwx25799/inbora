@@ -363,7 +363,13 @@ export class OfficialChannelManager {
     });
   }
 
-  dispatch(account: AccountSummary, operator: ParentOperator, command: ClientCommand, checkOperator: () => void): Promise<unknown> {
+  dispatch(
+    account: AccountSummary,
+    operator: ParentOperator,
+    command: ClientCommand,
+    checkOperator: () => void,
+    assistantGrantVersion?: number | null,
+  ): Promise<unknown> {
     requireSafe(isOfficialApiPlatform(account.platform) && account.connector === account.platform, 'ACCOUNT_COMMAND_NOT_SUPPORTED');
     const runtime = this.runtimes.get(account.id);
     if (!runtime) {
@@ -372,7 +378,7 @@ export class OfficialChannelManager {
         this.deps.now, this.deps.sharedModels, this.deps.readAudit,
       ));
     }
-    return runtime.dispatch(operator, command, checkOperator);
+    return runtime.dispatch(operator, command, checkOperator, assistantGrantVersion);
   }
 
   onAccountDisconnected(accountId: AccountId): Promise<void> {

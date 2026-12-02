@@ -279,6 +279,62 @@ export function buildAccountAutoReplyHost(options: BuildAccountAutoReplyHostOpti
   };
 }
 
+export const ASSISTANT_ALLOWED_ACCOUNT_COMMANDS: ReadonlySet<string> = new Set([
+  'getStatus',
+  'getDiagnostics',
+  'getInbox',
+  'getThread',
+  'getMessagePreview',
+  'syncInbox',
+  'markInboxRead',
+  'setAutomaticReply',
+  'openHumanDialog',
+  'closeHumanDialog',
+  'saveDraft',
+  'generateSuggestion',
+  'sendHumanReply',
+]);
+
+export interface RuntimeSessionState {
+  parentId: string;
+  token: string;
+  expiresAt: number;
+  assistantGrantVersion: number | null;
+}
+
+export function ensureRuntimeSession(
+  authority: WorkbenchAuthority,
+  current: RuntimeSessionState | undefined,
+  parent: { id: string; permissions: ('READ' | 'EDIT' | 'APPROVE' | 'SEND' | 'CONTROL')[]; expires_at: number },
+  assistantGrantVersion: number | null | undefined,
+  isReadOnly: boolean,
+): RuntimeSessionState {
+  const requestedAssistantVersion = assistantGrantVersion ?? null;
+  if (
+    !current
+    || current.parentId !== parent.id
+    || current.assistantGrantVersion !== requestedAssistantVersion
+    || current.expiresAt <= authority.now()
+  ) {
+    if (current) authority.revoke(current.token);
+    const activeAssistant = authority.assistant.active();
+    const token = requestedAssistantVersion !== null && activeAssistant?.version === requestedAssistantVersion
+      ? authority.issueAssistantSession(requestedAssistantVersion)
+      : authority.issueSession(parent.permissions);
+    return {
+      parentId: parent.id,
+      token,
+      expiresAt: authority.operator(token).expires_at,
+      assistantGrantVersion: requestedAssistantVersion,
+    };
+  }
+  if (!isReadOnly && parent.expires_at > current.expiresAt) {
+    authority.renewTrustedSession(current.token);
+    current.expiresAt = authority.operator(current.token).expires_at;
+  }
+  return current;
+}
+
 export function createEmergencyCorrelationId(): string {
   return randomUUID();
 }

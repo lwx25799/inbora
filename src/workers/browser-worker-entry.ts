@@ -76,6 +76,7 @@ class WorkerRuntime {
   private readonly observations = new Map<string, DispatchedSend>();
   private executedCount = 0;
   private readonly readAbort = new AbortController();
+  private captureAbort = new AbortController();
   readonly hello: WorkerHello;
 
   constructor(
@@ -401,7 +402,8 @@ class WorkerRuntime {
     this.lifecycle.requireHeadlessOpen();
     requireSafe(!this.prepared, 'WORKER_PREPARATION_IN_PROGRESS');
     if (this.lifecycle.syntheticOpen || isWebBrowserPlatform(this.platformId)) return { captured: false, changed: false };
-    return this.douyin.capturePreview(this.lifecycle, this.readAbort.signal, this.root, command);
+    const signal = AbortSignal.any([this.readAbort.signal, this.captureAbort.signal]);
+    return this.douyin.capturePreview(this.lifecycle, signal, this.root, command);
   }
 
   private assertBinding(sessionId: string, ownerEpoch: number): void {
@@ -409,7 +411,13 @@ class WorkerRuntime {
     requireSafe(ownerEpoch === this.hello.ownerEpoch, 'WORKER_EPOCH_STALE');
   }
 
-  abortSend(): void { this.lifecycle.abortSend(); }
+  abortSend(): void {
+    this.lifecycle.abortSend();
+    if (!this.captureAbort.signal.aborted) {
+      this.captureAbort.abort(new Blocked('EMERGENCY_STOPPED'));
+    }
+    this.captureAbort = new AbortController();
+  }
   abortReads(): void { this.readAbort.abort(); }
 
   accept(request: WorkerRequestEnvelope): () => Promise<unknown> {
@@ -441,6 +449,7 @@ class WorkerRuntime {
       case 'readback': return this.readback(command);
       case 'verifyExisting': return this.verifyExisting(command);
       case 'capturePreview': return this.capturePreview(command);
+      case 'assertNoUnsavedInput': await this.lifecycle.assertNoUnsavedInput(); return { clean: true };
       case 'shutdown': return { shuttingDown: true };
     }
   }

@@ -44,6 +44,7 @@ const PULSE_STATUS_KINDS = new Set<AccountWorkKind>(['collect', 'autoReply', 've
 
 export interface AccountWorkResult {
   readonly nextWakeAtMs?: number | null | undefined;
+  readonly processed?: number | undefined;
 }
 
 export interface AccountWorkHandler {
@@ -113,6 +114,7 @@ export class AccountWorkScheduler {
   private timer: ReturnType<typeof setInterval> | undefined;
   private wakeTimer: ReturnType<typeof setTimeout> | undefined;
   private wakeTimerAt: number | null = null;
+  private followUpTimer: ReturnType<typeof setTimeout> | undefined;
   private tickScheduled = false;
   private emergencyStopped = false;
   private closed = false;
@@ -161,6 +163,18 @@ export class AccountWorkScheduler {
     });
   }
 
+  private scheduleFollowUpTick(delayMs = 0): void {
+    if (this.closed || this.followUpTimer || this.isPaused()) return;
+    const ms = Math.max(0, Math.trunc(delayMs));
+    this.followUpTimer = setTimeout(() => {
+      this.followUpTimer = undefined;
+      if (!this.closed && !this.isPaused()) {
+        void this.tick(!this.timer).catch(() => {});
+      }
+    }, ms);
+    this.followUpTimer.unref?.();
+  }
+
   private emitSchedulerUpdated(accountId?: AccountId, reason?: string): void {
     if (this.closed) return;
     this.options.bus?.emit({
@@ -207,6 +221,13 @@ export class AccountWorkScheduler {
       this.wakeTimer = undefined;
     }
     this.wakeTimerAt = null;
+  }
+
+  private clearFollowUpTimer(): void {
+    if (this.followUpTimer) {
+      clearTimeout(this.followUpTimer);
+      this.followUpTimer = undefined;
+    }
   }
 
   private scheduleNextWakeTimer(): void {
@@ -265,6 +286,7 @@ export class AccountWorkScheduler {
     this.emergencyStopped = stopped;
     if (stopped) {
       this.clearWakeTimer();
+      this.clearFollowUpTimer();
       this.abortAllActive('EMERGENCY_STOPPED');
       if (!prev) this.emitSchedulerUpdated(undefined, 'emergency_stopped');
       return;
@@ -350,8 +372,11 @@ export class AccountWorkScheduler {
           }
           const nextWakeAtMs = workResult && typeof workResult === 'object' ? workResult.nextWakeAtMs : undefined;
           if (typeof nextWakeAtMs === 'number' && Number.isFinite(nextWakeAtMs)) {
+            const finishedAt = this.now();
+            // 同一作业在刚结束时若返回已过期唤醒时间戳，至少让出 20ms 宏任务窗口，防止微任务/零延时饿死 I/O。
+            const guardedTarget = nextWakeAtMs <= finishedAt ? finishedAt + 20 : nextWakeAtMs;
             const prev = entry.wakes.get(kind);
-            const target = prev === undefined ? nextWakeAtMs : Math.min(prev, nextWakeAtMs);
+            const target = prev === undefined ? guardedTarget : Math.min(prev, guardedTarget);
             entry.wakes.set(kind, target);
           }
           try {
@@ -379,8 +404,11 @@ export class AccountWorkScheduler {
       }
       this.emitSchedulerUpdated(entry.work.accountId, `work_${kind}_finished`);
       if (!this.closed && !this.isPaused() && this.entries.get(entry.work.accountId) === entry) {
-        const hasImmediateWake = [...entry.wakes.values()].some(due => due <= this.now());
-        if (hasImmediateWake) this.scheduleImmediateTick();
+        const now = this.now();
+        const immediateDues = [...entry.wakes.values()].filter(due => due <= now);
+        if (immediateDues.length > 0) {
+          this.scheduleFollowUpTick(0);
+        }
         this.scheduleNextWakeTimer();
       }
     });
@@ -413,14 +441,26 @@ export class AccountWorkScheduler {
       const active = [...this.entries.values()]
         .map(entry => entry.activeTask)
         .filter((task): task is Promise<void> => task !== null);
-      if (active.length === 0) return;
-      await Promise.allSettled(active);
+      if (active.length > 0) {
+        await Promise.allSettled(active);
+        continue;
+      }
+      if (this.tickScheduled) {
+        await new Promise<void>(resolve => queueMicrotask(resolve));
+        continue;
+      }
+      if (this.followUpTimer && !this.closed && !this.isPaused()) {
+        await new Promise<void>(resolve => setTimeout(resolve, 0));
+        continue;
+      }
+      return;
     }
   }
 
   async close(): Promise<void> {
     this.closed = true;
     this.clearWakeTimer();
+    this.clearFollowUpTimer();
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = undefined;
@@ -464,6 +504,7 @@ export class AccountWorkScheduler {
         nextPollAt: dynamic?.nextPollAt !== undefined ? dynamic.nextPollAt : computedNextPollAt,
         lastError: dynamic?.lastError !== undefined ? dynamic.lastError : entry.lastError,
         autoReplyReady: dynamic?.autoReplyReady ?? entry.work.autoReplyReady ?? false,
+        ...(dynamic?.autoReplyActive !== undefined ? { autoReplyActive: dynamic.autoReplyActive } : {}),
       });
     }
     return {
@@ -472,6 +513,24 @@ export class AccountWorkScheduler {
       pausedByEmergency: this.isPaused(),
     };
   }
+}
+
+export function hasPendingAutoReplyWork(store: EventStore): boolean {
+  const { db, accountId } = store;
+  return Boolean(
+    db.prepare(`SELECT 1 FROM inbound_events e WHERE e.account_id=? AND e.status='AWAITING_DRAFT'
+      AND NOT EXISTS(SELECT 1 FROM automation_jobs j WHERE j.event_id=e.id)
+      AND NOT EXISTS(SELECT 1 FROM reply_drafts d WHERE d.event_id=e.id)
+      AND NOT EXISTS(SELECT 1 FROM send_intents i WHERE i.event_id=e.id) LIMIT 1`).get(accountId)
+    || db.prepare(`SELECT 1 FROM automation_jobs j JOIN inbound_events e ON e.id=j.event_id
+      WHERE e.account_id=? AND j.state='PREPARING' LIMIT 1`).get(accountId)
+    || db.prepare(`SELECT 1 FROM automation_jobs j JOIN inbound_events e ON e.id=j.event_id
+      WHERE e.account_id=? AND j.state='REVIEW' AND j.draft_version=0
+      AND j.reason IN ('COMMENT_REPLY_ROOT_NOT_UNIQUE','DM_CONTENT_UNVERIFIED','OBSERVATION_DM_CONTENT_DOM_NOT_READY','COMMENT_ROOT_CONTEXT_REQUIRED','COMMENT_THREAD_CONTEXT_UNVERIFIED','SECURITY_CHANNEL_HELD')
+      AND NOT EXISTS(SELECT 1 FROM grant_reservations r WHERE r.job_key=j.event_id)
+      AND NOT EXISTS(SELECT 1 FROM audit_events a WHERE a.event_type='AUTO_QUALIFICATION_RESUMED' AND a.entity_id=j.event_id)
+      AND NOT EXISTS(SELECT 1 FROM send_intents i WHERE i.event_id=j.event_id) LIMIT 1`).get(accountId),
+  );
 }
 
 export function isAccountAutoReplyReady(options: {
@@ -524,7 +583,10 @@ export async function runAccountAutoReplyTurn(options: {
     ...(options.platformStagger ? { platformStagger: options.platformStagger } : {}),
     ...(options.activePlatformAccountCount ? { activePlatformAccountCount: options.activePlatformAccountCount } : {}),
   });
-  return result.nextWakeAtMs !== null ? { nextWakeAtMs: result.nextWakeAtMs } : undefined;
+  return {
+    processed: result.processed,
+    ...(result.nextWakeAtMs !== null ? { nextWakeAtMs: result.nextWakeAtMs } : {}),
+  };
 }
 
 export async function observeSourceWithProgress(options: {
