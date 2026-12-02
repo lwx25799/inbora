@@ -417,14 +417,18 @@ test.each([true, false])('the Worker uses the live Core decision to allow a queu
   } finally { await fixture.close(); }
 });
 
-test('single-account keeps the local connector and explicit or multi-browser mode selects isolation', async () => {
+test('single-account defaults to worker isolation and falls back to the local connector only when INBORA_BROWSER_WORKER=0', async () => {
   const root = await profileFixture();
   const store = new EventStore(join(root, 'selection.sqlite'), true);
   try {
     vi.stubEnv('INBORA_BROWSER_WORKER', '');
-    expect(createRuntimeConnector(root, store).constructor.name).toBe('DouyinPlatformConnector');
+    expect(runtimeWorkerMode(store)).toBe('browser');
+    expect(createRuntimeConnector(root, store).constructor.name).toBe('IsolatedDouyinConnector');
     vi.stubEnv('INBORA_BROWSER_WORKER', '1');
     expect(createRuntimeConnector(root, store).constructor.name).toBe('IsolatedDouyinConnector');
+    vi.stubEnv('INBORA_BROWSER_WORKER', '0');
+    expect(runtimeWorkerMode(store)).toBeUndefined();
+    expect(createRuntimeConnector(root, store).constructor.name).toBe('DouyinPlatformConnector');
     vi.stubEnv('INBORA_BROWSER_WORKER', '');
     await migrateClient(store, join(root, 'pre-client.sqlite'));
     const service = new ClientService(store, createRuntimeConnector(root, store));
@@ -518,7 +522,8 @@ test('the normal PlatformConnector and Core SendCoordinator submit through an is
   try {
     const eventId = pending(store);
     const event = store.event(eventId).payload;
-    expect(createRuntimeConnector(root, store).constructor.name).toBe('DouyinPlatformConnector');
+    expect(createRuntimeConnector(root, store).constructor.name).toBe('IsolatedDouyinConnector');
+    expect(runtimeWorkerMode(store, '0')).toBeUndefined();
     await connector.open();
     await expect(OwnerLock.acquire(join(root, 'profile'))).rejects.toThrow('OWNER_LOCKED_OR_PORT_UNAVAILABLE');
     await expect(connector.observe(store, 'dm')).resolves.toEqual({ newEventIds: [] });

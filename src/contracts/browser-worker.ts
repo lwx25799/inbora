@@ -78,6 +78,13 @@ export const WorkerCommandSchema = z.discriminatedUnion('action', [
     target,
     text: z.string(),
     notBefore,
+    kind: z.enum(['initial', 'followup']).optional(),
+    contextDigest: digest.optional(),
+  }).strict(),
+  z.object({
+    action: z.literal('capturePreview'),
+    event: eventSchema,
+    ownId: z.string().min(1),
   }).strict(),
   z.object({ action: z.literal('cancelPreparation'), handleId: z.uuid().optional() }).strict(),
   z.object({ action: z.literal('disposeTarget'), handleId: z.uuid() }).strict(),

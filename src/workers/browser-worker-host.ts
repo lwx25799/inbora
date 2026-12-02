@@ -11,7 +11,7 @@ import {
   type WorkerSendBinding,
   type WorkerTarget,
 } from '../contracts/browser-worker.js';
-import type { Channel, SendProof, TargetSnapshot } from '../contracts/events.js';
+import type { Channel, InboundEvent, SendProof, TargetSnapshot } from '../contracts/events.js';
 import { Blocked, requireSafe } from '../core/contracts.js';
 import {
   encodeWorkerPermitResult, encodeWorkerRequest, readWorkerOutput, workerTextDigest,
@@ -129,7 +129,20 @@ export class BrowserWorkerHost {
   }
 
   status(): Promise<WorkerStatus> { return this.call({ action: 'status' }); }
-  async open(options?: { mode?: 'headless' | 'headed'; entryUrl?: string; resourcePolicy?: WorkerResourcePolicy }): Promise<WorkerStatus> {
+  open(options?: { mode?: 'headless' | 'headed'; entryUrl?: string; resourcePolicy?: WorkerResourcePolicy }): Promise<WorkerStatus>;
+  open(mode?: 'headless' | 'headed', entryUrl?: string, resourcePolicy?: WorkerResourcePolicy): Promise<WorkerStatus>;
+  async open(
+    modeOrOptions?: 'headless' | 'headed' | { mode?: 'headless' | 'headed'; entryUrl?: string; resourcePolicy?: WorkerResourcePolicy },
+    entryUrl?: string,
+    resourcePolicy?: WorkerResourcePolicy,
+  ): Promise<WorkerStatus> {
+    const options = typeof modeOrOptions === 'string'
+      ? {
+          mode: modeOrOptions,
+          ...(entryUrl !== undefined ? { entryUrl } : {}),
+          ...(resourcePolicy !== undefined ? { resourcePolicy } : {}),
+        }
+      : modeOrOptions;
     const worker = this.activeWorker();
     worker.mayOwnBrowser ||= this.mode === 'browser';
     const command: Extract<WorkerCommand, { action: 'open' }> = {
@@ -218,8 +231,45 @@ export class BrowserWorkerHost {
     return result;
   }
 
-  verifyExisting({ target, text, notBefore }: Omit<Extract<WorkerCommand, { action: 'verifyExisting' }>, 'action'>): Promise<{ verified: boolean; proof: SendProof | null }> {
-    return this.call({ action: 'verifyExisting', target, text, notBefore });
+  verifyExisting(
+    input: Omit<Extract<WorkerCommand, { action: 'verifyExisting' }>, 'action'>,
+  ): Promise<{ verified: boolean; proof: SendProof | null }>;
+  verifyExisting(
+    target: WorkerTarget,
+    text: string,
+    notBefore: string,
+    kind?: 'initial' | 'followup',
+    contextDigest?: string,
+  ): Promise<{ verified: boolean; proof: SendProof | null }>;
+  async verifyExisting(
+    targetOrInput: WorkerTarget | Omit<Extract<WorkerCommand, { action: 'verifyExisting' }>, 'action'>,
+    text?: string,
+    notBefore?: string,
+    kind?: 'initial' | 'followup',
+    contextDigest?: string,
+  ): Promise<{ verified: boolean; proof: SendProof | null }> {
+    const input = 'target' in targetOrInput
+      ? targetOrInput
+      : {
+          target: targetOrInput,
+          text: text!,
+          notBefore: notBefore!,
+          ...(kind !== undefined ? { kind } : {}),
+          ...(contextDigest !== undefined ? { contextDigest } : {}),
+        };
+    return this.call({ action: 'verifyExisting', ...input });
+  }
+
+  capturePreview(event: InboundEvent, ownId: string): Promise<{ captured: boolean; changed: boolean }>;
+  capturePreview(
+    input: Omit<Extract<WorkerCommand, { action: 'capturePreview' }>, 'action'>,
+  ): Promise<{ captured: boolean; changed: boolean }>;
+  capturePreview(
+    eventOrInput: InboundEvent | Omit<Extract<WorkerCommand, { action: 'capturePreview' }>, 'action'>,
+    ownId?: string,
+  ): Promise<{ captured: boolean; changed: boolean }> {
+    const input = 'event' in eventOrInput ? eventOrInput : { event: eventOrInput, ownId: ownId! };
+    return this.call({ action: 'capturePreview', event: input.event, ownId: input.ownId });
   }
 
   private serialize<T>(action: () => Promise<T>): Promise<T> {

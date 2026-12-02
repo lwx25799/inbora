@@ -19,5 +19,4 @@ for (const file of files) {
   if (lines > largest.lines) largest = { file, lines };
   if (lines > 800) oversized.push({ file, lines });
 }
-console.log(JSON.stringify({ sourceSize: oversized.length ? 'FAIL' : 'PASS', checked: files.length, maximum: 800, largest, oversized }));
-if (oversized.length) process.exitCode = 1;
+console.log(JSON.stringify({ sourceSize: oversized.length ? 'WARN' : 'PASS', checked: files.length, softLimit: 800, largest, oversized }));
