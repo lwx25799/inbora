@@ -1,6 +1,43 @@
+import type { AccountId, PlatformId, PlatformTransport } from './account.js';
 import type { ModelPresetId } from './model-providers.js';
 import type { Channel } from './events.js';
 import type { BrowserResourcesSnapshot, FleetBrowserResourcesSnapshot } from './browser-resources.js';
+
+export type AccountWorkKind = 'collect' | 'autoReply' | 'verify' | 'keepalive' | 'leaseRenew';
+export type AccountResourceTier = 'RESIDENT' | 'ROTATING';
+
+export interface AccountPulseSnapshot {
+  accountId: AccountId;
+  platformId: PlatformId;
+  transport: PlatformTransport | null;
+  effectiveTier: AccountResourceTier | null;
+  configuredTier: AccountResourceTier | null;
+  hibernating: boolean;
+  activeWork: AccountWorkKind | null;
+  lastSuccessAt: number | null;
+  nextPollAt: number | null;
+  lastError: string | null;
+  autoReplyReady: boolean;
+}
+
+export interface ModelGateDiagnosticsSnapshot {
+  inFlightTotal: number;
+  queuedByPriority: {
+    HUMAN: number;
+    AUTO: number;
+    UTILITY: number;
+  };
+  coolingConnections: number;
+  perConnectionCap: number;
+}
+
+export interface SchedulerRuntimeSnapshot {
+  sampledAt: number;
+  pausedByEmergency: boolean;
+  activeCount: number;
+  accounts: AccountPulseSnapshot[];
+  modelGate: ModelGateDiagnosticsSnapshot;
+}
 
 export interface ModelUsageSummary {
   requests:number;knownUsageRequests:number;unknownUsageRequests:number;inputTokens:number;outputTokens:number;
@@ -12,6 +49,7 @@ export interface DiagnosticsSnapshot {
   version:1;timeRangeSupported:false;
   browserResources?:BrowserResourcesSnapshot;
   fleetBrowserResources?:FleetBrowserResourcesSnapshot;
+  scheduler?:SchedulerRuntimeSnapshot;
   model:{total:ModelUsageSummary;groups:ModelUsageGroup[]};
   modelBreakdownTruncated?:boolean;
   modelBreakdownTotal?:number;
