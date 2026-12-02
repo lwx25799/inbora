@@ -9,7 +9,11 @@ import { isEmergencyStopped } from '../storage/emergency-stop.js';
 import { ModelProviderStore } from '../storage/model-provider-store.js';
 import { EventStore } from '../storage/store.js';
 import { WorkbenchAuthority } from './authority.js';
-import { ensureRuntimeSession, type RuntimeSessionState } from './account-runtime-primitives.js';
+import {
+  AccountDialogLeaseTracker,
+  ensureRuntimeSession,
+  type RuntimeSessionState,
+} from './account-runtime-primitives.js';
 import type { ClientCommand, SendParams } from './contracts.js';
 import { readDiagnostics } from './diagnostics.js';
 import { HumanFollowups } from './human-followup.js';
@@ -43,6 +47,7 @@ export class MockAccountRuntime {
   private readonly authority: WorkbenchAuthority;
   private readonly automation: AutomationStore;
   private readonly coordinator: SendCoordinator;
+  private readonly dialogs: AccountDialogLeaseTracker;
   private readonly queries: WorkbenchQueries;
   private readonly followups: HumanFollowups;
   private readonly sync: InboxSyncRunner;
@@ -50,7 +55,7 @@ export class MockAccountRuntime {
   private readonly modelPending = new Set<string>();
   private modelAbort = new AbortController();
   private modelController?: { primary: ModelProviderController; scoped: ModelProviderController };
-  private session?: RuntimeSessionState;
+  private readonly sessions = new Map<string, RuntimeSessionState>();
   private closing = false;
   private inboxRevision = 0;
   private readonly runtimeRoot: string;
@@ -66,6 +71,7 @@ export class MockAccountRuntime {
       browser.bindStore(store);
       this.automation = new AutomationStore(store, now);
       this.coordinator = new SendCoordinator(store, browser.actor);
+      this.dialogs = new AccountDialogLeaseTracker(this.authority);
       this.queries = new WorkbenchQueries(store, this.authority, browser);
       this.followups = new HumanFollowups(store, this.authority, browser, () => this.closing,
         () => this.updated('send_status_updated'), clientError);
@@ -88,7 +94,9 @@ export class MockAccountRuntime {
     this.modelController?.scoped.close();
     await Promise.allSettled([...this.pending]);
     try {
+      this.dialogs.close();
       this.authority.expireOperators('ALL');
+      this.sessions.clear();
     } finally {
       try { await this.browser.close(); }
       finally { this.store.close(); }
@@ -112,14 +120,14 @@ export class MockAccountRuntime {
           : readAccountAvatarPreview(this.store, command.role, command.key),
       );
     }
-    this.session = ensureRuntimeSession(
+    const session = ensureRuntimeSession(
       this.authority,
-      this.session,
+      this.sessions,
       parent,
       assistantGrantVersion,
       isReadOnlySidecarCommand(command),
     );
-    return this.track(this.handle(this.session.token, command, checkOperator));
+    return this.track(this.handle(session.token, command, checkOperator));
   }
 
   private track<T>(task: Promise<T>): Promise<T> {
@@ -208,7 +216,33 @@ export class MockAccountRuntime {
         return this.queries.inbox(c);
       case 'getThread':
         return { ...this.queries.thread(token, c.eventId, this.automation, c.timelineBefore, this.modelState()), workUrl: null };
+      case 'openHumanDialog': {
+        authority.operator(token, 'EDIT');
+        authority.select(token, c.eventId, c.selectionId);
+        this.dialogs.closeOthers(token, c.eventId);
+        const event = store.event(c.eventId);
+        if (
+          c.editing !== false
+          && (!store.db.prepare('SELECT id FROM send_intents WHERE event_id=?').get(c.eventId)
+            || this.followups.view(c.eventId)?.queueReady)
+        ) {
+          const current = authority.ownership(event);
+          const owner = current.operator_id === authority.operator(token).id && current.lease_expires_at > authority.now()
+            ? current
+            : authority.claim(token, c.eventId, current.generation);
+          if (authority.assistantVersion(token) === null) {
+            this.dialogs.track(c.eventId, token, owner.generation);
+          }
+        }
+        this.emit('takeover_updated');
+        return { ...this.queries.thread(token, c.eventId, this.automation, undefined, this.modelState()), workUrl: null };
+      }
+      case 'closeHumanDialog':
+        this.dialogs.release(token, c.eventId, c.generation);
+        this.emit('takeover_updated');
+        return { ...this.queries.thread(token, c.eventId, this.automation, undefined, this.modelState()), workUrl: null };
       case 'selectTarget':
+        this.dialogs.closeOthers(token, c.eventId);
         authority.select(token, c.eventId, c.selectionId);
         return { selected: true };
       case 'claimHuman': {
@@ -219,7 +253,7 @@ export class MockAccountRuntime {
       case 'renewHuman':
         return authority.renew(token, c.eventId, c.generation);
       case 'releaseHuman':
-        authority.release(token, c.eventId, c.generation);
+        this.dialogs.release(token, c.eventId, c.generation);
         this.emit('takeover_updated');
         return { released: true };
       case 'saveDraft': {

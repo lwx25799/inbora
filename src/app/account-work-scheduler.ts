@@ -1,11 +1,13 @@
 import type { ModelConcurrencyGate } from '../ai/model-concurrency-gate.js';
 import type { DeepSeekProvider } from '../ai/deepseek.js';
 import { isWebBrowserAccount, readAccountCollectionConfig, RESIDENT_AUTO_THRESHOLD, ResourceTierStore, resolveEffectiveResourceTiers } from '../storage/resource-tier-store.js';
+import { AccountAiFeaturesStore } from '../storage/account-ai-features.js';
 import { AccountStore } from '../storage/account-store.js';
 import type { AccountCollectionProgressStore, AccountCollectionSource } from '../storage/account-collection-progress.js';
 import type { AutomationStore } from '../storage/automation-store.js';
 import { isEmergencyStopped } from '../storage/emergency-stop.js';
-import type { EventStore } from '../storage/store.js';
+import { MessagePreviewStore } from '../storage/message-previews.js';
+import { decodeEventRow, type EventRow, type EventStore } from '../storage/store.js';
 import type { PlatformConnector } from '../platform/platform-connector.js';
 import type { AccountId, PlatformTransport } from '../contracts/account.js';
 import type {
@@ -13,8 +15,9 @@ import type {
   AccountResourceTier,
   AccountWorkKind,
 } from '../contracts/diagnostics.js';
-import { Blocked } from '../core/contracts.js';
+import { Blocked, isManualMediaCandidate } from '../core/contracts.js';
 import { buildAccountAutoReplyHost } from './account-runtime-primitives.js';
+import { resolveMediaStoreRoot } from './ai-runtime-commands.js';
 import type { WorkbenchAuthority } from './authority.js';
 import { runServiceAutomaticReply } from './automatic-reply.js';
 import { MIN_ROTATING_INTERVAL_MS, type BrowserSlotScheduler } from './browser-slot-scheduler.js';
@@ -515,9 +518,9 @@ export class AccountWorkScheduler {
   }
 }
 
-export function hasPendingAutoReplyWork(store: EventStore): boolean {
+export function hasPendingAutoReplyWork(store: EventStore, mediaRoot?: string): boolean {
   const { db, accountId } = store;
-  return Boolean(
+  if (
     db.prepare(`SELECT 1 FROM inbound_events e WHERE e.account_id=? AND e.status='AWAITING_DRAFT'
       AND NOT EXISTS(SELECT 1 FROM automation_jobs j WHERE j.event_id=e.id)
       AND NOT EXISTS(SELECT 1 FROM reply_drafts d WHERE d.event_id=e.id)
@@ -529,8 +532,30 @@ export function hasPendingAutoReplyWork(store: EventStore): boolean {
       AND j.reason IN ('COMMENT_REPLY_ROOT_NOT_UNIQUE','DM_CONTENT_UNVERIFIED','OBSERVATION_DM_CONTENT_DOM_NOT_READY','COMMENT_ROOT_CONTEXT_REQUIRED','COMMENT_THREAD_CONTEXT_UNVERIFIED','SECURITY_CHANNEL_HELD')
       AND NOT EXISTS(SELECT 1 FROM grant_reservations r WHERE r.job_key=j.event_id)
       AND NOT EXISTS(SELECT 1 FROM audit_events a WHERE a.event_type='AUTO_QUALIFICATION_RESUMED' AND a.entity_id=j.event_id)
-      AND NOT EXISTS(SELECT 1 FROM send_intents i WHERE i.event_id=j.event_id) LIMIT 1`).get(accountId),
-  );
+      AND NOT EXISTS(SELECT 1 FROM send_intents i WHERE i.event_id=j.event_id) LIMIT 1`).get(accountId)
+  ) {
+    return true;
+  }
+  try {
+    if (!new AccountAiFeaturesStore(db, accountId).get().visionEnabled) return false;
+    const ownId = store.accountOwnId();
+    const candidates = db.prepare(`SELECT e.id,e.payload,e.binding,e.status FROM inbound_events e
+      WHERE e.account_id=? AND e.status='MANUAL_REVIEW' AND e.channel='DIRECT_MESSAGE'
+      AND NOT EXISTS(SELECT 1 FROM automation_jobs j WHERE j.event_id=e.id)
+      AND NOT EXISTS(SELECT 1 FROM reply_drafts d WHERE d.event_id=e.id)
+      AND NOT EXISTS(SELECT 1 FROM send_intents i WHERE i.event_id=e.id) ORDER BY e.rowid DESC`).all(accountId) as EventRow[];
+    if (candidates.length === 0) return false;
+    const previews = mediaRoot && ownId ? new MessagePreviewStore(resolveMediaStoreRoot(store, mediaRoot)) : null;
+    for (const row of candidates) {
+      const event = decodeEventRow(row, accountId);
+      if (!isManualMediaCandidate(event.payload) || event.payload.contentType !== 'IMAGE') continue;
+      if (!previews || !ownId) return true;
+      if (previews.list(event.payload, ownId).some(item => item.state === 'READY' && item.previewId)) return true;
+    }
+  } catch {
+    // Missing optional feature/preview tables in minimal schemas means no ready vision DM work.
+  }
+  return false;
 }
 
 export function isAccountAutoReplyReady(options: {

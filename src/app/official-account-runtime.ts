@@ -228,7 +228,7 @@ export class OfficialAccountRuntime {
   private automaticAbort = new AbortController();
   private readonly stopAbort = new AbortController();
   private modelController?: { primary: ModelProviderController; scoped: ModelProviderController };
-  private session?: RuntimeSessionState;
+  private readonly sessions = new Map<string, RuntimeSessionState>();
   private closing = false;
   private inboxRevision = 0;
   private lastLeaseRenewAt = 0;
@@ -320,6 +320,7 @@ export class OfficialAccountRuntime {
     await Promise.allSettled([...this.pending]);
     try {
       this.authority.expireOperators('ALL');
+      this.sessions.clear();
     } finally {
       try { await this.connector.close(); }
       finally { this.store.close(); }
@@ -343,14 +344,14 @@ export class OfficialAccountRuntime {
           : readAccountAvatarPreview(this.store, command.role, command.key),
       );
     }
-    this.session = ensureRuntimeSession(
+    const session = ensureRuntimeSession(
       this.authority,
-      this.session,
+      this.sessions,
       parent,
       assistantGrantVersion,
       isReadOnlySidecarCommand(command),
     );
-    return this.track(this.handle(this.session.token, command, checkOperator));
+    return this.track(this.handle(session.token, command, checkOperator));
   }
 
   private track<T>(task: Promise<T>): Promise<T> {
@@ -432,7 +433,7 @@ export class OfficialAccountRuntime {
 
   private autoReplyNextDueAt(): number | null {
     if (this.autoReplyDueAt !== null) return this.autoReplyDueAt;
-    if (!hasPendingAutoReplyWork(this.store)) return null;
+    if (!hasPendingAutoReplyWork(this.store, this.runtimeRoot)) return null;
     const now = this.authority.now();
     if (this.autoReplyIdleUntil > now) return this.autoReplyIdleUntil;
     return this.lastAutoAttemptAt > 0 ? this.lastAutoAttemptAt + 1_000 : 0;
@@ -458,8 +459,7 @@ export class OfficialAccountRuntime {
           configuredTier: null,
           hibernating: false,
           autoReplyReady: ready,
-          autoReplyActive: ready && this.authority.mode() === 'LIMITED_AUTO'
-            && !this.authority.paused() && !isEmergencyStopped(this.store),
+          autoReplyActive: this.authority.mode() === 'LIMITED_AUTO',
           ...(isKf
             ? {
                 ...(progress ? { lastSuccessAt: progress.lastSuccess, lastError: progress.lastError } : {}),

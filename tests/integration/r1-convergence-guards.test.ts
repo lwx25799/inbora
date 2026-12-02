@@ -14,6 +14,8 @@ import {
   type ManagedWebSlot,
 } from '../../src/app/browser-slot-scheduler.js';
 import { readDiagnostics } from '../../src/app/diagnostics.js';
+import { ensureRuntimeSession, type RuntimeSessionState } from '../../src/app/account-runtime-primitives.js';
+import { WorkbenchAuthority } from '../../src/app/authority.js';
 import { IsolatedDouyinConnector } from '../../src/app/isolated-douyin-connector.js';
 import { PlatformAutoSendStagger } from '../../src/app/reply-pipeline/platform-stagger.js';
 import {
@@ -24,15 +26,17 @@ import {
 } from '../../src/contracts/account.js';
 import { Blocked, targetKey } from '../../src/core/contracts.js';
 import { AssistantFacade, MAX_CONCURRENT_OPERATIONS } from '../../src/mcp/assistant-facade.js';
-import { diagnosticsSchema, operationSchema, statusSchema, threadSchema } from '../../src/mcp/tool-contracts.js';
+import { diagnosticsSchema, operationSchema, replySchema, statusSchema, threadSchema } from '../../src/mcp/tool-contracts.js';
 import type { PlatformConnector } from '../../src/platform/platform-connector.js';
 import { webPlatformCapabilities } from '../../src/platform/web-platform-worker-connector.js';
+import { AccountAiFeaturesStore } from '../../src/storage/account-ai-features.js';
 import { AccountCollectionProgressStore } from '../../src/storage/account-collection-progress.js';
 import { purgeAccountDatabaseRows } from '../../src/storage/account-purge.js';
 import { migrateAutomation } from '../../src/storage/automation-migration.js';
 import { AutomationStore } from '../../src/storage/automation-store.js';
 import { migrateClient } from '../../src/storage/client-migration.js';
 import { LocalAssistantStore } from '../../src/storage/local-assistant-store.js';
+import { MessagePreviewStore } from '../../src/storage/message-previews.js';
 import { DEFAULT_MAX_IDLE_MS } from '../../src/storage/resource-tier-store.js';
 import { migrateToSchema4 } from '../../src/storage/schema4-migration.js';
 import { EventStore } from '../../src/storage/store.js';
@@ -418,4 +422,209 @@ test('R1 #2: IsolatedDouyinConnector checks worker unsaved input before shutting
   await expect(connector.beginLoginRecovery(true)).rejects.toThrow('HUMAN_REPLY_UNSAVED_DRAFT');
   expect(assertSpy).toHaveBeenCalledTimes(1);
   expect(closeSpy).not.toHaveBeenCalled();
+});
+
+test('R2 #1/#2/#4/#5: strict secondary assistant auth, read isolation during edits, autoReplyActive vs ready, and account-scoped diagnostics', async () => {
+  const f = await setupAssistant();
+  const facade = new AssistantFacade(f.service);
+  cleanups.push(async () => {
+    await facade.close();
+    await f.close();
+  });
+
+  const grantedSecId = 'account_mock_r2_ok';
+  const ungrantedSecId = 'account_mock_r2_no';
+  for (const [id, ownId] of [[grantedSecId, 'own-r2-ok'], [ungrantedSecId, 'own-r2-no']] as const) {
+    await f.service.dispatch(f.gui, {
+      command: 'accounts',
+      action: 'registerAccount',
+      commandId: randomUUID(),
+      platform: MOCK_PLATFORM_ID,
+      connector: MOCK_PLATFORM_ID,
+      accountId: id,
+      ownId,
+    });
+  }
+
+  const scopedGranted = new EventStore(f.store.db.name, false, undefined, grantedSecId);
+  cleanups.push(() => {
+    try { scopedGranted.close(); } catch { /* closed */ }
+  });
+  const secPayload = candidate({
+    accountId: grantedSecId,
+    platformEventId: 'sec-r2-msg',
+    conversationId: 'sec-r2-conv',
+    text: 'Secondary R2 message',
+    occurredAt: new Date(Date.now() - 4_000).toISOString(),
+  });
+  scopedGranted.observe('DIRECT_MESSAGE', secPayload.conversationId!, [], 'own-r2-ok', 'fixture', new Date(Date.now() - 5_000).toISOString());
+  const secEventId = scopedGranted.observe('DIRECT_MESSAGE', secPayload.conversationId!, [secPayload], 'own-r2-ok', 'fixture')[0]!;
+  scopedGranted.db.prepare('INSERT INTO collection_targets VALUES(?,?,?,?,?,?,?)').run(
+    targetKey(secPayload), 'own-r2-ok', secPayload.actorId, 'peer-r2', 'Peer R2', secPayload.conversationId, Date.now(),
+  );
+  scopedGranted.db.prepare('INSERT INTO discovered_conversations VALUES(?,?,?,?,?,?,?,0)').run(
+    secPayload.conversationId, 'own-r2-ok', secPayload.actorId, 'peer-r2', 'Peer R2', Date.now(), Date.now(),
+  );
+  new AutomationStore(scopedGranted).configureCollection({
+    ownId: 'own-r2-ok', comments: false, inbox: true, commentIntervalMs: 30_000, dmIntervalMs: 30_000,
+  });
+  new LocalAssistantStore(scopedGranted).grant({
+    ownId: 'own-r2-ok',
+    channels: ['DIRECT_MESSAGE'],
+    permissions: { read: true, editControl: true, send: true },
+    expiresAt: Date.now() + 86_400_000,
+    modelLimit: 2,
+    sendLimit: 2,
+  });
+  await f.service.dispatch(f.gui, { command: 'setMode', mode: 'MANUAL' }, grantedSecId);
+
+  const session = randomUUID();
+  // R2 #1: ungranted secondary rejects even though primary has editControl
+  await expect(facade.dispatch(session, 'inbora_set_automatic_reply', {
+    operationId: randomUUID(),
+    accountRef: ungrantedSecId,
+    enabled: false,
+  })).rejects.toThrow('ASSISTANT_PERMISSION_REQUIRED');
+
+  const scopedAuth = new WorkbenchAuthority(scopedGranted, f.service.authority.now, grantedSecId);
+  const sessions = new Map<string, RuntimeSessionState>();
+  const parentOp = f.service.authority.operator(f.gui);
+  expect(() => ensureRuntimeSession(scopedAuth, sessions, parentOp, 999, false)).toThrow('ASSISTANT_PERMISSION_REQUIRED');
+
+  // R2 #2: inbora_get_status on granted secondary does not revoke active assistant edit session
+  const openOpId = randomUUID();
+  await facade.dispatch(session, 'inbora_open_reply', {
+    operationId: openOpId,
+    accountRef: grantedSecId,
+    eventId: secEventId,
+  });
+  await facade.drain();
+  const opened = replySchema.parse(
+    operationSchema.parse(await facade.dispatch(session, 'inbora_get_operation', { operationId: openOpId })).result,
+  );
+  await facade.dispatch(session, 'inbora_get_status', { accountRef: grantedSecId });
+  const saveOpId = randomUUID();
+  await facade.dispatch(session, 'inbora_save_draft', {
+    operationId: saveOpId,
+    accountRef: grantedSecId,
+    eventId: secEventId,
+    selectionId: opened.selectionId,
+    generation: opened.generation,
+    contextVersion: opened.contextVersion,
+    expectedVersion: 0,
+    text: 'Draft preserved across get_status',
+  });
+  await facade.drain();
+  expect(operationSchema.parse(await facade.dispatch(session, 'inbora_get_operation', { operationId: saveOpId }))).toMatchObject({
+    state: 'SUCCEEDED',
+  });
+
+  // R2 #5: MCP get_diagnostics isolates model_calls & blockers per account while GUI getDiagnostics stays global
+  const hasRoutes = Boolean(f.store.db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='account_model_routes'").get());
+  expect(hasRoutes).toBe(true);
+  const nowIso = new Date().toISOString();
+  f.store.db.prepare("INSERT INTO model_calls VALUES ('call-prim','deepseek-flash','SUCCEEDED',10,5,100,NULL)").run();
+  f.store.db.prepare("INSERT INTO account_model_routes VALUES ('call-prim',?,NULL,'deepseek-flash',?)").run(DEFAULT_ACCOUNT_ID, nowIso);
+  f.store.db.prepare("INSERT INTO model_calls VALUES ('call-sec','deepseek-chat','SUCCEEDED',20,8,200,NULL)").run();
+  f.store.db.prepare("INSERT INTO account_model_routes VALUES ('call-sec',?,NULL,'deepseek-chat',?)").run(grantedSecId, nowIso);
+  f.store.db.prepare(
+    "INSERT INTO manual_send_commands VALUES (?,?,'op-1','d','{}','FAILED_BEFORE_CLICK',NULL,'SEC_BLOCKER',?)",
+  ).run(randomUUID(), secEventId, Date.now());
+
+  const primMcpDiag = diagnosticsSchema.parse(await facade.dispatch(session, 'inbora_get_diagnostics', {}));
+  const secMcpDiag = diagnosticsSchema.parse(await facade.dispatch(session, 'inbora_get_diagnostics', { accountRef: grantedSecId }));
+  const globalGuiDiag = await f.service.dispatch(f.gui, { command: 'getDiagnostics' }) as {
+    model: { total: { requests: number } };
+    blockers: { code: string }[];
+  };
+  expect(primMcpDiag.model.total.requests).toBe(1);
+  expect(primMcpDiag.blockers.some(b => b.code === 'SEC_BLOCKER')).toBe(false);
+  expect(secMcpDiag.model.total.requests).toBe(1);
+  expect(secMcpDiag.blockers.some(b => b.code === 'SEC_BLOCKER')).toBe(true);
+  expect(globalGuiDiag.model.total.requests).toBe(2);
+  expect(globalGuiDiag.blockers.some(b => b.code === 'SEC_BLOCKER')).toBe(true);
+
+  // R2 #4: primary in LIMITED_AUTO with SEND allowance exhausted stays autoReplyActive=true while autoReplyReady=false
+  const listRes = await f.service.dispatch(f.gui, { command: 'modelProviders', action: 'list' }) as {
+    selection?: { modelId?: string | null };
+  };
+  const modelId = listRes.selection?.modelId ?? 'deepseek-flash';
+  await f.service.dispatch(f.gui, {
+    command: 'setReplyPolicy',
+    confirmed: true,
+    policy: {
+      ownId: 'own-1', model: modelId, channels: ['DIRECT_MESSAGE'],
+      modelLimit: 2, sendLimit: 1, expiresAt: null, futureOwnWorks: false, workIds: [],
+      conversationIds: [], entireInbox: true, containsAny: [], excludesAny: [],
+      instructions: 'Auto rule', startHour: 0, endHour: 24,
+    },
+  });
+  await f.service.dispatch(f.gui, { command: 'setMode', mode: 'LIMITED_AUTO' });
+  const activeGrant = f.auto.active('AUTO_REPLY')!;
+  f.auto.reserve(activeGrant.version, 'SEND', 'job-exhaust-send');
+  const primaryPulse = readDiagnostics(f.store).scheduler?.accounts.find(a => a.accountId === DEFAULT_ACCOUNT_ID);
+  expect(primaryPulse).toMatchObject({ autoReplyReady: false, autoReplyActive: true });
+});
+
+test('R2 #3: queued capturePreview aborts cleanly if emergency stop triggers before execution', async () => {
+  const root = privateTemp('r2-queued-capture-abort-');
+  const profileDir = join(root, 'profile');
+  await mkdir(profileDir, { recursive: true });
+  const host = new BrowserWorkerHost({
+    profileDir,
+    accountRoot: root,
+    platformId: DOUYIN_PLATFORM_ID,
+    mode: 'synthetic',
+  });
+  cleanups.push(async () => {
+    await host.close().catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await host.start();
+  await host.open('headless');
+  const ev = candidate({ observationIssue: 'DM_CONTENT_UNVERIFIED', contentType: 'IMAGE' });
+  // Saturate the single worker queue first so capturePreview queues behind earlier operations
+  const blockers = Array.from({ length: 4 }, () => host.identity('DIRECT_MESSAGE', '100').catch(() => null));
+  const capturePromise = host.capturePreview(ev, '100');
+  await host.abortInFlight();
+  await Promise.allSettled(blockers);
+  await expect(capturePromise).rejects.toThrow('EMERGENCY_STOPPED');
+});
+
+test('R2 #6: hasPendingAutoReplyWork covers MANUAL_REVIEW vision DMs once preview becomes READY', async () => {
+  const root = privateTemp('r2-vision-manual-review-');
+  const store = new EventStore(join(root, 'db.sqlite'), true);
+  cleanups.push(async () => {
+    store.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await migrateClient(store, join(root, 'client.sqlite'));
+  await migrateAutomation(store, join(root, 'auto.sqlite'));
+  store.bindAccount('own-1');
+
+  new AccountAiFeaturesStore(store.db, DEFAULT_ACCOUNT_ID).save({
+    visionEnabled: true,
+    mediaReplyEnabled: false,
+    enabledBusinessTools: [],
+    toolEndpoints: {},
+    syncCustomerAvatars: false,
+    retrievalPolicy: 'FTS5_ONLY',
+  });
+
+  const imgEvent = candidate({
+    platformEventId: 'vision-dm-1',
+    conversationId: 'vision-conv-1',
+    observationIssue: 'DM_CONTENT_UNVERIFIED',
+    contentType: 'IMAGE',
+  });
+  pending(store, imgEvent);
+  expect(hasPendingAutoReplyWork(store, root)).toBe(false);
+
+  const png1x1 = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jntkAAAAASUVORK5CYII=',
+    'base64',
+  );
+  new MessagePreviewStore(root).save(imgEvent, 'own-1', [{ label: null, png: png1x1, width: 1, height: 1 }]);
+  expect(hasPendingAutoReplyWork(store, root)).toBe(true);
 });

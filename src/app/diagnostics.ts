@@ -48,16 +48,24 @@ function modelExtensionReady(db:Database.Database):boolean {
   catch{return false;}
 }
 const modelGroupLimit=100;
-function modelUsage(db:Database.Database,routed:boolean):
+function modelUsage(db:Database.Database,routed:boolean,accountId?:AccountId):
   Pick<DiagnosticsSnapshot,'model'|'modelBreakdownTotal'|'modelBreakdownTruncated'> {
   const normalized=normalizedCalls(routed);
-  const total=db.prepare(`WITH calls AS (${normalized}),latencies AS (
+  const scopeByRoute=Boolean(accountId&&exists(db,'account_model_routes'));
+  const routeWhere=scopeByRoute
+    ? (accountId===DEFAULT_ACCOUNT_ID
+      ? `WHERE (EXISTS (SELECT 1 FROM account_model_routes amr WHERE amr.call_id=c.id AND amr.account_id=?)
+          OR NOT EXISTS (SELECT 1 FROM account_model_routes amr WHERE amr.call_id=c.id))`
+      : 'WHERE EXISTS (SELECT 1 FROM account_model_routes amr WHERE amr.call_id=c.id AND amr.account_id=?)')
+    : '';
+  const routeArgs=scopeByRoute&&accountId?[accountId]:[];
+  const total=db.prepare(`WITH calls AS (${normalized} ${routeWhere}),latencies AS (
     SELECT elapsed_ms,row_number() OVER(ORDER BY elapsed_ms) AS ordinal,count(*) OVER() AS samples FROM calls WHERE elapsed_ms IS NOT NULL)
     SELECT ${aggregate},(SELECT elapsed_ms FROM latencies WHERE ordinal=(samples*95+99)/100) AS p95ElapsedMs FROM calls`)
-    .get() as ModelUsageSummary;
+    .get(...routeArgs) as ModelUsageSummary;
   total.knownUsageRequests??=0;total.unknownUsageRequests??=0;
   // Adapted from douyin-cli lib/memory/llm-usage.js at 4073159 (MIT); retain unknown values as unknown.
-  const rows=db.prepare(`WITH calls AS (${normalized}),groups AS (
+  const rows=db.prepare(`WITH calls AS (${normalized} ${routeWhere}),groups AS (
     SELECT provider,model,status,${aggregate},count(*) OVER() AS groupCount
     FROM calls GROUP BY provider,model,status ORDER BY requests DESC,provider,model,status LIMIT ?),latencies AS (
     SELECT c.provider,c.model,c.status,c.elapsed_ms,row_number() OVER(model_group ORDER BY c.elapsed_ms) AS ordinal,
@@ -65,7 +73,7 @@ function modelUsage(db:Database.Database,routed:boolean):
       WHERE c.elapsed_ms IS NOT NULL WINDOW model_group AS (PARTITION BY c.provider,c.model,c.status))
     SELECT g.*,l.elapsed_ms AS p95ElapsedMs FROM groups g LEFT JOIN latencies l
       ON l.provider=g.provider AND l.model=g.model AND l.status=g.status AND l.ordinal=(l.samples*95+99)/100
-    ORDER BY g.requests DESC,g.provider,g.model,g.status`).all(modelGroupLimit) as (ModelUsageGroup & {groupCount:number})[];
+    ORDER BY g.requests DESC,g.provider,g.model,g.status`).all(...routeArgs,modelGroupLimit) as (ModelUsageGroup & {groupCount:number})[];
   const groupCount=rows[0]?.groupCount??0,groups=rows.map(({groupCount:_count,...group})=>group);
   return {model:{total,groups},...(groupCount>groups.length?{modelBreakdownTotal:groupCount,modelBreakdownTruncated:true}:{})};
 }
@@ -163,7 +171,7 @@ export function readDiagnostics(store:Store,accountId?:AccountId):DiagnosticsSna
     const routed=modelExtensionReady(db);
     const warnings=blockers(db,accountId);
     if(!routed)warnings.unshift({source:'MODEL_PROVIDER',code:'MODEL_PROVIDER_SCHEMA_UNAVAILABLE',count:1});
-    return {version:1,timeRangeSupported:false,...modelUsage(db,routed),blockers:warnings.slice(0,10),
+    return {version:1,timeRangeSupported:false,...modelUsage(db,routed,accountId),blockers:warnings.slice(0,10),
       collection:{channels,works,conversations}};
   })();
   const fleet=getFleetBrowserResources(db);

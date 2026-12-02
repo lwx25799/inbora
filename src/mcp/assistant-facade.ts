@@ -60,8 +60,7 @@ export class AssistantFacade {
   private scopedReads(accountRef:AccountId,assistantStore:LocalAssistantStore):AssistantReads{
     if(accountRef===this.service.accountId)return this.reads;
     const store=this.scopedStore(accountRef);
-    const usesPrimaryAssistant=assistantStore===this.service.authority.assistant;
-    const authority=usesPrimaryAssistant?this.service.authority:Object.assign(
+    const authority=Object.assign(
       Object.create(Object.getPrototypeOf(this.service.authority) as object) as WorkbenchAuthority,
       this.service.authority,
       {
@@ -70,9 +69,7 @@ export class AssistantFacade {
         assistant:assistantStore,
         assistantVersion:(tok:string)=>{
           try{
-            const opId=usesPrimaryAssistant
-              ? this.service.authority.operator(tok).id
-              : this.scopedAuthority(accountRef).operator(tok).id;
+            const opId=this.scopedAuthority(accountRef).operator(tok).id;
             return assistantStore.session(opId);
           }catch{return null;}
         },
@@ -120,19 +117,15 @@ export class AssistantFacade {
     return cached;
   }
   private authorize(sessionId:string,accountRef:AccountId,permission:'read'|'editControl'){
-    const primaryAssistant=this.service.authority.assistant;
     if(accountRef===this.service.accountId){
+      const primaryAssistant=this.service.authority.assistant;
       const grant=primaryAssistant.require(permission);
       return {grant,assistant:primaryAssistant,token:this.session(sessionId,grant.version)};
     }
     const scopedAssistant=this.scopedAssistant(accountRef);
-    if(scopedAssistant.active()||scopedAssistant.hasGrantHistory()){
-      const grant=scopedAssistant.require(permission);
-      const scopedAuthority=this.scopedAuthority(accountRef);
-      return {grant,assistant:scopedAssistant,token:this.session(sessionId,grant.version,scopedAuthority,accountRef)};
-    }
-    const grant=primaryAssistant.require(permission);
-    return {grant,assistant:primaryAssistant,token:this.session(sessionId,grant.version)};
+    const grant=scopedAssistant.require(permission);
+    const scopedAuthority=this.scopedAuthority(accountRef);
+    return {grant,assistant:scopedAssistant,token:this.session(sessionId,grant.version,scopedAuthority,accountRef)};
   }
   async dispatch(sessionId:string,name:string,args:unknown):Promise<unknown>{
     requireSafe(!this.closing,'APP_NOT_RUNNING');z.uuid().parse(sessionId);
@@ -154,7 +147,7 @@ export class AssistantFacade {
         assistantState,this.instanceId);
     }
     if(request.tool==='inbora_get_diagnostics'){
-      const data=await this.service.dispatch(this.readToken(),{command:'getDiagnostics'},accountRef) as import('../app/diagnostics.js').DiagnosticsSnapshot;
+      const data=await this.service.dispatch(this.readToken(),{command:'getDiagnostics',scoped:true},accountRef) as import('../app/diagnostics.js').DiagnosticsSnapshot;
       return {version:data.version,timeRangeSupported:data.timeRangeSupported,
         model:{total:data.model.total,groups:data.model.groups.slice(0,100)},blockers:data.blockers,collection:data.collection,
         ...(data.browserResources?{browserResources:data.browserResources}:{})};

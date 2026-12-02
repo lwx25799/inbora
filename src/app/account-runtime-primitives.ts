@@ -304,35 +304,55 @@ export interface RuntimeSessionState {
 
 export function ensureRuntimeSession(
   authority: WorkbenchAuthority,
-  current: RuntimeSessionState | undefined,
+  sessions: Map<string, RuntimeSessionState>,
   parent: { id: string; permissions: ('READ' | 'EDIT' | 'APPROVE' | 'SEND' | 'CONTROL')[]; expires_at: number },
   assistantGrantVersion: number | null | undefined,
   isReadOnly: boolean,
 ): RuntimeSessionState {
   const requestedAssistantVersion = assistantGrantVersion ?? null;
-  if (
-    !current
-    || current.parentId !== parent.id
-    || current.assistantGrantVersion !== requestedAssistantVersion
-    || current.expiresAt <= authority.now()
-  ) {
-    if (current) authority.revoke(current.token);
+  if (requestedAssistantVersion !== null) {
     const activeAssistant = authority.assistant.active();
-    const token = requestedAssistantVersion !== null && activeAssistant?.version === requestedAssistantVersion
-      ? authority.issueAssistantSession(requestedAssistantVersion)
-      : authority.issueSession(parent.permissions);
-    return {
-      parentId: parent.id,
-      token,
-      expiresAt: authority.operator(token).expires_at,
-      assistantGrantVersion: requestedAssistantVersion,
-    };
+    requireSafe(activeAssistant?.version === requestedAssistantVersion, 'ASSISTANT_PERMISSION_REQUIRED');
   }
-  if (!isReadOnly && parent.expires_at > current.expiresAt) {
-    authority.renewTrustedSession(current.token);
-    current.expiresAt = authority.operator(current.token).expires_at;
+  const now = authority.now();
+  const key = `${parent.id}:${requestedAssistantVersion ?? 'op'}`;
+  for (const [entryKey, item] of sessions) {
+    if (entryKey !== key && item.expiresAt <= now) {
+      authority.revoke(item.token);
+      sessions.delete(entryKey);
+    }
   }
-  return current;
+  const current = sessions.get(key);
+  if (current && current.expiresAt > now) {
+    if (!isReadOnly && parent.expires_at > current.expiresAt) {
+      authority.renewTrustedSession(current.token);
+      current.expiresAt = authority.operator(current.token).expires_at;
+    }
+    return current;
+  }
+  if (current) {
+    authority.revoke(current.token);
+    sessions.delete(key);
+  }
+  if (sessions.size >= 32) {
+    const oldestKey = sessions.keys().next().value;
+    if (oldestKey !== undefined) {
+      const oldest = sessions.get(oldestKey);
+      if (oldest) authority.revoke(oldest.token);
+      sessions.delete(oldestKey);
+    }
+  }
+  const token = requestedAssistantVersion !== null
+    ? authority.issueAssistantSession(requestedAssistantVersion)
+    : authority.issueSession(parent.permissions);
+  const next: RuntimeSessionState = {
+    parentId: parent.id,
+    token,
+    expiresAt: authority.operator(token).expires_at,
+    assistantGrantVersion: requestedAssistantVersion,
+  };
+  sessions.set(key, next);
+  return next;
 }
 
 export function createEmergencyCorrelationId(): string {

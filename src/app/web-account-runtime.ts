@@ -133,7 +133,7 @@ export class WebAccountRuntime {
   private automaticAbort = new AbortController();
   private stopAbort = new AbortController();
   private modelController?: { primary: ModelProviderController; scoped: ModelProviderController };
-  private session?: RuntimeSessionState;
+  private readonly sessions = new Map<string, RuntimeSessionState>();
   private slotHooks: { status: () => { hibernating: boolean; nextPollAt: number | null } | null; onConfig?: (() => void) | undefined } | undefined;
   private closing = false;
   private inboxRevision = 0;
@@ -378,6 +378,7 @@ export class WebAccountRuntime {
     await this.verification.close();
     await Promise.allSettled([...this.pending]);
     this.authority.expireOperators('ALL');
+    this.sessions.clear();
     await this.connector.close();
     this.store.close();
   }
@@ -401,14 +402,14 @@ export class WebAccountRuntime {
           : readAccountAvatarPreview(this.store, command.role, command.key),
       );
     }
-    this.session = ensureRuntimeSession(
+    const session = ensureRuntimeSession(
       this.authority,
-      this.session,
+      this.sessions,
       parent,
       assistantGrantVersion,
       isReadOnlySidecarCommand(command),
     );
-    return this.track(this.handle(this.session.token, command, checkOperator, onGlobalRecover, checkControl));
+    return this.track(this.handle(session.token, command, checkOperator, onGlobalRecover, checkControl));
   }
 
   private track<T>(task: Promise<T>): Promise<T> {
@@ -434,7 +435,10 @@ export class WebAccountRuntime {
 
   private updated(event: string): void {
     this.inboxRevision++;
-    if (event === 'inbox_updated') this.autoReplyIdleUntil = 0;
+    if (event === 'inbox_updated') {
+      this.autoReplyIdleUntil = 0;
+      this.options.workScheduler?.wake(this.store.accountId, 'autoReply', this.authority.now());
+    }
     this.recheckInFlight();
     if (!this.sync.busy && this.syncSlotRelease) {
       this.emitNewInboundSince(this.syncStartRowId, this.syncStartSource);
@@ -484,7 +488,7 @@ export class WebAccountRuntime {
 
   private autoReplyNextDueAt(): number | null {
     if (this.autoReplyDueAt !== null) return this.autoReplyDueAt;
-    if (!hasPendingAutoReplyWork(this.store)) return null;
+    if (!hasPendingAutoReplyWork(this.store, this.runtimeRoot)) return null;
     const now = this.authority.now();
     if (this.autoReplyIdleUntil > now) return this.autoReplyIdleUntil;
     return this.lastAutoAttemptAt > 0 ? this.lastAutoAttemptAt + 1_000 : 0;
@@ -552,8 +556,7 @@ export class WebAccountRuntime {
             progressStore: this.options.progressStore,
             autoReplyReady: ready,
           }),
-          autoReplyActive: ready && this.authority.mode() === 'LIMITED_AUTO'
-            && !this.authority.paused() && !isEmergencyStopped(this.store),
+          autoReplyActive: this.authority.mode() === 'LIMITED_AUTO',
         };
       },
       works: {

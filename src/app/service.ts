@@ -291,7 +291,7 @@ export class ClientService {
   }
   private primaryAutoReplyNextDueAt(): number | null {
     if (this.primaryAutoReplyDueAt !== null) return this.primaryAutoReplyDueAt;
-    if (!hasPendingAutoReplyWork(this.store)) return null;
+    if (!hasPendingAutoReplyWork(this.store, this.browser.root)) return null;
     const now = this.now();
     if (this.primaryAutoReplyIdleUntil > now) return this.primaryAutoReplyIdleUntil;
     return this.lastPrimaryAutoAttemptAt > 0 ? this.lastPrimaryAutoAttemptAt + 1_000 : 0;
@@ -317,8 +317,7 @@ export class ClientService {
           nextPollAt: records.length > 0 ? Math.min(...records.map(r => r.nextAt)) : null,
           ...(errors.length > 0 ? { lastError: errors[0]! } : {}),
           autoReplyReady,
-          autoReplyActive: this.authority.mode() === "LIMITED_AUTO" && !this.authority.paused()
-            && !isEmergencyStopped(this.store) && autoReplyReady,
+          autoReplyActive: this.authority.mode() === "LIMITED_AUTO",
         };
       },
       works: {
@@ -725,7 +724,7 @@ export class ClientService {
       case "getDiagnostics":
         this.authority.operator(token, "READ");
         return {
-          ...readDiagnostics(this.store),
+          ...readDiagnostics(this.store, c.scoped ? this.accountId : undefined),
           performance: runtimePerformance.snapshot(),
           evidence: this.maintenance.status(),
           browserResources: this.browserResources.snapshot(),

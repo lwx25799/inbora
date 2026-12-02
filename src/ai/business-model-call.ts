@@ -130,6 +130,11 @@ export async function callBusinessModel(input: Call): Promise<{ text: string; mo
         store.db.prepare("INSERT INTO k_model_purposes VALUES(?,?,?)").run(id, purpose, input.taskId ?? null);
       }
       if (!binding?.slot) controller?.models.recordCallRoute(id, snapshot);
+      if (store.db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='account_model_routes'").get()) {
+        store.db.prepare(
+          "INSERT OR IGNORE INTO account_model_routes (call_id,account_id,connection_id,model_id,created_at) VALUES (?,?,?,?,?)",
+        ).run(id, store.accountId, snapshot.connectionId, snapshot.modelId, new Date().toISOString());
+      }
       input.linkReservedCall?.(id);
     }).immediate();
     reserved = true;

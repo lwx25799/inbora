@@ -398,12 +398,16 @@ class WorkerRuntime {
     }
   }
 
-  private async capturePreview(command: Extract<WorkerCommand, { action: 'capturePreview' }>): Promise<{ captured: boolean; changed: boolean }> {
+  private async capturePreview(
+    command: Extract<WorkerCommand, { action: 'capturePreview' }>,
+    signal = this.captureAbort.signal,
+  ): Promise<{ captured: boolean; changed: boolean }> {
+    signal.throwIfAborted();
     this.lifecycle.requireHeadlessOpen();
     requireSafe(!this.prepared, 'WORKER_PREPARATION_IN_PROGRESS');
     if (this.lifecycle.syntheticOpen || isWebBrowserPlatform(this.platformId)) return { captured: false, changed: false };
-    const signal = AbortSignal.any([this.readAbort.signal, this.captureAbort.signal]);
-    return this.douyin.capturePreview(this.lifecycle, signal, this.root, command);
+    const combined = AbortSignal.any([this.readAbort.signal, signal]);
+    return this.douyin.capturePreview(this.lifecycle, combined, this.root, command);
   }
 
   private assertBinding(sessionId: string, ownerEpoch: number): void {
@@ -426,6 +430,10 @@ class WorkerRuntime {
     if (command.action === 'abortSend') {
       this.abortSend();
       return async () => null;
+    }
+    if (command.action === 'capturePreview') {
+      const captureSignal = this.captureAbort.signal;
+      return () => this.capturePreview(command, captureSignal);
     }
     if (command.action === 'shutdown') { this.abortSend(); this.abortReads(); }
     return () => this.dispatch(command);
