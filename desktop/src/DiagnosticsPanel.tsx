@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import type {
   DiagnosticsSnapshot,
@@ -11,6 +11,7 @@ import { modelPresetNames, request, reasons } from './api';
 import { time } from './presentation';
 import { ReadRefresh } from './read-refresh';
 import { BrowserResourcesPanel } from './BrowserResourcesPanel';
+import { FleetSchedulerCard } from './components/FleetSchedulerCard';
 
 type DiagnosticModelGroup = ModelUsageGroup & { provider?: string | null; presetId?: string | null };
 type DiagnosticsView = Omit<DiagnosticsSnapshot, 'model'> & {
@@ -72,10 +73,21 @@ const tableCls = 'w-full border-collapse text-left text-xs';
 const thCls = 'whitespace-nowrap border-b border-border bg-muted/40 px-3 py-2 text-[11px] font-medium text-muted-foreground';
 const tdCls = 'whitespace-nowrap border-t border-border/60 px-3 py-2 text-foreground tabular-nums';
 
+export interface DiagnosticsPanelProps {
+  includeFleetCard?: boolean;
+  onSnapshot?: ((snapshot: DiagnosticsSnapshot) => void) | undefined;
+}
+
 /** This component is mounted only on Settings/Runtime; requests never load private bodies or invoke maintenance. */
-export function DiagnosticsPanel() {
+export function DiagnosticsPanel({
+  includeFleetCard = true,
+  onSnapshot,
+}: DiagnosticsPanelProps = {}) {
   const [snapshot, setSnapshot] = useState<DiagnosticsView | null>(null),
     [failed, setFailed] = useState(false);
+  const onSnapshotRef = useRef(onSnapshot);
+  onSnapshotRef.current = onSnapshot;
+
   useEffect(() => {
     let disposed = false,
       stopListening: (() => void) | undefined;
@@ -86,6 +98,7 @@ export function DiagnosticsPanel() {
           if (!disposed && current()) {
             setSnapshot(next);
             setFailed(false);
+            onSnapshotRef.current?.(next);
           }
         },
       },
@@ -148,6 +161,13 @@ export function DiagnosticsPanel() {
 
       {snapshot && usage && (
         <>
+          {includeFleetCard && (
+            <FleetSchedulerCard
+              fleetBrowserResources={snapshot.fleetBrowserResources}
+              scheduler={snapshot.scheduler}
+            />
+          )}
+
           <BrowserResourcesPanel snapshot={snapshot.browserResources} />
 
           <div className={subBlockCls}>

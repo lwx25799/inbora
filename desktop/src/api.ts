@@ -8,7 +8,7 @@ import {
   type OfficialChannelPublicConfig, type WebBrowserPlatformId,
 } from "../../src/contracts/account.js";
 import { isMutatingClientCommand, requiredScopeForCommand, type ProtocolScope } from "../../src/contracts/protocol-v2.js";
-import type { BrowserStatus } from "../../src/contracts/browser-resources.js";
+import type { BrowserStatus, FleetBrowserResourcesSnapshot } from "../../src/contracts/browser-resources.js";
 import type {
   ClientCommand,
   SendParams,
@@ -25,7 +25,15 @@ import type {
 import type { CollectionSettings, Grant, ModelGrant, ReplyPolicy } from '../../src/contracts/automation.js';
 import type { CommentThreadPage, ReplyStatus, TimelineItem } from '../../src/contracts/inbox.js';
 import type {LocalAssistantState} from '../../src/contracts/local-assistant.js';
-import type {SecurityRuntime} from '../../src/contracts/diagnostics.js';
+import type {
+  AccountPulseSnapshot,
+  AccountResourceTier,
+  AccountWorkKind,
+  DiagnosticsSnapshot,
+  ModelGateDiagnosticsSnapshot,
+  SchedulerRuntimeSnapshot,
+  SecurityRuntime,
+} from '../../src/contracts/diagnostics.js';
 import {extractErrorCode} from './error-messages.js';
 
 const accountContextListeners = new Set<() => void>();
@@ -46,8 +54,22 @@ import {
 } from '../../src/contracts/model-providers.js';
 export type { ReplyStatus, TimelineItem };
 export type {
-  AccountSummary, AccountsCommand, AddableWebPlatformId, ChannelCredentialStorage, ConfigureOfficialChannelCommand,
-  OfficialApiPlatformId, OfficialChannelCredentialMode, OfficialChannelPublicConfig, ProtocolScope,
+  AccountPulseSnapshot,
+  AccountResourceTier,
+  AccountSummary,
+  AccountWorkKind,
+  AccountsCommand,
+  AddableWebPlatformId,
+  ChannelCredentialStorage,
+  ConfigureOfficialChannelCommand,
+  DiagnosticsSnapshot,
+  FleetBrowserResourcesSnapshot,
+  ModelGateDiagnosticsSnapshot,
+  OfficialApiPlatformId,
+  OfficialChannelCredentialMode,
+  OfficialChannelPublicConfig,
+  ProtocolScope,
+  SchedulerRuntimeSnapshot,
   WebBrowserPlatformId,
 };
 export {
@@ -586,6 +608,26 @@ export function deleteAccountV2(accountRef: AccountSummary['accountRef']): Promi
   return changeAccount({ kind: 'ACCOUNT', accountRef }, {
     command: 'accounts', action: 'deleteAccount', commandId: crypto.randomUUID(), accountRef, confirmed: true,
   }) as Promise<AccountDeleteResult>;
+}
+
+export function setAccountResourceTier(
+  accountRef: string,
+  tier: 'RESIDENT' | 'ROTATING',
+  maxIdleMs?: number,
+): Promise<unknown> {
+  const commandId = crypto.randomUUID();
+  return requestV2<unknown>(
+    { kind: 'ACCOUNT', accountRef },
+    {
+      command: 'accounts',
+      action: 'setResourceTier',
+      commandId,
+      accountRef,
+      tier,
+      ...(maxIdleMs === undefined ? {} : { maxIdleMs }),
+    },
+    commandId,
+  );
 }
 
 export function desktopInfo(): Promise<{ runtime: string; version: string; rememberedRuntime?: string|null; authEnforced?: boolean; features?:{replyKnowledge?:boolean} }> {
