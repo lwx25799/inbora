@@ -9,7 +9,7 @@ import { ObservedReader } from '../adapters/observed-reader.js';
 import { isSecurityFailure } from '../adapters/security-signal.js';
 import { WebPlatformReplyAdapter } from '../adapters/web-platform-adapter.js';
 import { WebPlatformReader } from '../adapters/web-platform-reader.js';
-import { buildPersistentLaunchOptions } from '../browser/launch-options.js';
+import { buildPersistentLaunchOptions, prepareEdgeProfileForLaunch } from '../browser/launch-options.js';
 import { installMediaPauseGuard } from '../browser/media-pause.js';
 import { OwnerLock } from '../browser/owner-lock.js';
 import { closeTemporaryPage, hasNoUnsavedHumanInput, IdlePageReclaimer, inspectEmptyHumanInputDocument } from '../browser/page-reclaimer.js';
@@ -101,6 +101,7 @@ class WorkerRuntime {
   private sendEpoch = 0;
   private sendWindow: SendWindow | undefined;
   private readonly revokedPages = new WeakSet<Page>();
+  private readonly readAbort = new AbortController();
   readonly hello: WorkerHello;
 
   constructor(private readonly profileDir: string, mode: WorkerMode, sessionId: string, ownerEpoch: number,
@@ -141,6 +142,7 @@ class WorkerRuntime {
     this.resourcePolicy = resourcePolicy ?? DEFAULT_HEADLESS_RESOURCE_POLICY;
     let context: BrowserContext | undefined;
     try {
+      await prepareEdgeProfileForLaunch(this.profileDir);
       const { chromium } = await import('playwright');
       context = await chromium.launchPersistentContext(this.profileDir, buildPersistentLaunchOptions(mode, { timeout: 10_000, serviceWorkers: 'block' }));
       const openedContext = context;
@@ -283,7 +285,7 @@ class WorkerRuntime {
     const item = source === 'dm' ? mapping.peers[index] : mapping.works[index];
     if (!item) return null;
     const page = await this.pageFor(source === 'dm' ? 'DIRECT_MESSAGE' : 'COMMENT_NOTIFICATION', mapping.entryUrl);
-    const reader = new ObservedReader(page, mapping, undefined, undefined, accountId);
+    const reader = new ObservedReader(page, mapping, undefined, this.readAbort.signal, accountId);
     const batch = source === 'dm' ? await reader.dm(index) : await reader.comments(index);
     const scope = 'conversationId' in item ? item.conversationId : `work:${item.id}`;
     return { scope, ownId: mapping.self.uid, evidenceId: batch.evidenceId, events: batch.events };
@@ -309,7 +311,7 @@ class WorkerRuntime {
     if (!mapping) return null;
     requireSafe(!ownId || ownId === mapping.observation.self.uid, 'ACCOUNT_CHANGED');
     const page = await this.pageFor(channel, mapping.observation.entryUrl);
-    await new ObservedReader(page, mapping.observation).guard();
+    await new ObservedReader(page, mapping.observation, undefined, this.readAbort.signal).guard();
     return { ownId: mapping.observation.self.uid, mappingDigest: digest(mapping), browserVersion: this.browserVersion() };
   }
 
@@ -625,6 +627,7 @@ class WorkerRuntime {
     this.sendEpoch++;
     this.sendWindow?.settled.resolve();
   }
+  abortReads(): void { this.readAbort.abort(); }
 
   accept(request: WorkerRequestEnvelope): () => Promise<unknown> {
     const { sessionId, ownerEpoch, command } = request;
@@ -633,7 +636,7 @@ class WorkerRuntime {
       this.abortSend();
       return async () => null;
     }
-    if (command.action === 'shutdown') this.abortSend();
+    if (command.action === 'shutdown') { this.abortSend(); this.abortReads(); }
     return () => this.dispatch(command);
   }
 
@@ -692,6 +695,7 @@ async function main(): Promise<void> {
     if (closing) return;
     closing = true;
     runtime.abortSend();
+    runtime.abortReads();
     for (const pending of permitChecks.values()) pending.resolve('EMERGENCY_STOPPED');
     clearInterval(heartbeat);
     const watchdog = setTimeout(() => process.exit(1), 15_000);

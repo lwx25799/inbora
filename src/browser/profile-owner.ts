@@ -3,7 +3,7 @@ import { chromium, type BrowserContext, type Page } from 'playwright';
 import { AccountActor } from './account-actor.js';
 import { OwnerLock } from './owner-lock.js';
 import { requireSafe } from '../core/contracts.js';
-import { buildPersistentLaunchOptions } from './launch-options.js';
+import { buildPersistentLaunchOptions, prepareEdgeProfileForLaunch } from './launch-options.js';
 import { installMediaPauseGuard } from './media-pause.js';
 import { installHeadlessResourceFilter, type HeadlessResourcePolicy } from './resource-filter.js';
 
@@ -21,6 +21,7 @@ export class BrowserProfileOwner {
     const lock = await OwnerLock.acquire(profile);
     let context: BrowserContext | undefined;
     try {
+      await prepareEdgeProfileForLaunch(profile);
       context = await chromium.launchPersistentContext(profile, buildPersistentLaunchOptions(headless ? 'headless' : 'headed'));
       if (headless && options?.getFilterState) await installHeadlessResourceFilter(context, options.getFilterState);
       context.setDefaultTimeout(5000); context.setDefaultNavigationTimeout(15_000);
