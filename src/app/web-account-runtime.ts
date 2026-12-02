@@ -488,7 +488,7 @@ export class WebAccountRuntime {
 
   private autoReplyNextDueAt(): number | null {
     if (this.autoReplyDueAt !== null) return this.autoReplyDueAt;
-    if (!hasPendingAutoReplyWork(this.store, this.runtimeRoot)) return null;
+    if (!hasPendingAutoReplyWork(this.store, this.accountRoot)) return null;
     const now = this.authority.now();
     if (this.autoReplyIdleUntil > now) return this.autoReplyIdleUntil;
     return this.lastAutoAttemptAt > 0 ? this.lastAutoAttemptAt + 1_000 : 0;
@@ -578,7 +578,7 @@ export class WebAccountRuntime {
               return;
             }
             const slot = this.options.slotScheduler?.getSlot(accountId);
-            if (slot?.tier === 'ROTATING' && !this.connector.resourceIdentity().open && !hasPendingAutoReplyWork(this.store)) return;
+            if (slot?.tier === 'ROTATING' && !this.connector.resourceIdentity().open && !hasPendingAutoReplyWork(this.store, this.accountRoot)) return;
             const release = slot?.tier === 'ROTATING' && this.options.slotScheduler
               ? await this.options.slotScheduler.acquireSlot(accountId, 'background', signal)
               : undefined;
@@ -830,7 +830,11 @@ export class WebAccountRuntime {
           requireSafe(!this.closing, 'CLIENT_CLOSING');
         };
         check();
-        const result = await connector.securityRecovery(c, token, check);
+        const runRecovery = () => connector.securityRecovery(c, token, check);
+        const slotSignal = connector.loginRecovery ? undefined : this.stopAbort.signal;
+        const result = c.action === 'finish'
+          ? await this.withInteractiveSlot(slotSignal, runRecovery)
+          : await runRecovery();
         this.emit('status_updated');
         return c.action === 'close' || c.action === 'finish' ? this.status(token) : result;
       }
@@ -847,17 +851,28 @@ export class WebAccountRuntime {
       case 'syncInbox': {
         requireSafe(!isEmergencyStopped(store), 'EMERGENCY_STOPPED');
         authority.operator(token, 'CONTROL');
+        const assistantVersion = authority.assistantVersion(token);
+        if (assistantVersion !== null) authority.assistant.require('editControl', assistantVersion);
+        if (this.sync.busy) return this.status(token);
         const slotRelease = this.options.slotScheduler?.getSlot(store.accountId)
           ? await this.options.slotScheduler.acquireSlot(store.accountId, 'interactive', this.stopAbort.signal)
           : undefined;
         try {
+          if (this.sync.busy) {
+            slotRelease?.();
+            return this.status(token);
+          }
           await this.syncLiveStatus();
           await connector.open('headless', this.stopAbort.signal);
           for (const channel of connector.capabilities.channels) await this.refreshCapability(channel);
+          if (this.sync.busy) {
+            slotRelease?.();
+            return this.status(token);
+          }
           this.syncStartRowId = this.maxEventRowId();
           this.syncStartSource = 'dm';
           this.sync.start(token);
-          if (this.sync.busy && slotRelease) {
+          if (!this.syncSlotRelease && this.sync.busy && slotRelease) {
             this.syncSlotRelease = slotRelease;
           } else {
             slotRelease?.();

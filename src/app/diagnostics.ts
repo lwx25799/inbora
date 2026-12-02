@@ -132,6 +132,10 @@ function blockers(db:Database.Database,accountId?:AccountId):DiagnosticBlocker[]
 }
 
 /** Read-only cumulative diagnostics. No private message, target identifier, inferred date or price is returned. */
+function tableHasColumn(db:Database.Database,table:string,column:string):boolean {
+  try{return Boolean(db.prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name=?`).get(column));}
+  catch{return false;}
+}
 export function readDiagnostics(store:Store,accountId?:AccountId):DiagnosticsSnapshot {
   const db=store.db;
   const snapshot=db.transaction(():DiagnosticsSnapshot=>{
@@ -147,27 +151,38 @@ export function readDiagnostics(store:Store,accountId?:AccountId):DiagnosticsSna
             .map(row=>({source:['dm','works'].includes(row.source)?row.source:'UNKNOWN',nextAt:row.next_at,lastSuccess:row.last_success,
               lastError:code(row.last_error),failures:row.failures,elapsedMs:row.elapsed_ms}))
         : [];
-    const accountOwnId=accountId&&accountId!==DEFAULT_ACCOUNT_ID&&exists(db,'accounts')
-      ? (db.prepare('SELECT own_id FROM accounts WHERE id=?').pluck().get(accountId) as string|undefined)||null
+    const accountOwnId=accountId
+      ? (exists(db,'accounts')
+          ? ((db.prepare('SELECT own_id FROM accounts WHERE id=?').pluck().get(accountId) as string|undefined)||null)
+          : null)
+        ?? (accountId===DEFAULT_ACCOUNT_ID&&exists(db,'client_state')
+          ? ((db.prepare('SELECT own_id FROM client_state WHERE id=1').pluck().get() as string|undefined)||null)
+          : null)
       : null;
-    const works=!accountId||accountId===DEFAULT_ACCOUNT_ID
-      ? (exists(db,'discovered_works')?db.prepare(`SELECT
-          coalesce(sum(CASE WHEN state='INCLUDED' THEN 1 ELSE 0 END),0) AS included,
-          coalesce(sum(CASE WHEN state='HISTORICAL' THEN 1 ELSE 0 END),0) AS historical,
-          coalesce(sum(CASE WHEN state='REVIEW' THEN 1 ELSE 0 END),0) AS review FROM discovered_works`).get() as DiagnosticsSnapshot['collection']['works']:
-          {included:0,historical:0,review:0})
-      : (accountOwnId&&exists(db,'discovered_works')?db.prepare(`SELECT
-          coalesce(sum(CASE WHEN state='INCLUDED' THEN 1 ELSE 0 END),0) AS included,
-          coalesce(sum(CASE WHEN state='HISTORICAL' THEN 1 ELSE 0 END),0) AS historical,
-          coalesce(sum(CASE WHEN state='REVIEW' THEN 1 ELSE 0 END),0) AS review FROM discovered_works WHERE own_id=?`).get(accountOwnId) as DiagnosticsSnapshot['collection']['works']:
-          {included:0,historical:0,review:0});
-    const conversations=!accountId||accountId===DEFAULT_ACCOUNT_ID
-      ? (exists(db,'discovered_conversations')?db.prepare(`SELECT count(*) AS total,
-          coalesce(sum(CASE WHEN last_read=0 THEN 1 ELSE 0 END),0) AS neverRead FROM discovered_conversations`).get() as DiagnosticsSnapshot['collection']['conversations']:
-          {total:0,neverRead:0})
-      : (accountOwnId&&exists(db,'discovered_conversations')?db.prepare(`SELECT count(*) AS total,
-          coalesce(sum(CASE WHEN last_read=0 THEN 1 ELSE 0 END),0) AS neverRead FROM discovered_conversations WHERE own_id=?`).get(accountOwnId) as DiagnosticsSnapshot['collection']['conversations']:
-          {total:0,neverRead:0});
+    const scopeWorksByOwn=Boolean(accountId&&tableHasColumn(db,'discovered_works','own_id'));
+    const works=!exists(db,'discovered_works')
+      ? {included:0,historical:0,review:0}
+      : !scopeWorksByOwn
+        ? (db.prepare(`SELECT
+            coalesce(sum(CASE WHEN state='INCLUDED' THEN 1 ELSE 0 END),0) AS included,
+            coalesce(sum(CASE WHEN state='HISTORICAL' THEN 1 ELSE 0 END),0) AS historical,
+            coalesce(sum(CASE WHEN state='REVIEW' THEN 1 ELSE 0 END),0) AS review FROM discovered_works`).get() as DiagnosticsSnapshot['collection']['works'])
+        : accountOwnId
+          ? (db.prepare(`SELECT
+              coalesce(sum(CASE WHEN state='INCLUDED' THEN 1 ELSE 0 END),0) AS included,
+              coalesce(sum(CASE WHEN state='HISTORICAL' THEN 1 ELSE 0 END),0) AS historical,
+              coalesce(sum(CASE WHEN state='REVIEW' THEN 1 ELSE 0 END),0) AS review FROM discovered_works WHERE own_id=?`).get(accountOwnId) as DiagnosticsSnapshot['collection']['works'])
+          : {included:0,historical:0,review:0};
+    const scopeConvsByOwn=Boolean(accountId&&tableHasColumn(db,'discovered_conversations','own_id'));
+    const conversations=!exists(db,'discovered_conversations')
+      ? {total:0,neverRead:0}
+      : !scopeConvsByOwn
+        ? (db.prepare(`SELECT count(*) AS total,
+            coalesce(sum(CASE WHEN last_read=0 THEN 1 ELSE 0 END),0) AS neverRead FROM discovered_conversations`).get() as DiagnosticsSnapshot['collection']['conversations'])
+        : accountOwnId
+          ? (db.prepare(`SELECT count(*) AS total,
+              coalesce(sum(CASE WHEN last_read=0 THEN 1 ELSE 0 END),0) AS neverRead FROM discovered_conversations WHERE own_id=?`).get(accountOwnId) as DiagnosticsSnapshot['collection']['conversations'])
+          : {total:0,neverRead:0};
     const routed=modelExtensionReady(db);
     const warnings=blockers(db,accountId);
     if(!routed)warnings.unshift({source:'MODEL_PROVIDER',code:'MODEL_PROVIDER_SCHEMA_UNAVAILABLE',count:1});

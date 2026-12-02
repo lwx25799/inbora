@@ -147,6 +147,7 @@ export class AssistantFacade {
         assistantState,this.instanceId);
     }
     if(request.tool==='inbora_get_diagnostics'){
+      if(accountRef!==this.service.accountId)this.scopedAssistant(accountRef).require('read');
       const data=await this.service.dispatch(this.readToken(),{command:'getDiagnostics',scoped:true},accountRef) as import('../app/diagnostics.js').DiagnosticsSnapshot;
       return {version:data.version,timeRangeSupported:data.timeRangeSupported,
         model:{total:data.model.total,groups:data.model.groups.slice(0,100)},blockers:data.blockers,collection:data.collection,
