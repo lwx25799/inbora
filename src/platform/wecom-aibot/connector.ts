@@ -73,6 +73,10 @@ interface InboundReplyRoute {
   receivedAt: number;
 }
 
+export type WecomAibotRuntimeConnectorOptions = WecomAibotConnectorOptions & {
+  onInboundPersisted?: ((eventIds: string[]) => void) | undefined;
+};
+
 export class WecomAibotPlatformConnector implements PlatformConnector {
   readonly root: string;
   readonly platformId = WECOM_AIBOT_PLATFORM_ID;
@@ -93,6 +97,7 @@ export class WecomAibotPlatformConnector implements PlatformConnector {
   private readonly now: () => number;
   private readonly onWsError: ((error: Error) => void) | undefined;
   private readonly onInboundDrop: ((info: WecomInboundDropInfo) => void) | undefined;
+  private readonly onInboundPersisted: ((eventIds: string[]) => void) | undefined;
   private readonly explicitFirstRunAtMs: number | undefined;
   private firstRunAtMs: number;
 
@@ -112,7 +117,7 @@ export class WecomAibotPlatformConnector implements PlatformConnector {
     return this.epoch;
   }
 
-  constructor(options: WecomAibotConnectorOptions) {
+  constructor(options: WecomAibotRuntimeConnectorOptions) {
     this.accountId = accountIdSchema.parse(options.accountId ?? DEFAULT_ACCOUNT_ID);
     const botId = typeof options.botId === 'string' ? options.botId.trim() : '';
     requireSafe(botId.length > 0, 'ACCOUNT_REQUIRED');
@@ -128,6 +133,7 @@ export class WecomAibotPlatformConnector implements PlatformConnector {
     this.reqIdTtlMs = reqIdTtlMs;
     this.onWsError = options.onWsError;
     this.onInboundDrop = options.onInboundDrop;
+    this.onInboundPersisted = options.onInboundPersisted;
 
     this.wsClient = new WecomWsClient({
       botId: this.ownId,
@@ -636,6 +642,13 @@ export class WecomAibotPlatformConnector implements PlatformConnector {
           this.handleBufferEviction(this.pendingInbound.shift());
         }
         throw error;
+      }
+    }
+    if (newEventIds.length > 0) {
+      try {
+        this.onInboundPersisted?.([...newEventIds]);
+      } catch {
+        // Isolate user listener errors.
       }
     }
     return newEventIds;

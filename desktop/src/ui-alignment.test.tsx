@@ -168,6 +168,9 @@ test('OverviewView keeps 0-baseline safe without NaN or ui-preview fake brand st
 
   expect(html).toContain('客服值守台');
   expect(html).toContain('待接入');
+  expect(html).toContain('状态同步中');
+  expect(html).not.toContain('脉搏待接入');
+  expect(html).not.toContain('单号独立开关待后端接入');
   expect(html).not.toContain('NaN');
   expect(html).not.toContain('禾木手作');
   expect(html).not.toContain('林晚晴');
@@ -496,6 +499,7 @@ test('RuntimeView displays process topology, WeChat Personal notice, and CSV exp
     }),
   );
   expect(html).toContain('导出脱敏记录');
+  expect(html).toContain('多账号值守调度与资源总览');
   expect(html).toContain('进程隔离与通道形态拓扑');
   expect(html).toContain('门店主号');
   expect(html).toContain('个人微信协同通道');

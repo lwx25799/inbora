@@ -13,6 +13,7 @@ import { modelCallErrorCodeSchema, type ModelResult, type OptionalModelSlot } fr
 import { Blocked, requireSafe } from "../core/contracts.js";
 import type { EventStore } from "../storage/store.js";
 import { modelExtensionPresent } from "../storage/model-grant-binding.js";
+import type { ModelCallPriority, ModelConcurrencyGate } from "./model-concurrency-gate.js";
 
 export interface BoundModelCall {
   controller: ModelProviderController;
@@ -21,7 +22,7 @@ export interface BoundModelCall {
   slot?: OptionalModelSlot;
 }
 
-interface Call {
+export interface Call {
   store: EventStore;
   purpose: BusinessRoute["purpose"];
   model: string;
@@ -30,6 +31,8 @@ interface Call {
   signal?: AbortSignal | undefined;
   binding?: BoundModelCall | undefined;
   taskId?: string | undefined;
+  priority?: ModelCallPriority | undefined;
+  gate?: ModelConcurrencyGate | undefined;
   messages: ModelGenerationMessage[];
   allowVision?: boolean | undefined;
   check(): void;
@@ -86,21 +89,17 @@ export async function callBusinessModel(input: Call): Promise<{ text: string; mo
     input.check();
   };
   check();
-  const apiKey = controller ? await controller.loadKey(revision) : input.key;
+  const release = input.gate
+    ? await input.gate.acquire({
+        connectionId: snapshot.connectionId,
+        accountId: store.accountId,
+        priority: input.priority ?? "AUTO",
+        signal,
+      })
+    : undefined;
   const id = randomUUID();
-  store.db.transaction(() => {
-    check();
-    input.reserve(id);
-    store.consumeBudget("MODEL");
-    store.db.prepare("INSERT INTO model_calls VALUES(?,?,'STARTED',NULL,NULL,NULL,NULL)").run(id, snapshot.modelId);
-    if (store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='k_model_purposes'").get()) {
-      store.db.prepare("INSERT INTO k_model_purposes VALUES(?,?,?)").run(id, purpose, input.taskId ?? null);
-    }
-    if (!binding?.slot) controller?.models.recordCallRoute(id, snapshot);
-    input.linkReservedCall?.(id);
-  }).immediate();
-  const started = Date.now();
   let telemetry: ModelResponseTelemetry | undefined;
+  let started = 0;
   const finish = (code: ReturnType<typeof modelCallFailureReason> | null, acceptedText = false) => {
     const status = code ? "FAILED" : "SUCCEEDED";
     store.db.transaction(() => {
@@ -117,8 +116,29 @@ export async function callBusinessModel(input: Call): Promise<{ text: string; mo
       if (!code) store.audit("MODEL_CALL_SUCCEEDED", id);
     }).immediate();
   };
+  let reserved = false;
   let acceptedText = false;
   try {
+    if (input.gate) check();
+    const apiKey = controller ? await controller.loadKey(revision) : input.key;
+    store.db.transaction(() => {
+      check();
+      input.reserve(id);
+      store.consumeBudget("MODEL");
+      store.db.prepare("INSERT INTO model_calls VALUES(?,?,'STARTED',NULL,NULL,NULL,NULL)").run(id, snapshot.modelId);
+      if (store.db.prepare("SELECT 1 FROM sqlite_master WHERE name='k_model_purposes'").get()) {
+        store.db.prepare("INSERT INTO k_model_purposes VALUES(?,?,?)").run(id, purpose, input.taskId ?? null);
+      }
+      if (!binding?.slot) controller?.models.recordCallRoute(id, snapshot);
+      if (store.db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='account_model_routes'").get()) {
+        store.db.prepare(
+          "INSERT OR IGNORE INTO account_model_routes (call_id,account_id,connection_id,model_id,created_at) VALUES (?,?,?,?,?)",
+        ).run(id, store.accountId, snapshot.connectionId, snapshot.modelId, new Date().toISOString());
+      }
+      input.linkReservedCall?.(id);
+    }).immediate();
+    reserved = true;
+    started = Date.now();
     const result = await generateModelText({
       snapshot, revision, apiKey, signal, messages: input.messages,
       allowVision: Boolean(input.allowVision || binding?.slot === "vision"),
@@ -132,7 +152,12 @@ export async function callBusinessModel(input: Call): Promise<{ text: string; mo
     finish(null);
     return { text, model: result.reportedModelId ?? snapshot.modelId, callId: id };
   } catch (error) {
-    finish(modelCallFailureReason(error), acceptedText);
+    if (input.gate && error instanceof Blocked && error.code === "MODEL_RATE_LIMITED") {
+      input.gate.noteRateLimited(snapshot.connectionId);
+    }
+    if (reserved) finish(modelCallFailureReason(error), acceptedText);
     throw error;
+  } finally {
+    release?.();
   }
 }

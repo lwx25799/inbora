@@ -11,6 +11,8 @@ import {
   DOUYIN_PLATFORM_ID,
   MOCK_PLATFORM_ID,
   setActiveWorkbenchAccount,
+  WECHAT_KF_PLATFORM_ID,
+  WECOM_AIBOT_PLATFORM_ID,
   XIAOHONGSHU_PLATFORM_ID,
   type AccountSummary,
   type Status,
@@ -514,5 +516,144 @@ test('WebAccountBrowserCard exposes close button under ACCOUNT_CHANGED and ACCOU
     );
     if (canClose) expect(html).toContain('关闭浏览器');
     else expect(html).not.toContain('关闭浏览器');
+  }
+});
+
+test('AccountsView shows resource tier toggle for web accounts, dispatches setResourceTier, and hides it on official channels', async () => {
+  const xhsAccount = makeAccount({
+    id: 'account_xhs_2',
+    accountRef: 'account_xhs_2',
+    platform: XIAOHONGSHU_PLATFORM_ID,
+    connector: XIAOHONGSHU_PLATFORM_ID,
+    displayLabel: '小红书店二号',
+    profileRef: 'profiles/account_xhs_2',
+  });
+  const xhsActive = {
+    accountRef: xhsAccount.accountRef,
+    displayLabel: xhsAccount.displayLabel,
+    platform: XIAOHONGSHU_PLATFORM_ID,
+  };
+  setActiveWorkbenchAccount(xhsActive);
+  invokeMock.mockImplementation(async (_cmd, args) => {
+    const body = (args as { body?: { command?: string; action?: string } })?.body;
+    if (body?.action === 'listAccounts') return { accounts: [xhsAccount], schemaVersion: 4 };
+    if (body?.action === 'getAccountStatus') return { connected: true, connectorState: 'OPEN', calibrated: true };
+    if (body?.action === 'setResourceTier') return { accountId: xhsAccount.accountRef, tier: 'ROTATING' };
+    if (body?.command === 'getStatus') return baseStatus({ account: { id: xhsAccount.accountRef, identity: 'xhs-2' } });
+    return {};
+  });
+
+  const onResourceTierChanged = vi.fn(async () => {});
+  const view = mount(AccountsView, {
+    status: baseStatus({ account: { id: xhsAccount.accountRef, identity: 'xhs-2' } }),
+    busy: '',
+    act: async (_label, fn) => fn(),
+    update: () => {},
+    activeAccount: xhsActive,
+    accounts: [xhsAccount],
+    webAccountStatus: { connected: true, connectorState: 'OPEN', calibrated: true },
+    onResourceTierChanged,
+  });
+  try {
+    const html = view.markup();
+    expect(html).toContain('值守模式');
+    expect(html).toContain('常驻值守');
+    expect(html).toContain('轮转节能');
+    expect(html).toContain('3 个及以下网页号默认全常驻，超过 3 个时可按需切换节能轮转');
+    expect(html.replace(/<[^>]+>/gu, ' ')).not.toMatch(/RESIDENT|ROTATING|无头|有头|schema4|DPAPI/u);
+
+    const rotatingBtn = findButtons(view.tree(), '轮转节能')[0]!;
+    (rotatingBtn.props.onClick as () => void)();
+    await vi.waitFor(() =>
+      expect(
+        invokeMock.mock.calls.some(
+          c => (c[1] as { body?: { action?: string } })?.body?.action === 'setResourceTier',
+        ),
+      ).toBe(true),
+    );
+    const tierCall = invokeMock.mock.calls.find(
+      c => (c[1] as { body?: { action?: string } })?.body?.action === 'setResourceTier',
+    )![1] as { scope: unknown; commandId: string; body: Record<string, unknown> };
+    expect(tierCall).toMatchObject({
+      scope: { kind: 'ACCOUNT', accountRef: 'account_xhs_2' },
+      body: {
+        command: 'accounts',
+        action: 'setResourceTier',
+        accountRef: 'account_xhs_2',
+        tier: 'ROTATING',
+      },
+    });
+    expect(tierCall.commandId).toBeTruthy();
+    await vi.waitFor(() => expect(onResourceTierChanged).toHaveBeenCalledTimes(1));
+  } finally {
+    view.unmount();
+  }
+
+  for (const officialPlatform of [WECOM_AIBOT_PLATFORM_ID, WECHAT_KF_PLATFORM_ID]) {
+    const officialActive = {
+      accountRef: `account_${officialPlatform}`,
+      displayLabel: '官方客服通道',
+      platform: officialPlatform,
+    };
+    setActiveWorkbenchAccount(officialActive);
+    const officialHtml = renderToStaticMarkup(
+      <AccountsView
+        status={baseStatus({ account: { id: officialActive.accountRef, identity: 'bot-1' } })}
+        busy=""
+        act={async () => {}}
+        update={() => {}}
+        activeAccount={officialActive}
+        officialAccountStatus={{ connected: true, connectorState: 'CONNECTED' }}
+      />,
+    );
+    expect(officialHtml).not.toContain('值守模式');
+    expect(officialHtml).not.toContain('轮转节能');
+  }
+});
+
+test('AccountsView shows accurate resident notice when rotating tier keeps effectiveTier RESIDENT under <= 3 accounts', async () => {
+  const xhsAccount = makeAccount({
+    id: 'account_xhs_3',
+    accountRef: 'account_xhs_3',
+    platform: XIAOHONGSHU_PLATFORM_ID,
+    connector: XIAOHONGSHU_PLATFORM_ID,
+    displayLabel: '小红书三号',
+    profileRef: 'profiles/account_xhs_3',
+  });
+  const xhsActive = {
+    accountRef: xhsAccount.accountRef,
+    displayLabel: xhsAccount.displayLabel,
+    platform: XIAOHONGSHU_PLATFORM_ID,
+  };
+  setActiveWorkbenchAccount(xhsActive);
+  invokeMock.mockImplementation(async (_cmd, args) => {
+    const body = (args as { body?: { command?: string; action?: string } })?.body;
+    if (body?.action === 'listAccounts') return { accounts: [xhsAccount], schemaVersion: 4 };
+    if (body?.action === 'getAccountStatus') return { connected: true, connectorState: 'OPEN', calibrated: true };
+    if (body?.action === 'setResourceTier') {
+      return { accountId: xhsAccount.accountRef, tier: 'ROTATING', effectiveTier: 'RESIDENT' };
+    }
+    if (body?.command === 'getStatus') return baseStatus({ account: { id: xhsAccount.accountRef, identity: 'xhs-3' } });
+    return {};
+  });
+
+  const view = mount(AccountsView, {
+    status: baseStatus({ account: { id: xhsAccount.accountRef, identity: 'xhs-3' } }),
+    busy: '',
+    act: async (_label, fn) => fn(),
+    update: () => {},
+    activeAccount: xhsActive,
+    accounts: [xhsAccount],
+    webAccountStatus: { connected: true, connectorState: 'OPEN', calibrated: true },
+  });
+  try {
+    const rotatingBtn = findButtons(view.tree(), '轮转节能')[0]!;
+    (rotatingBtn.props.onClick as () => void)();
+    await vi.waitFor(() =>
+      expect(view.markup()).toContain('已保存「轮转节能」偏好；当前活跃网页号不超过 3 个，仍保持常驻值守。'),
+    );
+    expect(view.markup().replace(/<[^>]+>/gu, ' ')).not.toMatch(/RESIDENT|ROTATING/u);
+  } finally {
+    view.unmount();
   }
 });

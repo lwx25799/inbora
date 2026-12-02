@@ -32,6 +32,13 @@ export const WEB_PLATFORM_LOGIN_URLS: Record<WebBrowserPlatformId, string> = {
   [BILIBILI_PLATFORM_ID]: 'https://www.bilibili.com/',
 };
 
+export const DOUYIN_WORKER_LOGIN_ORIGINS = [
+  'https://www.douyin.com',
+  'https://creator.douyin.com',
+] as const;
+
+export const DOUYIN_WORKER_LOGIN_URL = 'https://creator.douyin.com/';
+
 export function isAllowedWorkerLoginUrl(platformId: WorkerPlatformId, rawUrl: string): boolean {
   let parsed: URL;
   try {
@@ -41,7 +48,7 @@ export function isAllowedWorkerLoginUrl(platformId: WorkerPlatformId, rawUrl: st
   }
   if (parsed.protocol !== 'https:' || !parsed.origin || parsed.username || parsed.password) return false;
   if (platformId === DOUYIN_PLATFORM_ID) {
-    return parsed.origin === 'https://www.douyin.com';
+    return (DOUYIN_WORKER_LOGIN_ORIGINS as readonly string[]).includes(parsed.origin);
   }
   return WEB_PLATFORM_ORIGIN_WHITELIST[platformId].includes(parsed.origin);
 }

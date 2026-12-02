@@ -236,6 +236,14 @@ export const accountsCommandSchema = z.union([
       commandId: z.uuid(),
       accountRef: accountRefSchema,
     }).strict(),
+    z.object({
+      command,
+      action: z.literal('setResourceTier'),
+      commandId: z.uuid(),
+      accountRef: accountRefSchema,
+      tier: z.enum(['RESIDENT', 'ROTATING']),
+      maxIdleMs: z.number().int().min(90_000).max(3_600_000).optional(),
+    }).strict(),
   ]),
   configureOfficialChannelCommandSchema,
 ]);

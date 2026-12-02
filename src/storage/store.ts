@@ -33,6 +33,25 @@ type ClientState = { paused: number; mode: Mode };
 
 export class EventStore {
   readonly db: Database.Database;
+  readonly ownsDb: boolean = true;
+
+  /** 创建复用同一 SQLite 连接句柄的多账号作用域只借用视图（仅限 Schema 4，close 为空操作）。 */
+  static scopedView(parent: EventStore, accountId: AccountId): EventStore {
+    requireSafe(parent.db.open && parent.schemaVersion() === 4, 'SCHEMA4_REQUIRED');
+    requireSafe(accountIdSchema.safeParse(accountId).success, 'INVALID_ACCOUNT_ID');
+    const view = Object.create(EventStore.prototype) as {
+      db: Database.Database;
+      now: () => string;
+      accountId: AccountId;
+      ownsDb: boolean;
+    };
+    view.db = parent.db;
+    view.now = parent.now;
+    view.accountId = accountId;
+    view.ownsDb = false;
+    return view as unknown as EventStore;
+  }
+
   constructor(file: string, initialize = false, private readonly now: () => string = () => new Date().toISOString(),
     readonly accountId: AccountId = DEFAULT_ACCOUNT_ID) {
     if (accountId !== DEFAULT_ACCOUNT_ID) requireSafe(existsSync(file), 'ACCOUNT_UNSUPPORTED_SCHEMA3');
@@ -91,7 +110,10 @@ export class EventStore {
       `);
     }).immediate();
   }
-  close(): void { this.db.close(); }
+  close(): void {
+    if (!this.ownsDb) return;
+    this.db.close();
+  }
   schemaVersion(): number { return this.db.pragma('user_version', { simple: true }) as number; }
   clientState(): ClientState {
     const row = this.schemaVersion() >= 4

@@ -11,7 +11,7 @@ import {
   type WorkerSendBinding,
   type WorkerTarget,
 } from '../contracts/browser-worker.js';
-import type { Channel, SendProof, TargetSnapshot } from '../contracts/events.js';
+import type { Channel, InboundEvent, SendProof, TargetSnapshot } from '../contracts/events.js';
 import { Blocked, requireSafe } from '../core/contracts.js';
 import {
   encodeWorkerPermitResult, encodeWorkerRequest, readWorkerOutput, workerTextDigest,
@@ -43,6 +43,7 @@ interface WorkerSession {
   cleanExit?: boolean;
   sendEpoch: number;
   activeSends: Map<string, WorkerSendBinding>;
+  activeCaptures: number;
   failure?: Error;
   exited: Promise<void>;
   termination?: Promise<void>;
@@ -129,7 +130,20 @@ export class BrowserWorkerHost {
   }
 
   status(): Promise<WorkerStatus> { return this.call({ action: 'status' }); }
-  async open(options?: { mode?: 'headless' | 'headed'; entryUrl?: string; resourcePolicy?: WorkerResourcePolicy }): Promise<WorkerStatus> {
+  open(options?: { mode?: 'headless' | 'headed'; entryUrl?: string; resourcePolicy?: WorkerResourcePolicy }): Promise<WorkerStatus>;
+  open(mode?: 'headless' | 'headed', entryUrl?: string, resourcePolicy?: WorkerResourcePolicy): Promise<WorkerStatus>;
+  async open(
+    modeOrOptions?: 'headless' | 'headed' | { mode?: 'headless' | 'headed'; entryUrl?: string; resourcePolicy?: WorkerResourcePolicy },
+    entryUrl?: string,
+    resourcePolicy?: WorkerResourcePolicy,
+  ): Promise<WorkerStatus> {
+    const options = typeof modeOrOptions === 'string'
+      ? {
+          mode: modeOrOptions,
+          ...(entryUrl !== undefined ? { entryUrl } : {}),
+          ...(resourcePolicy !== undefined ? { resourcePolicy } : {}),
+        }
+      : modeOrOptions;
     const worker = this.activeWorker();
     worker.mayOwnBrowser ||= this.mode === 'browser';
     const command: Extract<WorkerCommand, { action: 'open' }> = {
@@ -194,8 +208,9 @@ export class BrowserWorkerHost {
 
   async abortInFlight(): Promise<boolean> {
     const worker = this.worker;
-    if (!worker?.ready || worker.failure ||
-        !Array.from(worker.activeSends.values()).some(binding => binding.sendEpoch === worker.sendEpoch)) return false;
+    if (!worker?.ready || worker.failure) return false;
+    const hasActiveSend = Array.from(worker.activeSends.values()).some(binding => binding.sendEpoch === worker.sendEpoch);
+    if (!hasActiveSend && worker.activeCaptures === 0) return false;
     worker.sendEpoch++;
     try {
       await this.request(worker, { action: 'abortSend' });
@@ -204,6 +219,11 @@ export class BrowserWorkerHost {
       this.abort(worker, new Blocked('WORKER_DISCONNECTED'));
       return false;
     }
+  }
+
+  async assertNoUnsavedInput(): Promise<void> {
+    if (!this.worker?.ready || this.worker.closing || this.worker.failure) return;
+    await this.call({ action: 'assertNoUnsavedInput' });
   }
 
   async readback({ intentId, baseline, notBefore, text, target }: Omit<Extract<WorkerCommand, { action: 'readback' }>, 'action'>): Promise<WorkerReadback> {
@@ -218,8 +238,54 @@ export class BrowserWorkerHost {
     return result;
   }
 
-  verifyExisting({ target, text, notBefore }: Omit<Extract<WorkerCommand, { action: 'verifyExisting' }>, 'action'>): Promise<{ verified: boolean; proof: SendProof | null }> {
-    return this.call({ action: 'verifyExisting', target, text, notBefore });
+  verifyExisting(
+    input: Omit<Extract<WorkerCommand, { action: 'verifyExisting' }>, 'action'>,
+  ): Promise<{ verified: boolean; proof: SendProof | null }>;
+  verifyExisting(
+    target: WorkerTarget,
+    text: string,
+    notBefore: string,
+    kind?: 'initial' | 'followup',
+    contextDigest?: string,
+  ): Promise<{ verified: boolean; proof: SendProof | null }>;
+  async verifyExisting(
+    targetOrInput: WorkerTarget | Omit<Extract<WorkerCommand, { action: 'verifyExisting' }>, 'action'>,
+    text?: string,
+    notBefore?: string,
+    kind?: 'initial' | 'followup',
+    contextDigest?: string,
+  ): Promise<{ verified: boolean; proof: SendProof | null }> {
+    const input = 'target' in targetOrInput
+      ? targetOrInput
+      : {
+          target: targetOrInput,
+          text: text!,
+          notBefore: notBefore!,
+          ...(kind !== undefined ? { kind } : {}),
+          ...(contextDigest !== undefined ? { contextDigest } : {}),
+        };
+    return this.call({ action: 'verifyExisting', ...input });
+  }
+
+  capturePreview(event: InboundEvent, ownId: string): Promise<{ captured: boolean; changed: boolean }>;
+  capturePreview(
+    input: Omit<Extract<WorkerCommand, { action: 'capturePreview' }>, 'action'>,
+  ): Promise<{ captured: boolean; changed: boolean }>;
+  async capturePreview(
+    eventOrInput: InboundEvent | Omit<Extract<WorkerCommand, { action: 'capturePreview' }>, 'action'>,
+    ownId?: string,
+  ): Promise<{ captured: boolean; changed: boolean }> {
+    const input = 'event' in eventOrInput ? eventOrInput : { event: eventOrInput, ownId: ownId! };
+    const worker = this.activeWorker();
+    worker.activeCaptures += 1;
+    try {
+      return await this.request(worker, { action: 'capturePreview', event: input.event, ownId: input.ownId }) as {
+        captured: boolean;
+        changed: boolean;
+      };
+    } finally {
+      worker.activeCaptures = Math.max(0, worker.activeCaptures - 1);
+    }
   }
 
   private serialize<T>(action: () => Promise<T>): Promise<T> {
@@ -268,7 +334,7 @@ export class BrowserWorkerHost {
     // Writes have a callback, and Node also emits 'error' on the pipe when it closes mid-write.
     child.stdin.on('error', () => {});
     const worker: WorkerSession = { child, sessionId, ownerEpoch, ready: false, closing: false, pending: new Map(),
-      mayOwnBrowser: false, shutdownAcknowledged: false, sendEpoch: 0, activeSends: new Map(),
+      mayOwnBrowser: false, shutdownAcknowledged: false, sendEpoch: 0, activeSends: new Map(), activeCaptures: 0,
       exited: new Promise(resolveExit => child.once('close', () => {
         const code = diagnostics.trim();
         const failure = worker.failure ?? spawnError ?? new Blocked(

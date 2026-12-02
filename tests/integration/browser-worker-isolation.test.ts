@@ -417,14 +417,19 @@ test.each([true, false])('the Worker uses the live Core decision to allow a queu
   } finally { await fixture.close(); }
 });
 
-test('single-account keeps the local connector and explicit or multi-browser mode selects isolation', async () => {
+test('single-account keeps primary local connector by default and enables worker isolation on explicit INBORA_BROWSER_WORKER=1 or secondary Douyin accounts', async () => {
   const root = await profileFixture();
   const store = new EventStore(join(root, 'selection.sqlite'), true);
   try {
     vi.stubEnv('INBORA_BROWSER_WORKER', '');
+    expect(runtimeWorkerMode(store)).toBeUndefined();
     expect(createRuntimeConnector(root, store).constructor.name).toBe('DouyinPlatformConnector');
     vi.stubEnv('INBORA_BROWSER_WORKER', '1');
+    expect(runtimeWorkerMode(store)).toBe('browser');
     expect(createRuntimeConnector(root, store).constructor.name).toBe('IsolatedDouyinConnector');
+    vi.stubEnv('INBORA_BROWSER_WORKER', '0');
+    expect(runtimeWorkerMode(store)).toBeUndefined();
+    expect(createRuntimeConnector(root, store).constructor.name).toBe('DouyinPlatformConnector');
     vi.stubEnv('INBORA_BROWSER_WORKER', '');
     await migrateClient(store, join(root, 'pre-client.sqlite'));
     const service = new ClientService(store, createRuntimeConnector(root, store));
@@ -444,6 +449,7 @@ test('single-account keeps the local connector and explicit or multi-browser mod
 });
 
 test('the isolated Core sends an original and a human followup, then signals the Worker on emergency stop', async () => {
+  vi.stubEnv('INBORA_BROWSER_WORKER', '1');
   const root = await profileFixture();
   const store = new EventStore(join(root, 'followup.sqlite'), true);
   const connector = createRuntimeConnector(root, store, 'synthetic');
@@ -504,6 +510,7 @@ test('the isolated Core sends an original and a human followup, then signals the
       abort.mockRestore();
     }
   } finally {
+    vi.unstubAllEnvs();
     await activeService?.close();
     store.close();
     await rm(root, { recursive: true, force: true });
@@ -511,6 +518,7 @@ test('the isolated Core sends an original and a human followup, then signals the
 });
 
 test('the normal PlatformConnector and Core SendCoordinator submit through an isolated Worker', async () => {
+  vi.stubEnv('INBORA_BROWSER_WORKER', '1');
   const root = await profileFixture();
   const db = join(root, 'fixture.sqlite');
   const store = new EventStore(db, true);
@@ -518,7 +526,8 @@ test('the normal PlatformConnector and Core SendCoordinator submit through an is
   try {
     const eventId = pending(store);
     const event = store.event(eventId).payload;
-    expect(createRuntimeConnector(root, store).constructor.name).toBe('DouyinPlatformConnector');
+    expect(createRuntimeConnector(root, store).constructor.name).toBe('IsolatedDouyinConnector');
+    expect(runtimeWorkerMode(store, '0')).toBeUndefined();
     await connector.open();
     await expect(OwnerLock.acquire(join(root, 'profile'))).rejects.toThrow('OWNER_LOCKED_OR_PORT_UNAVAILABLE');
     await expect(connector.observe(store, 'dm')).resolves.toEqual({ newEventIds: [] });
@@ -536,6 +545,7 @@ test('the normal PlatformConnector and Core SendCoordinator submit through an is
       finally { reopened.close(); }
     } finally { await dispose(); }
   } finally {
+    vi.unstubAllEnvs();
     await connector.close();
     store.close();
     await rm(root, { recursive: true, force: true });

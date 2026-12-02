@@ -24,6 +24,7 @@ export class CollectionScheduler {
   private cancelGeneration=0;
   private transientFailures=0;
   private retryAt=0;
+  private manualStopping=false;
   constructor(readonly persistence: AutomationStore,
     private readonly collect: (source: CollectionSource, signal: AbortSignal,trigger:CollectionTrigger) => Promise<void>,
     private readonly updated: () => void = () => {},
@@ -54,6 +55,7 @@ export class CollectionScheduler {
       if (changed) this.updated();
     }
   }
+  get isHandlingManualStop(): boolean { return this.manualStopping; }
   cancel(): void { this.cancelGeneration++;this.abort?.abort(); }
   suspend(value:boolean):void {
     this.suspended=value;
@@ -150,7 +152,14 @@ export class CollectionScheduler {
         const nextFailures = objectDeferred ? old.failures : old.failures + 1;
         this.persistence.store.db.prepare("UPDATE collection_progress SET next_at=?,last_error=?,failures=?,elapsed_ms=? WHERE source=?")
           .run(now + delay, error, nextFailures, Math.max(0, now - started),source);
-        if (shouldStopGlobally(error)) this.persistence.stop(true,error,source==='works'?'COLLECTION_COMMENTS':'COLLECTION_DM');
+        if (shouldStopGlobally(error)) {
+          if (trigger === 'MANUAL') this.manualStopping = true;
+          try {
+            this.persistence.stop(true,error,source==='works'?'COLLECTION_COMMENTS':'COLLECTION_DM');
+          } finally {
+            this.manualStopping = false;
+          }
+        }
       } else {
         this.persistence.store.db.prepare("UPDATE collection_progress SET next_at=?,last_success=?,last_error=NULL,failures=0,elapsed_ms=? WHERE source=?")
           .run(now + interval, now, Math.max(0, now - started),source);

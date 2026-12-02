@@ -26,18 +26,25 @@ import {
 } from '@/components/ui/card';
 import {
   capabilityNames,
+  DOUYIN_PLATFORM_ID,
   getActiveWorkbenchAccount,
   isOfficialApiPlatform,
   isSecondaryWebBrowserAccount,
+  isWebBrowserPlatform,
   platformNames,
   reasons,
   request,
+  requestForAccount,
   requestV2,
+  setAccountResourceTier,
   WECOM_AIBOT_PLATFORM_ID,
+  type AccountResourceTier,
   type AccountSummary,
   type ActiveWorkbenchAccount,
+  type SchedulerRuntimeSnapshot,
   type Status,
 } from '@/api';
+import { cn } from '@/lib/utils';
 import { resolveWebChannelPresentation, type WebAccountStatusSnapshot } from '@/web-channel-status';
 
 export type { OfficialAccountStatusSnapshot, WebAccountStatusSnapshot };
@@ -52,6 +59,8 @@ export interface AccountsViewProps {
   onSelectWorkbenchAccount?: ((account: AccountSummary | null, options?: { stayOnPage?: boolean }) => void) | undefined;
   onNavigate?: ((page: DesktopPageId) => void) | undefined;
   accounts?: AccountSummary[] | undefined;
+  scheduler?: SchedulerRuntimeSnapshot | null | undefined;
+  onResourceTierChanged?: (() => void | Promise<void>) | undefined;
   onAccountsChanged?: ((accounts: AccountSummary[]) => void) | undefined;
   onOpenAddAccount?: (() => void) | undefined;
   onOpenAccountDetail?: ((account: AccountSummary) => void) | undefined;
@@ -69,6 +78,8 @@ export function AccountsView({
   onSelectWorkbenchAccount,
   onNavigate,
   accounts,
+  scheduler,
+  onResourceTierChanged,
   onAccountsChanged,
   onOpenAddAccount,
   onOpenAccountDetail,
@@ -79,6 +90,10 @@ export function AccountsView({
   const [directoryAccounts, setDirectoryAccounts] = useState<AccountSummary[]>(accounts ?? []);
   const [platformFilter, setPlatformFilter] = useState('ALL');
   const [searchQuery, setSearchQuery] = useState('');
+  const [tierOverrides, setTierOverrides] = useState<
+    Record<string, { tier: AccountResourceTier; basedOnSampledAt: number | null }>
+  >({});
+  const [tierNotice, setTierNotice] = useState('');
 
   useEffect(() => {
     if (accounts) {
@@ -211,6 +226,146 @@ export function AccountsView({
     webStatus: effectiveWebStatus,
     statusReadError: webStatusError,
   });
+
+  const activeAccountSummary = directoryAccounts.find(
+    item => item.accountRef === targetAccountRef || item.id === targetAccountRef,
+  );
+  const resolvedPlatform = activeAccount?.platform ?? activeAccountSummary?.platform ?? DOUYIN_PLATFORM_ID;
+  const isBrowserWebPlatform =
+    resolvedPlatform === DOUYIN_PLATFORM_ID || isWebBrowserPlatform(resolvedPlatform);
+  const showResourceTierCard = !isZeroAccounts && !isOfficialChannel && isBrowserWebPlatform;
+  const targetPulse = (scheduler?.accounts ?? []).find(
+    item => item.accountId === targetAccountRef || item.accountId === activeAccountSummary?.id,
+  );
+  const activeWebCount = directoryAccounts.filter(
+    item =>
+      item.status === 'ACTIVE' &&
+      (item.platform === DOUYIN_PLATFORM_ID || isWebBrowserPlatform(item.platform)),
+  ).length;
+  const schedulerSampledAt = scheduler?.sampledAt ?? null;
+  const pendingTierOverride = tierOverrides[targetAccountRef];
+  const activeTierOverride =
+    pendingTierOverride && pendingTierOverride.basedOnSampledAt === schedulerSampledAt
+      ? pendingTierOverride.tier
+      : undefined;
+  const currentTier: AccountResourceTier =
+    activeTierOverride ??
+    targetPulse?.configuredTier ??
+    targetPulse?.effectiveTier ??
+    'RESIDENT';
+  const tierDisabled = Boolean(busy) || activeAccountSummary?.status === 'DISCONNECTED';
+
+  useEffect(() => {
+    setTierNotice('');
+  }, [targetAccountRef]);
+
+  function handleTierSwitch(nextTier: AccountResourceTier) {
+    if (tierDisabled || nextTier === currentTier) return;
+    const expectedRef = targetAccountRef;
+    const expectedRuntime = status.runtime;
+    const baselineSampledAt = schedulerSampledAt;
+    setTierNotice('');
+    void act(nextTier === 'RESIDENT' ? '切换为常驻值守' : '切换为轮转节能', async () => {
+      const result = (await setAccountResourceTier(expectedRef, nextTier)) as { effectiveTier?: AccountResourceTier } | null | undefined;
+      if (!mountedRef.current || latestRuntimeRef.current !== expectedRuntime) return;
+      setTierOverrides(prev => ({
+        ...prev,
+        [expectedRef]: { tier: nextTier, basedOnSampledAt: baselineSampledAt },
+      }));
+      setTierNotice(
+        nextTier === 'RESIDENT'
+          ? '已切换为「常驻值守」，该账号将保持在线随时响应。'
+          : result?.effectiveTier === 'RESIDENT'
+            ? '已保存「轮转节能」偏好；当前活跃网页号不超过 3 个，仍保持常驻值守。'
+            : '已切换为「轮转节能」，闲时将自动休眠释放浏览器内存。',
+      );
+      const nextStatus = await requestForAccount<Status>(expectedRef, {
+        command: 'getStatus',
+      }).catch(() => null);
+      if (
+        nextStatus &&
+        typeof nextStatus === 'object' &&
+        'browser' in nextStatus &&
+        'runtime' in nextStatus
+      ) {
+        updateIfCurrentAccount(nextStatus, expectedRef, expectedRuntime);
+      }
+      await onResourceTierChanged?.();
+    });
+  }
+
+  function renderResourceTierCard() {
+    if (!showResourceTierCard) return null;
+    const effectiveTier = targetPulse?.effectiveTier ?? currentTier;
+    return (
+      <CardFrame>
+        <CardFrameHeader>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <CardFrameTitle>值守模式</CardFrameTitle>
+            <Badge variant={currentTier === 'RESIDENT' ? 'success' : 'secondary'} size="sm">
+              {currentTier === 'RESIDENT' ? '常驻值守' : '轮转节能'}
+            </Badge>
+          </div>
+          <CardFrameDescription>
+            3 个及以下网页号默认全常驻，超过 3 个时可按需切换节能轮转
+          </CardFrameDescription>
+        </CardFrameHeader>
+        <Card className="space-y-3 p-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="text-xs text-muted-foreground">
+              当前生效：
+              <span className="font-medium text-foreground">
+                {effectiveTier === 'ROTATING' ? '轮转节能' : '常驻值守'}
+              </span>
+              {activeWebCount > 3 && '（活跃网页号超过 3 个，可对低频号开启节能轮转）'}
+            </div>
+            <div
+              role="group"
+              aria-label="值守模式"
+              className="inline-flex items-center gap-1 rounded-lg bg-muted p-0.5"
+            >
+              <button
+                type="button"
+                aria-pressed={currentTier === 'RESIDENT'}
+                disabled={tierDisabled}
+                onClick={() => handleTierSwitch('RESIDENT')}
+                className={cn(
+                  'inline-flex h-7 cursor-pointer items-center rounded-md px-3 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-60',
+                  currentTier === 'RESIDENT'
+                    ? 'bg-background text-foreground shadow-xs/5'
+                    : 'text-muted-foreground hover:text-foreground',
+                )}
+              >
+                常驻值守
+              </button>
+              <button
+                type="button"
+                aria-pressed={currentTier === 'ROTATING'}
+                disabled={tierDisabled}
+                onClick={() => handleTierSwitch('ROTATING')}
+                className={cn(
+                  'inline-flex h-7 cursor-pointer items-center rounded-md px-3 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-60',
+                  currentTier === 'ROTATING'
+                    ? 'bg-background text-foreground shadow-xs/5'
+                    : 'text-muted-foreground hover:text-foreground',
+                )}
+              >
+                轮转节能
+              </button>
+            </div>
+          </div>
+          {tierNotice && (
+            <p
+              className="rounded-lg border border-success/30 bg-success/8 px-3 py-1.5 text-xs font-medium text-success-foreground"
+              role="status"
+            >
+              {tierNotice}
+            </p>
+          )}
+        </Card>
+      </CardFrame>
+    );
+  }
 
   return (
     <div className="mx-auto max-w-[1200px] space-y-5 px-6 py-5">
@@ -497,6 +652,7 @@ export function AccountsView({
                 },
                 onNavigate,
               })}
+              {renderResourceTierCard()}
             </>
           ) : isZeroAccounts ? (
             renderAccountsZeroStateCard({ busy: !!busy, onNavigate })
@@ -626,6 +782,7 @@ export function AccountsView({
                   </div>
                 </Card>
               </CardFrame>
+              {renderResourceTierCard()}
             </>
           )}
 

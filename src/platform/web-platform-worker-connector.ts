@@ -312,6 +312,11 @@ export class WebPlatformWorkerConnector implements PlatformConnector {
     requireSafe(!this.closing, 'BROWSER_CLOSED');
     check?.();
     signal?.throwIfAborted();
+    if (this.resourceIdentity().open) {
+      await this.host.assertNoUnsavedInput();
+      check?.();
+      signal?.throwIfAborted();
+    }
     if (this.resourceIdentity().open || this.opening) await this.close();
     check?.();
     signal?.throwIfAborted();
@@ -328,6 +333,9 @@ export class WebPlatformWorkerConnector implements PlatformConnector {
 
   async finishLoginRecovery(): Promise<boolean> {
     if (!this.recoveringLogin) return false;
+    if (this.resourceIdentity().open && this.activeBrowserMode !== 'headless') {
+      await this.host.assertNoUnsavedInput();
+    }
     this.finishingRecovery = true;
     this.recoveringLogin = false;
     try {

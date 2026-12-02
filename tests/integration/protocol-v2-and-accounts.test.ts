@@ -204,6 +204,7 @@ test('runs registered Mock account business commands through authenticated V2 sc
 });
 
 test('isolated security recovery binds explicit verification to the persisted hold and global stop', async () => {
+  vi.stubEnv('INBORA_BROWSER_WORKER', '1');
   const f = await modelFixture();
   const channel = 'DIRECT_MESSAGE';
   const newHold = (store: EventStore, incidentId = randomUUID()) =>
@@ -310,7 +311,7 @@ test('isolated security recovery binds explicit verification to the persisted ho
     }
   } finally {
     try { await (service?.close() ?? connector.close()); }
-    finally { if (store.db.open) store.close(); await f.close(); }
+    finally { vi.unstubAllEnvs(); if (store.db.open) store.close(); await f.close(); }
   }
 }, 25_000);
 

@@ -23,6 +23,7 @@ export class DouyinPlatformConnector implements PlatformConnector {
   get accountId() { return this.browser.accountId; }
   get ownerEpoch() { return this.browser.ownerEpoch; }
   get loginRecovery() { return this.browser.loginRecovery; }
+  get isStoppingCollection() { return this.browser.isStoppingCollection; }
   get actor() { return this.browser.actor; }
   status() { return this.browser.status(); }
   transportStatus(): BrowserTransportStatus {

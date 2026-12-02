@@ -5,6 +5,7 @@ import { DEFAULT_ACCOUNT_ID } from "../../src/contracts/account.js";
 import { AppSidebar, type DesktopPageId } from "./components/AppSidebar";
 import { AuthScreen } from "./components/AuthScreen";
 import { ConnectScreen } from "./components/ConnectScreen";
+import { useFleetDiagnostics } from "./components/FleetSchedulerCard";
 import { TopBar } from "./components/TopBar";
 import { WorkspaceBanners } from "./components/WorkspaceBanners";
 import { WorkspaceSheets } from "./components/WorkspaceSheets";
@@ -36,6 +37,7 @@ import { useWorkbenchRefresh, type AuditRow } from "./useWorkbenchRefresh";
 import {
   explain,
   request,
+  requestForAccount,
   runtimeSession,
   type AccountSummary,
   type BusinessPrompts,
@@ -202,6 +204,7 @@ export function App() {
 
   const { accounts, accountsLoading, accountsReady, refreshAccounts, setAccounts } =
     useAccountsDirectory(connected, status);
+  const { diagnostics, refreshDiagnostics } = useFleetDiagnostics(connected, page, status?.automation?.inboxRevision, accounts.length);
 
   useAccountAutoFocus({
     connected,
@@ -307,10 +310,27 @@ export function App() {
         setStatus(nextStatus);
         await workspace.refreshThread();
       }
+      void refreshDiagnostics();
     } finally {
       autoReplyUpdating.current = false;
       setPendingAutoReply(null);
     }
+  }
+
+  async function toggleAccountAuto(accountRef: string, enabled: boolean) {
+    if (accountRef === (activeAccountRef.current?.accountRef ?? DEFAULT_ACCOUNT_ID)) {
+      await toggleAuto(enabled);
+      await refreshAccounts();
+      return;
+    }
+    await requestForAccount<Status>(accountRef, { command: "setAutomaticReply", enabled });
+    await refreshAccounts();
+    void refreshDiagnostics();
+  }
+
+  async function refreshAccountsAndDiagnostics() {
+    await refreshAccounts();
+    void refreshDiagnostics();
   }
 
   async function navigatePage(next: DesktopPageId) {
@@ -658,6 +678,7 @@ export function App() {
               page={page}
               sessionKey={sessionKey}
               status={status}
+              diagnostics={diagnostics}
               runtime={runtime}
               inboxSummary={inboxSummary}
               busy={busy}
@@ -689,6 +710,8 @@ export function App() {
                 setPage("inbox");
               }}
               onToggleAuto={toggleAuto}
+              onToggleAccountAuto={toggleAccountAuto}
+              onResourceTierChanged={refreshAccountsAndDiagnostics}
               onSelectWorkbenchAccount={(account, options) => {
                 void selectWorkbenchAccount(account, options);
               }}
