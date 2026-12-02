@@ -98,6 +98,7 @@ export class ClientService {
   private readonly dialogs: AccountDialogLeaseTracker;
   private verification: VerificationScheduler | null = null;
   private autoTask: Promise<void> | null = null;
+  private directAutoRunning = 0;
   private primaryAutoReplyDueAt: number | null = null;
   private primaryAutoReplyIdleUntil = 0;
   private lastPrimaryLeaseRenewAt = 0;
@@ -212,20 +213,29 @@ export class ClientService {
       track: (task) => this.track(task),
       errorCode: clientError,
     });
+    let lastSchedulerSampledAt = now();
+    const touchSchedulerSample = () => {
+      lastSchedulerSampledAt = this.now();
+    };
     this.unsubscribes.push(
       this.bus.on("emergency_changed", ev => {
+        touchSchedulerSample();
         if (ev.stopped) this.fanOutEmergencyStop();
         else this.workScheduler.setEmergencyStopped(false);
       }),
       onEmergencyStop(this.store, () => {
+        touchSchedulerSample();
         this.bus.emit({ type: "emergency_changed", stopped: true, accountId: this.accountId, at: this.now() });
       }),
+      this.bus.on("inbound_persisted", touchSchedulerSample),
+      this.bus.on("account_config_changed", touchSchedulerSample),
       this.bus.on("scheduler_updated", ev => {
+        touchSchedulerSample();
         if (!this.closing) this.events.emit("update", { event: "scheduler_updated", ...(ev.accountId ? { accountRef: ev.accountId } : {}) });
       }),
     );
     registerSchedulerDiagnostics(this.store.db, () => ({
-      sampledAt: this.now(), ...this.workScheduler.snapshot(), modelGate: this.modelGate.snapshot(),
+      sampledAt: lastSchedulerSampledAt, ...this.workScheduler.snapshot(), modelGate: this.modelGate.snapshot(),
     }));
   }
   private fanOutEmergencyStop(code = "EMERGENCY_STOPPED"): void {
@@ -235,9 +245,12 @@ export class ClientService {
       this.collector?.cancel();
       this.verification?.cancel();
       this.onlineKeeper.abort();
-      this.syncRunner.stop();
+      const fromCollectionFailure =
+        this.collector?.isHandlingManualStop
+        || ("isStoppingCollection" in this.browser && Boolean(this.browser.isStoppingCollection));
+      if (!fromCollectionFailure) this.syncRunner.stop();
       this.stopAutomaticReply(code);
-      this.abortModel();
+      this.abortModel("EMERGENCY_STOPPED");
       this.modelGate.abortAll(code);
       this.workScheduler.setEmergencyStopped(true);
       this.accounts.abortWorkerSends();
@@ -297,6 +310,10 @@ export class ClientService {
     return this.lastPrimaryAutoAttemptAt > 0 ? this.lastPrimaryAutoAttemptAt + 1_000 : 0;
   }
   private registerPrimaryWork(): void {
+    const startedNow = this.now();
+    this.lastPrimaryLeaseRenewAt = startedNow;
+    this.lastPrimaryKeepaliveAt = startedNow;
+    this.lastPrimaryAutoAttemptAt = startedNow;
     this.workScheduler.register({
       accountId: this.accountId, platformId: this.browser.platformId,
       transport: this.browser.transportStatus?.().transport ?? "browser",
@@ -332,7 +349,7 @@ export class ClientService {
           run: async () => { this.lastPrimaryKeepaliveAt = this.now(); this.onlineKeeper.keepOnline(); this.maintainEvidence(); },
         },
         autoReply: {
-          canRun: () => !this.closing && !this.autoTask && !this.browser.loginRecovery && !isEmergencyStopped(this.store)
+          canRun: () => !this.closing && !this.autoTask && !this.directAutoRunning && !this.browser.loginRecovery && !isEmergencyStopped(this.store)
             && Boolean(this.automation) && this.authority.mode() === "LIMITED_AUTO" && !this.authority.paused() && !this.modelPending.size,
           nextDueAt: () => this.primaryAutoReplyNextDueAt(),
           run: async () => {
@@ -360,8 +377,8 @@ export class ClientService {
       },
     });
   }
-  private abortModel(): void {
-    this.modelAbort.abort(new Blocked("MODEL_CANCELLED"));
+  private abortModel(code = "MODEL_CANCELLED"): void {
+    this.modelAbort.abort(new Blocked(code));
     this.modelAbort = new AbortController();
   }
   private disableModels(reason: string): void {
@@ -558,9 +575,9 @@ export class ClientService {
         if (!this.closing && !isEmergencyStopped(this.store) && (force || this.automaticAbort.signal.aborted)) {
           this.automaticAbort = new AbortController();
         }
-        if (this.authority.mode() === "LIMITED_AUTO" && !isEmergencyStopped(this.store)) {
-          this.workScheduler.wake(this.accountId, "autoReply", this.now());
-        }
+        this.primaryAutoReplyDueAt = null;
+        this.primaryAutoReplyIdleUntil = 0;
+        this.lastPrimaryAutoAttemptAt = this.now();
       },
       cancelCollector: () => {
         this.collector?.cancel();
@@ -582,10 +599,6 @@ export class ClientService {
     if (accountRef !== this.accountId) return this.accounts.dispatchMock(accountRef, token, c);
     if (c.command === "getAnalytics" || c.command === "getAvatarPreview") this.authority.checkReadOnlyOperator(token); else if (c.command !== "accounts") this.authority.operator(token);
     this.accounts.assertPrimaryDispatchAllowed(c.command);
-    if (c.command === "emergencyStop") {
-      this.authority.operator(token, "CONTROL");
-      this.fanOutEmergencyStop("MANUAL_EMERGENCY_STOP");
-    }
     if (c.command === "modelProviders") {
       const task = handleModelProviderCommand(this.authority, token, this.models, this.modelUnavailable, () => this.closing, c);
       this.track(task);
@@ -624,8 +637,8 @@ export class ClientService {
       case "pause":
       case "resume":
       case "emergencyStop":
-      case "browser":
-        return handleLifecycleControlCommand(token, c as LifecycleControlCommand, {
+      case "browser": {
+        const res = await handleLifecycleControlCommand(token, c as LifecycleControlCommand, {
           store: this.store,
           authority: this.authority,
           browser: this.browser,
@@ -655,6 +668,9 @@ export class ClientService {
           emit: (event) => this.emit(event),
           status: (t) => this.status(t),
         });
+        if (c.command === "emergencyStop") this.fanOutEmergencyStop("MANUAL_EMERGENCY_STOP");
+        return res;
+      }
       case "openHumanDialog": {
         this.authority.operator(token, "EDIT");
         this.authority.select(token, c.eventId, c.selectionId);
@@ -856,7 +872,12 @@ export class ClientService {
     this.pipelineConfig = config;
   }
   async runAutomaticReply(overridePipelineConfig?: ReplyPipelineConfig): Promise<void> {
-    await this.runAutomaticReplyTurn(overridePipelineConfig);
+    this.directAutoRunning += 1;
+    try {
+      await this.runAutomaticReplyTurn(overridePipelineConfig);
+    } finally {
+      this.directAutoRunning -= 1;
+    }
   }
   private async runAutomaticReplyTurn(overridePipelineConfig?: ReplyPipelineConfig): Promise<AutomaticReplyResult> {
     const pipelineConfig = overridePipelineConfig ?? this.pipelineConfig;

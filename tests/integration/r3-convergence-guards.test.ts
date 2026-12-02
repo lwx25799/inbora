@@ -3,11 +3,15 @@ import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, expect, test, vi } from 'vitest';
 import { DeepSeekProvider } from '../../src/ai/deepseek.js';
-import { BrowserSlotScheduler } from '../../src/app/browser-slot-scheduler.js';
+import { BrowserSafety } from '../../src/app/browser-safety.js';
+import { BrowserService } from '../../src/app/browser-service.js';
+import { BrowserSlotScheduler, MIN_ROTATING_INTERVAL_MS } from '../../src/app/browser-slot-scheduler.js';
+import { ClientService } from '../../src/app/service.js';
 import { hasPendingAutoReplyWork } from '../../src/app/account-work-scheduler.js';
 import { WorkbenchAuthority } from '../../src/app/authority.js';
 import { defaultSettings } from '../../src/app/contracts.js';
 import { WebAccountRuntime } from '../../src/app/web-account-runtime.js';
+import type { PlatformConnector } from '../../src/platform/platform-connector.js';
 import { MOCK_PLATFORM_ID, XIAOHONGSHU_PLATFORM_ID } from '../../src/contracts/account.js';
 import { Blocked } from '../../src/core/contracts.js';
 import { ReplyKnowledgeStore } from '../../src/knowledge/store.js';
@@ -241,4 +245,101 @@ test('R3 #2/#3/#4/#5: rotating web runtime prevents duplicate sync slot leak, ga
   vi.spyOn(host, 'assertNoUnsavedInput').mockRejectedValueOnce(new Blocked('BROWSER_HAS_HUMAN_INPUT'));
   await expect(runtimeAny.connector.finishLoginRecovery()).rejects.toThrow('BROWSER_HAS_HUMAN_INPUT');
   expect(runtimeAny.connector.loginRecovery).toBe(true);
+});
+
+test('R4: slot emergency cancellation avoids lease leak, stopped queue wakes on close/tick, and syncInbox records FAILED/SKIPPED via BrowserSafety', async () => {
+  // R4 #1: cancelling a queued waiter during await tryHibernateEntry does not leak activeLeases
+  let clock = 1_000_000;
+  let closeStarted!: () => void;
+  let releaseClose!: () => void;
+  const closeEntered = new Promise<void>(r => { closeStarted = r; });
+  const closeGate = new Promise<void>(r => { releaseClose = r; });
+  const sched = new BrowserSlotScheduler({ now: () => clock, maxRotatingSlots: 1, acquireTimeoutMs: 500 });
+  cleanups.push(() => sched.close());
+
+  let openA = true;
+  const connA = {
+    loginRecovery: false, manualRecoveryActive: false,
+    resourceIdentity: () => ({ open: openA, epoch: 1, mode: 'headless' as const, pageCount: openA ? 1 : 0 }),
+    open: vi.fn(async () => { openA = true; }),
+    close: vi.fn(async () => { closeStarted(); await closeGate; openA = false; }),
+  } as unknown as PlatformConnector;
+  let openB = false;
+  const connB = {
+    loginRecovery: false, manualRecoveryActive: false,
+    resourceIdentity: () => ({ open: openB, epoch: 1, mode: 'headless' as const, pageCount: openB ? 1 : 0 }),
+    open: vi.fn(async () => { openB = true; }),
+    close: vi.fn(async () => { openB = false; }),
+  } as unknown as PlatformConnector;
+
+  sched.register({
+    accountId: 'rot_a', platformId: XIAOHONGSHU_PLATFORM_ID, connector: connA, tier: 'ROTATING', maxIdleMs: 90_000,
+    isIdle: () => true, hasUnsavedHumanDraft: async () => false, pollIntervalMs: () => MIN_ROTATING_INTERVAL_MS,
+    nextDueAt: () => clock + 600_000, hasInFlightIntent: () => false, runScheduledTurn: async () => {}, onWakeFailed: () => {},
+  });
+  sched.register({
+    accountId: 'rot_b', platformId: XIAOHONGSHU_PLATFORM_ID, connector: connB, tier: 'ROTATING', maxIdleMs: 90_000,
+    isIdle: () => true, hasUnsavedHumanDraft: async () => false, pollIntervalMs: () => MIN_ROTATING_INTERVAL_MS,
+    nextDueAt: () => clock + 600_000, hasInFlightIntent: () => false, runScheduledTurn: async () => {}, onWakeFailed: () => {},
+  });
+
+  clock += 120_000;
+  const bgWaiter = sched.acquireSlot('rot_b', 'background');
+  await closeEntered;
+  sched.setEmergencyStopped(true);
+  await expect(bgWaiter).rejects.toThrow('EMERGENCY_STOPPED');
+  releaseClose();
+  await Promise.resolve();
+  expect(sched.isBusy('rot_b')).toBe(false);
+
+  // R4 #2: stopped interactive acquireSlot wakes immediately when open slot A closes and wakeAcquireQueue / tick runs
+  sched.setEmergencyStopped(false);
+  openA = true;
+  openB = false;
+  sched.setEmergencyStopped(true);
+  const emergencyOpen = sched.acquireSlot('rot_b', 'interactive', undefined, true);
+  openA = false;
+  sched.wakeAcquireQueue();
+  const relB = await emergencyOpen;
+  relB();
+  expect(sched.summary().activeRotatingSlots).toBe(0);
+
+  // R4 #3: BrowserSafety.failure(..., true) during manual syncInbox marks FAILED/SKIPPED instead of CANCELLED
+  const syncDir = privateTemp('r4-sync-safety-');
+  const store = new EventStore(join(syncDir, 'poc.sqlite'), true);
+  let svc: ClientService | undefined;
+  cleanups.push(async () => {
+    await svc?.close();
+    store.close();
+    await rm(syncDir, { recursive: true, force: true });
+  });
+  await migrateClient(store, join(syncDir, 'backup.sqlite'));
+  store.bindAccount('own-1');
+  class SyncSafetyBrowser extends BrowserService {
+    private safetyRef?: BrowserSafety | undefined;
+    override bindStore(s: EventStore): void {
+      super.bindStore(s);
+      this.safetyRef = (this as unknown as { safety?: BrowserSafety }).safety;
+    }
+    override async collect(): Promise<void> {
+      await this.safetyRef!.failure('COMMENT_NOTIFICATION', {} as never, new Blocked('OBSERVATION_ACCOUNT_CHANGED'), true);
+    }
+    override async close(): Promise<void> {}
+  }
+  const browser = new SyncSafetyBrowser(syncDir);
+  svc = new ClientService(store, browser);
+  await svc.loadSettings();
+  const tok = svc.authority.issueSession();
+  new AutomationStore(store).configureCollection({
+    ownId: 'own-1', comments: true, inbox: true, commentIntervalMs: 60_000, dmIntervalMs: 60_000,
+  });
+  await svc.dispatch(tok, { command: 'syncInbox' });
+  await svc.drain();
+  const st = await svc.dispatch(tok, { command: 'getStatus' }) as {
+    sync: { results: Array<{ source: string; state: string; error: string | null }> };
+  };
+  expect(st.sync.results).toMatchObject([
+    { source: 'works', state: 'FAILED', error: 'OBSERVATION_ACCOUNT_CHANGED' },
+    { source: 'dm', state: 'SKIPPED' },
+  ]);
 });

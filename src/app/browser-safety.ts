@@ -63,8 +63,10 @@ export class BrowserSafety {
   private epoch=0;
   private mode:'headed'|'headless'='headless';
   private retryAt=new Map<Channel,number>();
+  private stoppingCollectionDepth=0;
   instanceId:string|null=null;
   readonly incidents:SecurityIncidents;
+  get isStoppingCollection():boolean{return this.stoppingCollectionDepth>0;}
   constructor(readonly root:string,readonly store:EventStore,
     private readonly captureFault?:(owner:BrowserProfileOwner,channel:Channel)=>Promise<void>){this.incidents=new SecurityIncidents(root,store);}
   release(owner:BrowserProfileOwner):void{
@@ -87,12 +89,14 @@ export class BrowserSafety {
     }
   }
   check(channel:Channel):void {assertSecurityChannelClear(this.store,channel);}
-  async failure(channel:Channel,page:Page,error:unknown):Promise<never>{
+  async failure(channel:Channel,page:Page,error:unknown,fromCollection=false):Promise<never>{
     if(!this.store.db.open)throw error;
     const code=error instanceof Blocked?error.code:'';
     const strong=strongFailure(error);
     if(strong){
-      recordEmergencyStop(this.store,true,Date.now(),strong.code,'UNKNOWN');
+      if(fromCollection)this.stoppingCollectionDepth+=1;
+      try{recordEmergencyStop(this.store,true,Date.now(),strong.code,'UNKNOWN');}
+      finally{if(fromCollection)this.stoppingCollectionDepth-=1;}
       if(['CHALLENGE_REQUIRED','SECURITY_VERIFICATION_CONFIRMED'].includes(strong.code)){
         const mapping=await loadObservationMapping(this.root).catch(()=>null);
         const signal=await page.evaluate(inspectSecuritySignal,{selectors:[mapping?.securityBlockers??observedSecurityBlockers]}).catch(()=>null);

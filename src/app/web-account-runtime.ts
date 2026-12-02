@@ -357,6 +357,14 @@ export class WebAccountRuntime {
     }
   }
 
+  resetGlobalStopAbortIfResumed(): void {
+    if (this.closing || isEmergencyStopped(this.store)) return;
+    const reason = this.stopAbort.signal.reason;
+    if (this.stopAbort.signal.aborted && (!(reason instanceof Blocked) || reason.code === 'EMERGENCY_STOPPED')) {
+      this.stopAbort = new AbortController();
+    }
+  }
+
   onGlobalEmergencyResumed(): void {
     if (this.closing || isEmergencyStopped(this.store)) return;
     if (this.stopAbort.signal.aborted) this.stopAbort = new AbortController();
@@ -494,10 +502,19 @@ export class WebAccountRuntime {
     return this.lastAutoAttemptAt > 0 ? this.lastAutoAttemptAt + 1_000 : 0;
   }
 
-  private async withInteractiveSlot<T>(signal: AbortSignal | undefined, work: () => Promise<T>): Promise<T> {
+  private async withInteractiveSlot<T>(
+    signal: AbortSignal | undefined,
+    work: () => Promise<T>,
+    allowDuringEmergency = false,
+  ): Promise<T> {
     const slot = this.options.slotScheduler?.getSlot(this.store.accountId);
     if (!this.options.slotScheduler || !slot) return work();
-    const release = await this.options.slotScheduler.acquireSlot(this.store.accountId, 'interactive', signal);
+    const release = await this.options.slotScheduler.acquireSlot(
+      this.store.accountId,
+      'interactive',
+      signal,
+      ...(allowDuringEmergency ? [true] : []),
+    );
     try { return await work(); }
     finally { release(); }
   }
@@ -806,14 +823,14 @@ export class WebAccountRuntime {
           resetRetry: () => {},
         });
         let result: Awaited<ReturnType<typeof handleBrowserCommand>>;
+        const needsSlot = !('action' in c) && c.open;
         try {
-          const needsSlot = !('action' in c) && c.open;
-          const slotSignal = connector.loginRecovery ? undefined : this.stopAbort.signal;
           result = needsSlot
-            ? await this.withInteractiveSlot(slotSignal, runBrowser)
+            ? await this.withInteractiveSlot(undefined, runBrowser, true)
             : await runBrowser();
         } finally {
           if (!connector.loginRecovery) this.resumeLoginAbortIfSafe();
+          if (!needsSlot) this.options.slotScheduler?.wakeAcquireQueue();
         }
         if (result.status && connector.resourceIdentity().open && !connector.loginRecovery) {
           if (this.douyinBrowser && 'open' in c && c.open && wasOpen && !wasRecovering) {

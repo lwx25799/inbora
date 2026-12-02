@@ -137,7 +137,7 @@ export class AccountWorkScheduler {
           this.setEmergencyStopped(event.stopped);
         }),
         bus.on('account_config_changed', event => {
-          if (this.entries.has(event.accountId) && !this.closed && !this.isPaused()) {
+          if (this.timer && this.entries.has(event.accountId) && !this.closed && !this.isPaused()) {
             this.scheduleImmediateTick();
           }
         }),
@@ -277,7 +277,7 @@ export class AccountWorkScheduler {
     const prev = entry.wakes.get(kind);
     const target = prev === undefined ? dueAtMs : Math.min(prev, dueAtMs);
     entry.wakes.set(kind, target);
-    if (target <= this.now() && !this.isPaused() && entry.activeKind === null) {
+    if (this.timer && target <= this.now() && !this.isPaused() && entry.activeKind === null) {
       this.scheduleImmediateTick();
       return;
     }
@@ -406,7 +406,7 @@ export class AccountWorkScheduler {
         entry.activeTask = null;
       }
       this.emitSchedulerUpdated(entry.work.accountId, `work_${kind}_finished`);
-      if (!this.closed && !this.isPaused() && this.entries.get(entry.work.accountId) === entry) {
+      if (this.timer && !this.closed && !this.isPaused() && this.entries.get(entry.work.accountId) === entry) {
         const now = this.now();
         const immediateDues = [...entry.wakes.values()].filter(due => due <= now);
         if (immediateDues.length > 0) {
@@ -439,6 +439,19 @@ export class AccountWorkScheduler {
     await Promise.allSettled(tasks);
   }
 
+  private hasDueWake(): boolean {
+    const now = this.now();
+    for (const entry of this.entries.values()) {
+      if (entry.activeKind !== null) continue;
+      for (const [kind, due] of entry.wakes) {
+        const handler = entry.work.works[kind];
+        if (!handler || due > now) continue;
+        if (!handler.canRun || handler.canRun()) return true;
+      }
+    }
+    return false;
+  }
+
   async drain(): Promise<void> {
     while (true) {
       const active = [...this.entries.values()]
@@ -454,6 +467,10 @@ export class AccountWorkScheduler {
       }
       if (this.followUpTimer && !this.closed && !this.isPaused()) {
         await new Promise<void>(resolve => setTimeout(resolve, 0));
+        continue;
+      }
+      if (!this.timer && !this.closed && !this.isPaused() && this.hasDueWake()) {
+        await this.tick(true);
         continue;
       }
       return;

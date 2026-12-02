@@ -38,6 +38,7 @@ export class BrowserService {
   private runtimeInstance:string|null=null;
   onManualRecoveryClosed:()=>void=()=>{};
   get manualRecoveryActive(){return this.manualRecovery?.active??false;}
+  get isStoppingCollection():boolean{return Boolean(this.safety?.isStoppingCollection);}
   manualRecoveryStatus(){return this.manualRecovery?.status()??null;}
   async securityRecovery(command:ManualRecoveryCommand,token:string,check:()=>void):Promise<ManualRecoveryResult>{
     requireSafe(this.manualRecovery,'MANUAL_RECOVERY_INCIDENT_REQUIRED');
@@ -680,7 +681,7 @@ export class BrowserService {
         ? {newEventIds,loaded,unsupported,sendsEnabled:false as const} : {newEventIds};
     }).catch(async error => {
       requireSafe(this.owner === owner, "BROWSER_CLOSED");
-      if(safety)return safety.failure(channel,source==='dm'?owner.dm:owner.notification,error);
+      if(safety)return safety.failure(channel,source==='dm'?owner.dm:owner.notification,error,true);
       throw error;
     });
   }
@@ -703,7 +704,7 @@ export class BrowserService {
     if(source==='dm'&&this.previewHint){const hint=this.previewHint;this.previewHint=undefined;this.collector.prioritize(hint.ownId,hint.conversationId,hint.eventId,'SELECTION');}
     await this.collector.collect(source,signal,async error=>{
       if(this.owner!==owner||this.epoch!==epoch)return;
-      try{await safety?.failure(channel,channel==='DIRECT_MESSAGE'?owner.dm:owner.notification,error);}catch{}
+      try{await safety?.failure(channel,channel==='DIRECT_MESSAGE'?owner.dm:owner.notification,error,true);}catch{}
       if(this.owner===owner&&this.epoch===epoch)await locations.captureFault(owner,channel);
     });
     requireSafe(this.owner===owner,'BROWSER_CLOSED');

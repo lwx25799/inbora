@@ -218,7 +218,10 @@ export class AccountController {
     this.bus.emit({ type: 'emergency_changed', stopped: false, at: this.now() });
     for (const [accountId, runtime] of this.webRuntimes) {
       if (this.recoveringWebAccounts.has(accountId)) continue;
-      if (readAccountHolds({ accountId, db: this.events.db }).length > 0) continue;
+      if (readAccountHolds({ accountId, db: this.events.db }).length > 0) {
+        runtime.resetGlobalStopAbortIfResumed();
+        continue;
+      }
       runtime.onGlobalEmergencyResumed();
     }
   }
