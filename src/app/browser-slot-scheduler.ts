@@ -23,6 +23,8 @@ export const DEFAULT_MAX_ROTATING_SLOTS = 2;
 export const MEMORY_PRESSURE_SLOT_CAP = 1;
 export const MIN_RESIDENT_MS = 90_000;
 export const MIN_ROTATING_INTERVAL_MS = 120_000;
+export const SLOT_TURN_TIMEOUT_MS = 45_000;
+export const SLOT_ACQUIRE_TIMEOUT_MS = 45_000;
 const MAX_BACKOFF_MS = 3_600_000;
 const defaultMemoryPressure = () => {
   try {
@@ -34,6 +36,9 @@ const defaultMemoryPressure = () => {
 const nextBackoffMs = (pollMs: number, failures: number) =>
   Math.min(MAX_BACKOFF_MS, Math.max(pollMs, MIN_ROTATING_INTERVAL_MS) * 2 ** Math.min(Math.max(failures, 1) - 1, 5));
 const isRotatingManaged = (slot: ManagedWebSlot) => slot.tier === 'ROTATING' && slot.pollIntervalMs() >= MIN_ROTATING_INTERVAL_MS;
+export const canHibernateSlot = (slot: ManagedWebSlot): boolean => isRotatingManaged(slot);
+export const canCollectSlot = (slot: ManagedWebSlot): boolean => slot.pollIntervalMs() > 0;
+export type SlotAcquirePriority = 'interactive' | 'background';
 
 interface SourcePollState { nextPollAt: number | null; lastSuccessAt: number | null; failures: number }
 type WebSlotSourceStates = Record<CollectionSource, SourcePollState> & { sawContextClosed: boolean };
@@ -80,6 +85,9 @@ export interface BrowserSlotSchedulerOptions {
   readonly isEmergencyStopped?: (() => boolean) | undefined;
   readonly onUpdated?: ((accountId: AccountId) => void) | undefined;
   readonly onGlobalStop?: ((code: string, accountId: AccountId, source?: EmergencySource) => void) | undefined;
+  readonly turnTimeoutMs?: number | undefined;
+  readonly acquireTimeoutMs?: number | undefined;
+  readonly collectResidentSlots?: boolean | undefined;
 }
 
 export interface SlotSchedulerSummary { readonly activeResidentCount: number; readonly activeRotatingSlots: number; readonly hibernatingCount: number }
@@ -94,10 +102,23 @@ interface SlotEntry {
   wakingFromHibernation: boolean;
   turning: boolean;
   closing: boolean;
+  activeLeases: number;
   pendingResidentReopen: boolean;
   failures: number;
   retryAt: number;
   abort?: AbortController | undefined;
+}
+
+interface AcquireWaiter {
+  readonly accountId: AccountId;
+  readonly priority: SlotAcquirePriority;
+  readonly seq: number;
+  readonly signal?: AbortSignal | undefined;
+  readonly onAbort?: (() => void) | undefined;
+  readonly timeoutId: ReturnType<typeof setTimeout>;
+  readonly resolve: (release: () => void) => void;
+  readonly reject: (error: unknown) => void;
+  settled: boolean;
 }
 
 /** 同步账号浏览器当前开启状态与 ownerEpoch，避免沿用已重开实例的旧计时。 */
@@ -122,8 +143,13 @@ function syncEntryOpenState(entry: SlotEntry, now: number, openedAtOverride?: nu
 export class BrowserSlotScheduler {
   private readonly now: () => number;
   private readonly maxRotatingSlots: number;
+  private readonly turnTimeoutMs: number;
+  private readonly acquireTimeoutMs: number;
   private getMemoryPressure: () => boolean;
   private readonly entries = new Map<AccountId, SlotEntry>();
+  private readonly waitQueue: AcquireWaiter[] = [];
+  private waiterSeq = 0;
+  private drainingQueue = false;
   private timer: ReturnType<typeof setInterval> | undefined;
   private ticking: Promise<void> | null = null;
   private startingTick = false;
@@ -134,26 +160,74 @@ export class BrowserSlotScheduler {
   constructor(private readonly options: BrowserSlotSchedulerOptions = {}) {
     this.now = options.now ?? Date.now;
     this.maxRotatingSlots = Math.max(1, options.maxRotatingSlots ?? DEFAULT_MAX_ROTATING_SLOTS);
+    this.turnTimeoutMs = Math.max(100, Math.trunc(options.turnTimeoutMs ?? SLOT_TURN_TIMEOUT_MS));
+    this.acquireTimeoutMs = Math.max(100, Math.trunc(options.acquireTimeoutMs ?? SLOT_ACQUIRE_TIMEOUT_MS));
     this.getMemoryPressure = options.getMemoryPressure ?? defaultMemoryPressure;
   }
 
   private isStopped(): boolean { return this.emergencyStopped || Boolean(this.options.isEmergencyStopped?.()); }
   private abortActive(): void { for (const entry of this.entries.values()) entry.abort?.abort(); }
+  private currentRotatingCap(): number {
+    let underPressure = false;
+    try { underPressure = Boolean(this.getMemoryPressure()); } catch { underPressure = false; }
+    return underPressure ? MEMORY_PRESSURE_SLOT_CAP : this.maxRotatingSlots;
+  }
+  private isOccupyingRotating(entry: SlotEntry): boolean {
+    return entry.slot.tier === 'ROTATING' && (entry.activeLeases > 0 || entry.turning || entry.slot.connector.resourceIdentity().open);
+  }
+  private occupiedRotatingCount(): number {
+    let count = 0;
+    for (const entry of this.entries.values()) if (this.isOccupyingRotating(entry)) count += 1;
+    return count;
+  }
+  private settleWaiter(waiter: AcquireWaiter, outcome: { lease: () => void } | { error: unknown }): void {
+    if (waiter.settled) return;
+    waiter.settled = true;
+    clearTimeout(waiter.timeoutId);
+    if (waiter.onAbort) waiter.signal?.removeEventListener('abort', waiter.onAbort);
+    const idx = this.waitQueue.indexOf(waiter);
+    if (idx >= 0) this.waitQueue.splice(idx, 1);
+    if ('lease' in outcome) waiter.resolve(outcome.lease);
+    else waiter.reject(outcome.error);
+  }
+  private rejectWaiters(errorCode: string, accountId?: AccountId): void {
+    for (const waiter of [...this.waitQueue]) {
+      if (accountId === undefined || waiter.accountId === accountId) {
+        this.settleWaiter(waiter, { error: new Blocked(errorCode) });
+      }
+    }
+  }
+  private createLease(entry: SlotEntry): () => void {
+    entry.activeLeases += 1;
+    entry.lastActiveAt = this.now();
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      if (this.entries.get(entry.slot.accountId) === entry) {
+        entry.activeLeases = Math.max(0, entry.activeLeases - 1);
+        entry.lastActiveAt = this.now();
+      }
+      void this.drainAcquireQueue().catch(() => {});
+    };
+  }
   private triggerGlobalStop(code: string, accountId: AccountId, source: EmergencySource = 'CONNECTION'): void {
     this.entries.get(accountId)?.slot.recordSecurityHold?.(code, source);
     this.emergencyStopped = true;
     this.abortActive();
+    this.rejectWaiters('EMERGENCY_STOPPED');
     this.options.onGlobalStop?.(code, accountId, source);
   }
 
   getSlot(accountId: AccountId): ManagedWebSlot | undefined { return this.entries.get(accountId)?.slot; }
-  isBusy(accountId: AccountId): boolean { const e = this.entries.get(accountId); return Boolean(e && (e.turning || e.closing)); }
+  isBusy(accountId: AccountId): boolean { const e = this.entries.get(accountId); return Boolean(e && (e.turning || e.closing || e.activeLeases > 0)); }
   registeredIds(): AccountId[] { return [...this.entries.keys()]; }
   setBeforeTickSync(sync: (() => void) | undefined): void { this.beforeTickSync = sync; }
   setMemoryPressureProvider(provider: (() => boolean) | undefined): void { this.getMemoryPressure = provider ?? defaultMemoryPressure; }
   setEmergencyStopped(stopped: boolean): void {
     this.emergencyStopped = stopped;
-    if (stopped) this.abortActive();
+    if (stopped) { this.abortActive(); this.rejectWaiters('EMERGENCY_STOPPED'); }
+    else void this.drainAcquireQueue().catch(() => {});
   }
 
   register(slot: ManagedWebSlot): void {
@@ -177,13 +251,14 @@ export class BrowserSlotScheduler {
       if (prev.pendingResidentReopen && this.timer && !this.closed && !this.isStopped()) {
         void this.tick().catch(() => {});
       }
+      void this.drainAcquireQueue().catch(() => {});
       return;
     }
     const openedAt = id.open ? this.now() : null;
     this.entries.set(slot.accountId, {
       slot, openedAt, openedEpoch: id.open ? id.epoch : null, lastActiveAt: openedAt,
       hibernating: false, wakingFromHibernation: false, turning: false, closing: false,
-      pendingResidentReopen: false, failures: 0, retryAt: 0,
+      activeLeases: 0, pendingResidentReopen: false, failures: 0, retryAt: 0,
     });
   }
 
@@ -191,6 +266,8 @@ export class BrowserSlotScheduler {
     emergencyHooks.get(this)?.syncStore(accountId);
     const entry = this.entries.get(accountId);
     if (entry) { entry.abort?.abort(); this.entries.delete(accountId); }
+    this.rejectWaiters('SLOT_UNREGISTERED', accountId);
+    void this.drainAcquireQueue().catch(() => {});
   }
 
   statusFor(accountId: AccountId): SlotRuntimeStatus | null {
@@ -202,10 +279,17 @@ export class BrowserSlotScheduler {
     return { hibernating: entry.hibernating && !open, nextPollAt: Number.isFinite(due) ? due : null };
   }
 
+  collectionDueAt(accountId: AccountId): number | null {
+    const entry = this.entries.get(accountId);
+    if (!entry || !canCollectSlot(entry.slot)) return null;
+    const due = Math.max(entry.retryAt, entry.slot.nextDueAt());
+    return Number.isFinite(due) ? due : null;
+  }
+
   summary(): SlotSchedulerSummary {
     let activeResidentCount = 0, activeRotatingSlots = 0, hibernatingCount = 0;
     for (const e of this.entries.values()) {
-      const activeOpen = e.turning || e.slot.connector.resourceIdentity().open;
+      const activeOpen = e.turning || e.activeLeases > 0 || e.slot.connector.resourceIdentity().open;
       if (e.slot.tier === 'RESIDENT') activeResidentCount++;
       else if (e.slot.pollIntervalMs() < MIN_ROTATING_INTERVAL_MS) { if (activeOpen) activeResidentCount++; }
       else if (activeOpen) activeRotatingSlots++;
@@ -214,13 +298,117 @@ export class BrowserSlotScheduler {
     return { activeResidentCount, activeRotatingSlots, hibernatingCount };
   }
 
-  /** 休眠前 5 重强门禁：任一条件不满足则拒绝休眠。 */
+  private isSlotIdleForClose(entry: SlotEntry, duringTurn = false): boolean {
+    const id = entry.slot.connector.resourceIdentity();
+    return id.open && !this.isStopped() && this.entries.get(entry.slot.accountId) === entry
+      && (duringTurn || (!entry.turning && entry.activeLeases === 0)) && !entry.closing
+      && entry.slot.isIdle() && !entry.slot.hasInFlightIntent()
+      && !entry.slot.connector.loginRecovery && !entry.slot.connector.manualRecoveryActive;
+  }
+
+  /** 休眠前 5 重强门禁：仅对 ROTATING 且 >=120s 槽位生效，任一条件不满足则拒绝休眠。 */
   async canHibernate(slot: ManagedWebSlot, now = this.now()): Promise<boolean> {
     const entry = this.entries.get(slot.accountId), id = slot.connector.resourceIdentity();
-    if (!entry || !isRotatingManaged(slot) || this.isStopped() || !id.open || !slot.isIdle() || entry.turning || entry.closing) return false;
-    if (slot.hasInFlightIntent() || slot.connector.loginRecovery || slot.connector.manualRecoveryActive) return false;
+    if (!entry || !isRotatingManaged(slot) || !this.isSlotIdleForClose(entry)) return false;
     if (entry.openedAt === null || entry.openedEpoch !== id.epoch || now - entry.openedAt < MIN_RESIDENT_MS) return false;
     return !(await slot.hasUnsavedHumanDraft());
+  }
+
+  /** 受控槽位租借闸门：RESIDENT 直接放行并更新活跃时间；ROTATING 按上限排队且 interactive 优先。 */
+  async acquireSlot(
+    accountId: AccountId,
+    priority: SlotAcquirePriority = 'background',
+    signal?: AbortSignal,
+  ): Promise<() => void> {
+    if (this.closed) throw new Blocked('CLIENT_CLOSING');
+    if (this.isStopped()) throw new Blocked('EMERGENCY_STOPPED');
+    signal?.throwIfAborted();
+    const entry = this.entries.get(accountId);
+    if (!entry) throw new Blocked('SLOT_NOT_REGISTERED');
+    if (entry.slot.tier === 'RESIDENT') return this.createLease(entry);
+    if (this.waitQueue.length === 0 && (this.isOccupyingRotating(entry) || this.occupiedRotatingCount() < this.currentRotatingCap())) {
+      return this.createLease(entry);
+    }
+    return new Promise<() => void>((resolve, reject) => {
+      const waiter: AcquireWaiter = {
+        accountId, priority, seq: ++this.waiterSeq, signal, resolve, reject, settled: false,
+        timeoutId: setTimeout(() => this.settleWaiter(waiter, { error: new Blocked('SLOT_ACQUIRE_TIMEOUT') }), this.acquireTimeoutMs),
+        ...(signal ? {
+          onAbort: () => this.settleWaiter(waiter, {
+            error: signal.reason instanceof Error ? signal.reason : new Blocked('SLOT_ACQUIRE_CANCELLED'),
+          }),
+        } : {}),
+      };
+      waiter.timeoutId.unref?.();
+      if (waiter.onAbort) signal?.addEventListener('abort', waiter.onAbort, { once: true });
+      this.waitQueue.push(waiter);
+      void this.drainAcquireQueue().catch(() => {});
+    });
+  }
+
+  private async tryHibernateEntry(entry: SlotEntry, now: number): Promise<boolean> {
+    const id = entry.slot.accountId;
+    const beforeEpoch = entry.slot.connector.resourceIdentity().epoch;
+    if (!(await this.canHibernate(entry.slot, now))) return false;
+    const identity = entry.slot.connector.resourceIdentity();
+    if (this.closed || !isRotatingManaged(entry.slot) || !this.isSlotIdleForClose(entry)
+      || identity.epoch !== beforeEpoch || entry.openedEpoch !== identity.epoch) return false;
+    entry.closing = true;
+    let closedOk = false;
+    try {
+      await entry.slot.connector.close();
+      closedOk = !entry.slot.connector.resourceIdentity().open;
+    } catch { closedOk = false; } finally {
+      if (this.entries.get(id) === entry) entry.closing = false;
+    }
+    if (!closedOk || this.entries.get(id) !== entry) return false;
+    entry.openedAt = null; entry.openedEpoch = null;
+    if (entry.slot.tier === 'ROTATING') entry.hibernating = true;
+    else { entry.hibernating = false; entry.pendingResidentReopen = true; }
+    if (!this.closed) this.options.onUpdated?.(id);
+    return true;
+  }
+
+  private async drainAcquireQueue(): Promise<void> {
+    if (this.drainingQueue) return;
+    this.drainingQueue = true;
+    try {
+      while (this.waitQueue.length > 0) {
+        if (this.closed) { this.rejectWaiters('CLIENT_CLOSING'); break; }
+        if (this.isStopped()) { this.rejectWaiters('EMERGENCY_STOPPED'); break; }
+        this.waitQueue.sort((a, b) =>
+          (a.priority === b.priority ? 0 : a.priority === 'interactive' ? -1 : 1) || (a.seq - b.seq));
+        let grantedAny = false;
+        for (const waiter of [...this.waitQueue]) {
+          if (waiter.settled) { this.settleWaiter(waiter, { error: new Blocked('SLOT_ACQUIRE_CANCELLED') }); continue; }
+          const entry = this.entries.get(waiter.accountId);
+          if (!entry) {
+            this.settleWaiter(waiter, { error: new Blocked('SLOT_UNREGISTERED') });
+            continue;
+          }
+          const cap = this.currentRotatingCap();
+          let ready = entry.slot.tier === 'RESIDENT' || this.isOccupyingRotating(entry) || this.occupiedRotatingCount() < cap;
+          if (!ready) {
+            const evictable = [...this.entries.values()]
+              .filter(e => e !== entry && isRotatingManaged(e.slot) && !e.turning && !e.closing && e.activeLeases === 0 && e.slot.connector.resourceIdentity().open)
+              .sort((a, b) => (b.slot.nextDueAt() - a.slot.nextDueAt()) || ((a.lastActiveAt ?? 0) - (b.lastActiveAt ?? 0)));
+            for (const candidate of evictable) {
+              if (await this.tryHibernateEntry(candidate, this.now()) && this.occupiedRotatingCount() < this.currentRotatingCap()) {
+                ready = true;
+                break;
+              }
+            }
+          }
+          if (!ready) continue;
+          this.settleWaiter(waiter, { lease: this.createLease(entry) });
+          grantedAny = true;
+          break;
+        }
+        if (!grantedAny) break;
+      }
+    } finally {
+      this.drainingQueue = false;
+    }
   }
 
   start(intervalMs = 15_000): void {
@@ -241,6 +429,7 @@ export class BrowserSlotScheduler {
     if (this.timer) { clearInterval(this.timer); this.timer = undefined; }
     this.beforeTickSync = undefined;
     this.abortActive();
+    this.rejectWaiters('CLIENT_CLOSING');
     await this.ticking;
     emergencyHooks.get(this)?.detach(true);
     this.entries.clear();
@@ -258,61 +447,88 @@ export class BrowserSlotScheduler {
     }
   }
 
+  private dueSlotEntries(at: number, excluded: Set<AccountId>, rotatingOnly: boolean): SlotEntry[] {
+    return [...this.entries.values()]
+      .filter(e => (rotatingOnly ? isRotatingManaged(e.slot) : e.slot.tier === 'RESIDENT' && canCollectSlot(e.slot))
+        && !e.turning && !e.closing && e.activeLeases === 0 && !excluded.has(e.slot.accountId)
+        && e.retryAt <= at && e.slot.nextDueAt() <= at && !e.slot.hasSecurityHold?.()
+        && !e.slot.connector.loginRecovery && !e.slot.connector.manualRecoveryActive)
+      .sort((a, b) => (a.slot.nextDueAt() - b.slot.nextDueAt())
+        || ((a.lastActiveAt ?? 0) - (b.lastActiveAt ?? 0)) || a.slot.accountId.localeCompare(b.slot.accountId));
+  }
+
   private async runTick(): Promise<void> {
     if (!this.closed) { try { this.beforeTickSync?.(); } catch { /* 只读刷新失败不得中断周期调度 */ } }
     const now = this.now();
     for (const entry of this.entries.values()) syncEntryOpenState(entry, now);
     if (this.closed || this.isStopped()) { this.abortActive(); return; }
-    let underPressure = false;
-    try { underPressure = Boolean(this.getMemoryPressure()); } catch { underPressure = false; }
-    const cap = underPressure ? MEMORY_PRESSURE_SLOT_CAP : this.maxRotatingSlots;
-    const isRotatingOpen = (e: SlotEntry) => isRotatingManaged(e.slot) && (e.turning || e.slot.connector.resourceIdentity().open);
-    const dueEntries = (at: number, excluded: Set<AccountId>) => [...this.entries.values()]
-      .filter(e => isRotatingManaged(e.slot) && !e.turning && !e.closing && !excluded.has(e.slot.accountId)
-        && e.retryAt <= at && e.slot.nextDueAt() <= at && !e.slot.hasSecurityHold?.()
-        && !e.slot.connector.loginRecovery && !e.slot.connector.manualRecoveryActive)
-      .sort((a, b) => (a.slot.nextDueAt() - b.slot.nextDueAt())
-        || ((a.lastActiveAt ?? 0) - (b.lastActiveAt ?? 0)) || a.slot.accountId.localeCompare(b.slot.accountId));
+    const cap = this.currentRotatingCap();
+    const isRotatingOpen = (e: SlotEntry) => isRotatingManaged(e.slot) && (e.turning || e.activeLeases > 0 || e.slot.connector.resourceIdentity().open);
     const openList = [...this.entries.values()].filter(isRotatingOpen);
     let openCount = openList.length;
-    const closedDue = dueEntries(now, new Set()).filter(e => !e.slot.connector.resourceIdentity().open).length;
+    const closedDue = this.dueSlotEntries(now, new Set(), true).filter(e => !e.slot.connector.resourceIdentity().open).length;
     const compareDueDesc = (a: SlotEntry, b: SlotEntry) => {
       const da = a.slot.nextDueAt(), db = b.slot.nextDueAt();
       return da === db ? (a.lastActiveAt ?? a.openedAt ?? 0) - (b.lastActiveAt ?? b.openedAt ?? 0) : (db > da ? 1 : -1);
     };
-    for (const entry of openList.filter(e => !e.turning && !e.closing).sort(compareDueDesc)) {
+    for (const entry of openList.filter(e => !e.turning && !e.closing && e.activeLeases === 0).sort(compareDueDesc)) {
       const id = entry.slot.accountId;
       if (this.closed || this.isStopped() || this.entries.get(id) !== entry) continue;
-      const beforeEpoch = entry.slot.connector.resourceIdentity().epoch;
       const idleExpired = now - (entry.lastActiveAt ?? entry.openedAt ?? now) >= Math.max(MIN_RESIDENT_MS, entry.slot.maxIdleMs);
       const needSlot = openCount > cap || (openCount + closedDue > cap && entry.slot.nextDueAt() > now);
-      if ((!idleExpired && !needSlot) || !(await this.canHibernate(entry.slot, now))) continue;
-      const identity = entry.slot.connector.resourceIdentity();
-      if (this.closed || this.isStopped() || this.entries.get(id) !== entry || !isRotatingManaged(entry.slot)
-        || entry.turning || entry.closing || !identity.open || identity.epoch !== beforeEpoch || entry.openedEpoch !== identity.epoch
-        || !entry.slot.isIdle() || entry.slot.hasInFlightIntent() || entry.slot.connector.loginRecovery
-        || entry.slot.connector.manualRecoveryActive) continue;
-      entry.closing = true;
-      let closedOk = false;
-      try {
-        await entry.slot.connector.close();
-        closedOk = !entry.slot.connector.resourceIdentity().open;
-      } catch { closedOk = false; } finally {
-        if (this.entries.get(id) === entry) entry.closing = false;
-      }
-      if (!closedOk || this.entries.get(id) !== entry) continue;
-      entry.openedAt = null; entry.openedEpoch = null;
-      if (entry.slot.tier === 'ROTATING') { entry.hibernating = true; openCount--; }
-      else { entry.hibernating = false; entry.pendingResidentReopen = true; }
-      if (!this.closed) this.options.onUpdated?.(id);
+      if ((!idleExpired && !needSlot)) continue;
+      const wasRotating = entry.slot.tier === 'ROTATING';
+      if (await this.tryHibernateEntry(entry, now) && wasRotating) openCount--;
     }
     await this.reopenPromotedResidents();
     const attempted = new Set<AccountId>();
     while (!this.closed && !this.isStopped()) {
       const turnAt = this.now(), activeCount = [...this.entries.values()].filter(isRotatingOpen).length;
-      const next = dueEntries(turnAt, attempted).find(e => e.slot.connector.resourceIdentity().open || activeCount < cap);
+      const next = this.dueSlotEntries(turnAt, attempted, true).find(e => e.slot.connector.resourceIdentity().open || activeCount < cap);
       if (!next) break;
       await this.runSingleWakeTurn(next, attempted);
+    }
+    if (this.options.collectResidentSlots && !this.closed && !this.isStopped()) {
+      await this.collectDueResidents();
+    }
+    void this.drainAcquireQueue().catch(() => {});
+  }
+
+  /** 驱动已到期的常驻副号执行定时采集；常驻槽位只做采集，永不纳入休眠驱逐。 */
+  async collectDueResidents(signal?: AbortSignal): Promise<AccountId[]> {
+    if (this.closed || this.isStopped() || signal?.aborted) return [];
+    const attempted = new Set<AccountId>();
+    const ran: AccountId[] = [];
+    while (!this.closed && !this.isStopped() && !signal?.aborted) {
+      const next = this.dueSlotEntries(this.now(), attempted, false)[0];
+      if (!next) break;
+      ran.push(next.slot.accountId);
+      await this.runSingleWakeTurn(next, attempted, signal);
+    }
+    return ran;
+  }
+
+  /** 按优先级租借槽位后执行单账号受控采集（供 AccountWorkScheduler 或外部按需驱动）。 */
+  async collectSlot(
+    accountId: AccountId,
+    priority: SlotAcquirePriority = 'background',
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const entry = this.entries.get(accountId);
+    if (!entry || !canCollectSlot(entry.slot)) return false;
+    const release = await this.acquireSlot(accountId, priority, signal);
+    try {
+      const current = this.entries.get(accountId);
+      const now = this.now();
+      if (!current || this.closed || this.isStopped() || signal?.aborted || current.turning || current.closing
+        || current.retryAt > now || current.slot.nextDueAt() > now || current.slot.hasSecurityHold?.()
+        || current.slot.connector.loginRecovery || current.slot.connector.manualRecoveryActive) {
+        return false;
+      }
+      await this.runSingleWakeTurn(current, new Set(), signal);
+      return true;
+    } finally {
+      release();
     }
   }
 
@@ -349,15 +565,18 @@ export class BrowserSlotScheduler {
     }
   }
 
-  private async runSingleWakeTurn(next: SlotEntry, attempted: Set<AccountId>): Promise<void> {
+  private async runSingleWakeTurn(next: SlotEntry, attempted: Set<AccountId>, externalSignal?: AbortSignal): Promise<void> {
     const id = next.slot.accountId, abort = new AbortController();
+    const signal = externalSignal ? AbortSignal.any([abort.signal, externalSignal]) : abort.signal;
     const beforeId = next.slot.connector.resourceIdentity(), wasOpen = beforeId.open, beforeEpoch = beforeId.epoch;
-    let openedAtTime: number | null = null, forceResetOpenedAt = false;
+    let openedAtTime: number | null = null, forceResetOpenedAt = false, timedOut = false;
+    const turnTimeout = setTimeout(() => { timedOut = true; abort.abort(new Blocked('SLOT_TURN_TIMEOUT')); }, this.turnTimeoutMs);
+    turnTimeout.unref?.();
     attempted.add(id);
     next.wakingFromHibernation = next.hibernating;
     next.turning = true; next.hibernating = false; next.abort = abort;
     try {
-      await next.slot.runScheduledTurn(abort.signal, reopened => {
+      await next.slot.runScheduledTurn(signal, reopened => {
         openedAtTime = this.now();
         if (reopened) forceResetOpenedAt = true;
       });
@@ -373,10 +592,12 @@ export class BrowserSlotScheduler {
         next.lastActiveAt = this.now(); next.failures = 0; next.retryAt = 0;
       }
     } catch (error) {
-      const code = error instanceof Blocked ? error.code : 'OPERATION_FAILED_PRIVATE_DIAGNOSTICS';
+      const code = error instanceof Blocked ? error.code
+        : timedOut ? 'SLOT_TURN_TIMEOUT' : 'OPERATION_FAILED_PRIVATE_DIAGNOSTICS';
       const preemptedByRecovery = !shouldStopGlobally(code)
         && (code === 'LOGIN_RECOVERY_IN_PROGRESS' || next.slot.connector.loginRecovery);
-      if (this.entries.get(id) === next && !this.closed && !abort.signal.aborted && !preemptedByRecovery) {
+      const externallyAborted = (abort.signal.aborted && !timedOut) || Boolean(externalSignal?.aborted);
+      if (this.entries.get(id) === next && !this.closed && !externallyAborted && !preemptedByRecovery) {
         const sourceBackedOff = error instanceof SourceTurnError && error.sourceBackedOff;
         const stopSource = error instanceof SourceTurnError ? error.emergencySource : 'CONNECTION';
         if (!sourceBackedOff) {
@@ -392,6 +613,7 @@ export class BrowserSlotScheduler {
         }
       }
     } finally {
+      clearTimeout(turnTimeout);
       if (this.entries.get(id) === next) {
         next.turning = false; next.wakingFromHibernation = false; next.abort = undefined;
         if (!this.closed) this.options.onUpdated?.(id);
@@ -404,14 +626,10 @@ export class BrowserSlotScheduler {
   ): Promise<void> {
     const curId = entry.slot.connector.resourceIdentity();
     if (!curId.open) { entry.openedAt = null; entry.openedEpoch = null; return; }
-    const safeToClose = !wasOpen && !this.closed && !this.isStopped() && this.entries.get(id) === entry
-      && entry.slot.tier === 'ROTATING' && entry.slot.isIdle() && !entry.slot.hasInFlightIntent()
-      && !entry.slot.connector.loginRecovery && !entry.slot.connector.manualRecoveryActive
-      && !(await entry.slot.hasUnsavedHumanDraft());
+    const canClose = !wasOpen && !this.closed && entry.slot.tier === 'ROTATING' && this.isSlotIdleForClose(entry, true);
+    const safeToClose = canClose && !(await entry.slot.hasUnsavedHumanDraft());
     const recheck = entry.slot.connector.resourceIdentity();
-    if (safeToClose && !this.closed && !this.isStopped() && this.entries.get(id) === entry && entry.slot.tier === 'ROTATING'
-      && recheck.open && recheck.epoch === curId.epoch && entry.slot.isIdle() && !entry.slot.hasInFlightIntent()
-      && !entry.slot.connector.loginRecovery && !entry.slot.connector.manualRecoveryActive) {
+    if (safeToClose && !this.closed && entry.slot.tier === 'ROTATING' && recheck.epoch === curId.epoch && this.isSlotIdleForClose(entry, true)) {
       entry.closing = true;
       try { await entry.slot.connector.close(); } catch { /* Best-effort rollback of freshly opened failed browser. */ }
       finally { if (this.entries.get(id) === entry) entry.closing = false; }
