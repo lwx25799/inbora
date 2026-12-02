@@ -1,8 +1,9 @@
 import {randomUUID} from 'node:crypto';
-import {isStrong,requireSafe,type InboundEvent} from '../core/contracts.js';
+import {Blocked,isStrong,requireSafe,type InboundEvent} from '../core/contracts.js';
 import type {EventStore} from '../storage/store.js';
 import type {AutomationStore} from '../storage/automation-store.js';
 import type {DeepSeekProvider} from '../ai/deepseek.js';
+import type {ModelConcurrencyGate} from '../ai/model-concurrency-gate.js';
 import type {WorkbenchAuthority} from './authority.js';
 import type {ClientCommand} from './contracts.js';
 import {requireSuggestionEligibility,type SuggestionState,type SuggestionAuthorization} from './suggestion-eligibility.js';
@@ -16,7 +17,7 @@ import {modelCallFailureReason} from '../ai/business-model-call.js';
 
 interface Context {store:EventStore;authority:WorkbenchAuthority;automation:AutomationStore|null;provider:Pick<DeepSeekProvider,'generate'>;
   state():SuggestionState;signal():AbortSignal;pending:Set<string>;emit(event:string):void;cancelMaintenance():void;
-  models:ModelProviderController|null;knowledgeContext?(event:InboundEvent):ReplyKnowledgeContext|null}
+  models:ModelProviderController|null;modelGate?:ModelConcurrencyGate|undefined;knowledgeContext?(event:InboundEvent):ReplyKnowledgeContext|null}
 
 /** Explicit first-reply candidates share persistent MODEL allowance with their exact saved policy. */
 export async function generateSuggestion(c:Context,token:string,command:Extract<ClientCommand,{command:'generateSuggestion'}>){
@@ -60,11 +61,25 @@ export async function generateSuggestion(c:Context,token:string,command:Extract<
   c.pending.add(event.id);c.emit('status_updated');c.cancelMaintenance();const end=runtimePerformance.start('MODEL',event.payload.channel);
   let outcome:RuntimeOutcome='FAILED';
   let callId:string|undefined;
+  let releaseGate:(()=>void)|undefined;
+  const gateSignal=AbortSignal.any([signal,models.signal]);
   try{
+    if(c.modelGate){
+      releaseGate=await c.modelGate.acquire({
+        connectionId:binding.snapshot.connectionId,
+        accountId:c.store.accountId,
+        priority:'HUMAN',
+        signal:gateSignal,
+      });
+      recheck();
+      assertReplyKnowledgeCurrent(c.store,knowledge);
+    }
     const result=await c.provider.generate(c.store,event.payload,history,settings,'',true,signal,
       ()=>{recheck();assertReplyKnowledgeCurrent(c.store,knowledge);models.guard.automation.reserve(grant.version,'MODEL',id,event.payload.channel);
         c.authority.reserveAssistantModel(token,event,id);},
       (_input,actualHistory)=>requireAssistantModelContext(c.authority,token,event,actualHistory),knowledge,binding,()=>recheck(false));
+    releaseGate?.();
+    releaseGate=undefined;
     callId=result.callId;
     c.store.db.transaction(()=>{
       models.guard.assertCurrent(binding.snapshot,binding.kind);
@@ -77,7 +92,8 @@ export async function generateSuggestion(c:Context,token:string,command:Extract<
     outcome='SUCCEEDED';
     c.emit('suggestion_updated');return{id,text:result.text,model:result.model,stale:(c.authority.draftFor(event.id)?.version??0)!==command.draftVersion||c.authority.contextVersion(c.store.event(event.id))!==context};
   }catch(error){
+    if(error instanceof Blocked&&error.code==='MODEL_RATE_LIMITED')c.modelGate?.noteRateLimited(binding.snapshot.connectionId);
     if(callId&&outcome==='FAILED')models.models.discardUnpublishedCall(callId,modelCallFailureReason(error));
     throw error;
-  }finally{end(signal.aborted?'CANCELLED':outcome);c.pending.delete(event.id);c.emit('status_updated');}
+  }finally{releaseGate?.();end(signal.aborted?'CANCELLED':outcome);c.pending.delete(event.id);c.emit('status_updated');}
 }

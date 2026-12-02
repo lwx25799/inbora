@@ -13,12 +13,13 @@ import {KnowledgeImports} from './imports.js';
 import {OnnxEmbeddingManager,sanitizeEmbeddingStatus} from './embedding-engine.js';
 import {LearningModelService,recoverLearningTasks,type LearningModelContext} from './model-service.js';
 import type {ModelProviderController} from '../app/model-provider-controller.js';
+import type {ModelConcurrencyGate} from '../ai/model-concurrency-gate.js';
 import {resolveSlotRoute} from '../ai/slot-router.js';
 import {replySettingsFingerprint} from './generation-context.js';
 import {handleFaqSuggestionCommand} from './faq-suggestion-commands.js';
 import type {KnowledgeCommand} from './commands.js';
 
-interface State {settings:AiSettings;models:ModelProviderController|null;modelUnavailable:string|null;automation:AutomationStore|null;signal:AbortSignal;closing:boolean}
+interface State {settings:AiSettings;models:ModelProviderController|null;modelGate?:ModelConcurrencyGate|undefined;modelUnavailable:string|null;automation:AutomationStore|null;signal:AbortSignal;closing:boolean}
 export class ReplyKnowledgeService {
   readonly data:ReplyKnowledgeStore;
   readonly embeddings:OnnxEmbeddingManager;
@@ -149,7 +150,7 @@ export class ReplyKnowledgeService {
             assertSecurityRevision(this.store,channel,revision);
           }
         };modelCheck();
-        const context:LearningModelContext={store:this.store,settings:before.settings,key:'',accountId,allowedChannels:grant.scope.channels,signal:before.signal,embeddingManager:this.embeddings,check:modelCheck,
+        const context:LearningModelContext={store:this.store,settings:before.settings,key:'',accountId,allowedChannels:grant.scope.channels,signal:before.signal,embeddingManager:this.embeddings,...(before.modelGate?{gate:before.modelGate}:{}),check:modelCheck,
           route:purpose=>{
             const useUtility=purpose==='PERSONA_ANALYSIS'&&slotOverride==='utility';
             return{controller,kind:grant.kind,...(useUtility?{slot:'utility' as const}:{}),snapshot:Object.freeze({...(useUtility?snapshot:primarySnapshot),purpose})};

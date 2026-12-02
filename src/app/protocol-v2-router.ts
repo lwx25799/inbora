@@ -177,6 +177,7 @@ function isV2OnlyAccountWrite(body: SidecarCommand): boolean {
     body.action === 'configureOfficialChannel'
     || body.action === 'connectOfficialChannel'
     || body.action === 'disconnectOfficialChannel'
+    || body.action === 'setResourceTier'
     || body.action === 'reactivateAccount'
     || body.action === 'deleteAccount'
   );

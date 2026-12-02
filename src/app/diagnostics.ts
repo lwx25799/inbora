@@ -1,9 +1,22 @@
 import { MODEL_PRESET_IDS } from '../contracts/model-providers.js';
 import type Database from 'better-sqlite3';
-import type {DiagnosticsSnapshot, DiagnosticBlocker, ModelUsageSummary, ModelUsageGroup} from '../contracts/diagnostics.js';
+import type {DiagnosticsSnapshot, DiagnosticBlocker, ModelUsageSummary, ModelUsageGroup, SchedulerRuntimeSnapshot} from '../contracts/diagnostics.js';
 import {getFleetBrowserResources} from '../observability/fleet-browser-resources.js';
 import {inspectModelProviderSchema} from '../storage/model-provider-store.js';
 export type {DiagnosticsSnapshot, DiagnosticBlocker, ModelUsageSummary, ModelUsageGroup} from '../contracts/diagnostics.js';
+
+const schedulerRegistry = new WeakMap<Database.Database, () => SchedulerRuntimeSnapshot | null>();
+
+export function registerSchedulerDiagnostics(
+  db: Database.Database,
+  reader: () => SchedulerRuntimeSnapshot | null,
+): void {
+  schedulerRegistry.set(db, reader);
+}
+
+export function unregisterSchedulerDiagnostics(db: Database.Database): void {
+  schedulerRegistry.delete(db);
+}
 
 type Store = {db:Database.Database};
 function normalizedCalls(routed:boolean):string {
@@ -108,5 +121,10 @@ export function readDiagnostics(store:Store):DiagnosticsSnapshot {
       collection:{channels,works,conversations}};
   })();
   const fleet=getFleetBrowserResources(db);
-  return fleet?{...snapshot,fleetBrowserResources:fleet.snapshot()}:snapshot;
+  const scheduler=schedulerRegistry.get(db)?.()??null;
+  return {
+    ...snapshot,
+    ...(fleet?{fleetBrowserResources:fleet.snapshot()}:{}),
+    ...(scheduler?{scheduler}:{}),
+  };
 }

@@ -8,8 +8,12 @@ import { Blocked, requireSafe } from '../core/contracts.js';
 import type { PlatformConnector } from '../platform/platform-connector.js';
 import { WeChatKfPlatformConnector } from '../platform/wechat-kf/connector.js';
 import type { WeChatKfConnectorOptions } from '../platform/wechat-kf/types.js';
-import { WecomAibotPlatformConnector } from '../platform/wecom-aibot/connector.js';
-import type { WecomAibotConnectorOptions } from '../platform/wecom-aibot/types.js';
+import { WecomAibotPlatformConnector, type WecomAibotRuntimeConnectorOptions } from '../platform/wecom-aibot/connector.js';
+import type { ModelConcurrencyGate } from '../ai/model-concurrency-gate.js';
+import type { AccountCollectionProgressStore } from '../storage/account-collection-progress.js';
+import type { AccountWorkScheduler } from './account-work-scheduler.js';
+import type { PlatformAutoSendStagger } from './reply-pipeline/platform-stagger.js';
+import type { RuntimeEventBus } from './runtime-event-bus.js';
 import { isEmergencyStopped } from '../storage/emergency-stop.js';
 import type { EventStore } from '../storage/store.js';
 import {
@@ -25,8 +29,15 @@ import {
 
 export interface OfficialChannelManagerOptions {
   readonly protector?: ChannelCredentialProtector | undefined;
-  readonly createWecomConnector?: ((options: WecomAibotConnectorOptions) => PlatformConnector) | undefined;
+  readonly createWecomConnector?: ((options: WecomAibotRuntimeConnectorOptions) => PlatformConnector) | undefined;
   readonly createWechatKfConnector?: ((options: WeChatKfConnectorOptions) => PlatformConnector) | undefined;
+  readonly bus?: RuntimeEventBus | undefined;
+  readonly workScheduler?: AccountWorkScheduler | undefined;
+  readonly progressStore?: AccountCollectionProgressStore | undefined;
+  readonly modelGate?: ModelConcurrencyGate | undefined;
+  readonly platformStagger?: PlatformAutoSendStagger | undefined;
+  readonly activePlatformAccountCount?: ((platformId: string) => number) | undefined;
+  readonly onEmergencyTriggered?: ((code: string, accountId: AccountId) => void) | undefined;
 }
 
 interface ManagerDeps {
@@ -240,7 +251,7 @@ export class OfficialChannelManager {
         let connector: PlatformConnector;
         if (stored.platform === WECOM_AIBOT_PLATFORM_ID) {
           const wecomSecret = secretPayload as WecomAibotSecretPayload;
-          const opts: WecomAibotConnectorOptions = {
+          const opts: WecomAibotRuntimeConnectorOptions = {
             accountId: account.id,
             botId: stored.botId,
             secret: () => wecomSecret.secret,
@@ -249,6 +260,16 @@ export class OfficialChannelManager {
             autoPersistInbound: true,
             firstRunAt,
             now: this.deps.now,
+            onInboundPersisted: eventIds => {
+              this.deps.emit(account.id, 'inbox_updated');
+              this.options.bus?.emit({
+                type: 'inbound_persisted',
+                accountId: account.id,
+                eventIds,
+                source: 'push',
+                at: this.deps.now(),
+              });
+            },
           };
           connector = this.options.createWecomConnector
             ? this.options.createWecomConnector(opts)
@@ -285,6 +306,20 @@ export class OfficialChannelManager {
         runtime = new OfficialAccountRuntime(
           this.deps.events.db.name, connector, this.deps.now,
           this.deps.sharedModels, event => this.deps.emit(account.id, event), this.deps.readAudit,
+          {
+            parentStore: this.deps.events,
+            ...(this.options.bus ? { bus: this.options.bus } : {}),
+            ...(this.options.workScheduler ? { workScheduler: this.options.workScheduler } : {}),
+            ...(this.options.progressStore ? { progressStore: this.options.progressStore } : {}),
+            ...(this.options.modelGate ? { modelGate: this.options.modelGate } : {}),
+            ...(this.options.platformStagger ? { platformStagger: this.options.platformStagger } : {}),
+            ...(this.options.activePlatformAccountCount
+              ? { activePlatformAccountCount: () => this.options.activePlatformAccountCount!(account.platform) }
+              : {}),
+            ...(this.options.onEmergencyTriggered
+              ? { onEmergencyTriggered: code => this.options.onEmergencyTriggered!(code, account.id) }
+              : {}),
+          },
         );
         await runtime.openAndAttest(connectAbort.signal);
         requireSafe(!connectAbort.signal.aborted && !isEmergencyStopped(this.deps.events), 'EMERGENCY_STOPPED');

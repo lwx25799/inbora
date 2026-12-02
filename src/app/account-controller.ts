@@ -4,6 +4,7 @@ import { existsSync, readdirSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { BrowserProfileOwner } from '../browser/profile-owner.js';
 import { hasCalibratedWebReplyMapping } from '../config/web-platform-mapping.js';
+import { ModelConcurrencyGate } from '../ai/model-concurrency-gate.js';
 import {
   DOUYIN_PLATFORM_ID, isOfficialApiPlatform, isSecondaryWebBrowserAccount,
   type AddableWebPlatformId,
@@ -12,22 +13,27 @@ import {
   Blocked, DEFAULT_ACCOUNT_ID, MOCK_PLATFORM_ID, digest, requireSafe,
   type AccountId, type AccountsCommand, type AccountSummary,
 } from '../core/contracts.js';
+import type { EmergencySource } from '../core/emergency-stop.js';
 import { douyinCapabilities } from '../platform/douyin-platform-connector.js';
 import { MockPlatformConnector, mockCapabilities } from '../platform/mock-platform-connector.js';
 import { PlatformConnectorRegistry } from '../platform/platform-connector-registry.js';
 import type { PlatformConnector } from '../platform/platform-connector.js';
 import { webPlatformCapabilities } from '../platform/web-platform-worker-connector.js';
+import { AccountCollectionProgressStore } from '../storage/account-collection-progress.js';
 import { hasUnresolvedAccountSends } from '../storage/account-purge.js';
 import {
   AccountStore, canonicalAccountDataPath, canonicalResolvedProfilePath, pathsOverlap, resolveWebProfileDir,
 } from '../storage/account-store.js';
+import { isEmergencyStopped, recordEmergencyStop } from '../storage/emergency-stop.js';
 import { hasActiveMediaUploads } from '../storage/media-asset-store.js';
+import { isWebBrowserAccount, ResourceTierStore } from '../storage/resource-tier-store.js';
 import type { EventStore } from '../storage/store.js';
 import type { WorkerMode } from '../workers/worker-protocol.js';
 import {
   cleanupDeletedAccountFiles, collectAccountCleanupTargets, flushPendingAccountCleanups,
   hasCalibratedDouyinMapping, hasPendingCleanupOverlap,
 } from './account-cleanup.js';
+import { AccountWorkScheduler } from './account-work-scheduler.js';
 import type { WorkbenchAuthority } from './authority.js';
 import type { ClientCommand } from './contracts.js';
 import {
@@ -36,6 +42,8 @@ import {
 } from './isolated-douyin-connector.js';
 import { MockAccountRuntime, type SharedMockModels } from './mock-account-runtime.js';
 import { OfficialChannelManager, type OfficialChannelManagerOptions } from './official-channel-manager.js';
+import { PlatformAutoSendStagger } from './reply-pipeline/platform-stagger.js';
+import { RuntimeEventBus } from './runtime-event-bus.js';
 import { type BrowserSlotScheduler, createAccountSlotScheduler, mergeAccountSlotStatus, startAccountSlotLifecycle, syncAccountControllerSlots } from './browser-slot-scheduler.js';
 import { attachFleetBrowserResources, detachFleetBrowserResources, type FleetBrowserResources } from '../observability/fleet-browser-resources.js';
 import { readAccountAvatarPreview, readAnalyticsSummary } from './service-guards.js';
@@ -112,8 +120,23 @@ export function auditPage(store: EventStore, page: number) {
   return { items, page };
 }
 
+export interface AccountControllerOptions {
+  readonly bus?: RuntimeEventBus | undefined;
+  readonly workScheduler?: AccountWorkScheduler | undefined;
+  readonly modelGate?: ModelConcurrencyGate | undefined;
+  readonly platformStagger?: PlatformAutoSendStagger | undefined;
+  readonly progressStore?: AccountCollectionProgressStore | undefined;
+}
+
 export class AccountController {
   readonly updates = new EventEmitter();
+  readonly bus: RuntimeEventBus;
+  readonly workScheduler: AccountWorkScheduler;
+  readonly modelGate: ModelConcurrencyGate;
+  readonly platformStagger: PlatformAutoSendStagger;
+  readonly progressStore: AccountCollectionProgressStore;
+  private readonly ownsWorkScheduler: boolean;
+  private abortingWorkerSends = false;
   private accountStore: AccountStore | null = null;
   private registry = new PlatformConnectorRegistry();
   private readonly temporary = new Map<AccountId, MockPlatformConnector>();
@@ -143,10 +166,30 @@ export class AccountController {
 
   constructor(private readonly events: EventStore, private readonly primary: PlatformConnector,
     private readonly now: () => number, private readonly primaryAuthority: WorkbenchAuthority,
-    private readonly sharedModels: () => SharedMockModels) {
+    private readonly sharedModels: () => SharedMockModels, options: AccountControllerOptions = {}) {
+    this.bus = options.bus ?? new RuntimeEventBus();
+    this.ownsWorkScheduler = !options.workScheduler;
+    this.workScheduler = options.workScheduler ?? new AccountWorkScheduler({
+      bus: this.bus, now, isEmergencyStopped: () => isEmergencyStopped(this.events),
+    });
+    this.modelGate = options.modelGate ?? new ModelConcurrencyGate({ perConnectionCap: 2, now });
+    this.platformStagger = options.platformStagger ?? new PlatformAutoSendStagger({ now });
+    this.progressStore = options.progressStore ?? new AccountCollectionProgressStore(events.db, now);
     this.registry.register(primary);
     this.slotScheduler = createAccountSlotScheduler(events, now,
       id => this.updates.emit('update', id, { event: 'status_updated' }), () => this.abortWorkerSends());
+  }
+
+  activePlatformAccountCount(platformId: string): number {
+    if (!this.storage) return 1;
+    const row = this.events.db.prepare("SELECT count(*) n FROM accounts WHERE platform=? AND status='ACTIVE'")
+      .get(platformId) as { n: number } | undefined;
+    return Math.max(1, row?.n ?? 1);
+  }
+
+  private triggerGlobalEmergencyStop(code: string, source: EmergencySource): void {
+    recordEmergencyStop(this.events, true, this.now(), code, source);
+    this.abortWorkerSends();
   }
 
   configurePrimaryLifecycle(hooks: { isIdle: () => boolean; prepareDelete: () => Promise<void> }): void {
@@ -171,6 +214,7 @@ export class AccountController {
 
   onGlobalEmergencyResumed(): void {
     this.slotScheduler.setEmergencyStopped(false);
+    this.bus.emit({ type: 'emergency_changed', stopped: false, at: this.now() });
     for (const [accountId, runtime] of this.webRuntimes) {
       if (this.recoveringWebAccounts.has(accountId)) continue;
       if (readAccountHolds({ accountId, db: this.events.db }).length > 0) continue;
@@ -192,7 +236,16 @@ export class AccountController {
       readAudit: auditPage,
       hasInFlightIntent: accountId => this.hasInFlightIntent(accountId),
       onRegistryChanged: () => this.rebuildRegistry(),
-    }, this.officialOptions);
+    }, {
+      bus: this.bus,
+      workScheduler: this.workScheduler,
+      progressStore: this.progressStore,
+      modelGate: this.modelGate,
+      platformStagger: this.platformStagger,
+      activePlatformAccountCount: platformId => this.activePlatformAccountCount(platformId),
+      onEmergencyTriggered: code => this.triggerGlobalEmergencyStop(code, 'AUTOMATIC_REPLY'),
+      ...this.officialOptions,
+    });
   }
 
   get schemaVersion(): number { return this.events.db.pragma('user_version', { simple: true }) as number; }
@@ -337,10 +390,17 @@ export class AccountController {
   }
 
   abortWorkerSends(): void {
-    this.slotScheduler.setEmergencyStopped(true);
-    if (this.primary instanceof IsolatedDouyinConnector) this.primary.abortInFlight();
-    this.officialManager?.onEmergencyStop();
-    for (const runtime of this.webRuntimes.values()) runtime.abortInFlight();
+    if (this.abortingWorkerSends) return;
+    this.abortingWorkerSends = true;
+    try {
+      this.slotScheduler.setEmergencyStopped(true);
+      if (this.primary instanceof IsolatedDouyinConnector) this.primary.abortInFlight();
+      this.officialManager?.onEmergencyStop();
+      for (const runtime of this.webRuntimes.values()) runtime.abortInFlight();
+      this.bus.emit({ type: 'emergency_changed', stopped: true, at: this.now() });
+    } finally {
+      this.abortingWorkerSends = false;
+    }
   }
 
   recheckWorkerSend(): void {
@@ -484,6 +544,21 @@ export class AccountController {
         const account = storage.getAccount(command.accountRef);
         requireSafe(account, 'ACCOUNT_NOT_FOUND');
         return this.official.disconnectTransport(account);
+      }
+      case 'setResourceTier': {
+        const account = storage.getAccount(command.accountRef);
+        requireSafe(account, 'ACCOUNT_NOT_FOUND');
+        requireSafe(account.status === 'ACTIVE', account.status === 'DISCONNECTED' ? 'ACCOUNT_DISCONNECTED' : 'ACCOUNT_NOT_ACTIVE');
+        requireSafe(isWebBrowserAccount(account), 'ACCOUNT_COMMAND_NOT_SUPPORTED');
+        const saved = new ResourceTierStore(this.events.db, this.now).save(account.id, {
+          tier: command.tier,
+          ...(command.maxIdleMs !== undefined ? { maxIdleMs: command.maxIdleMs } : {}),
+        });
+        this.syncActiveSlots();
+        this.bus.emit({ type: 'account_config_changed', accountId: account.id, scope: 'tier', at: this.now() });
+        this.updates.emit('update', account.id, { event: 'accounts_updated' });
+        this.updates.emit('update', account.id, { event: 'status_updated' });
+        return { ...saved, effectiveTier: this.slotScheduler.getSlot(account.id)?.tier ?? saved.tier };
       }
       case 'disconnectAccount': {
         return this.sequenceWebAccount(command.accountRef, async () => {
@@ -742,6 +817,15 @@ export class AccountController {
       sharedModels: this.sharedModels,
       emit: event => this.updates.emit('update', account.id, { event }),
       readAudit: auditPage,
+      parentStore: this.events,
+      bus: this.bus,
+      workScheduler: this.workScheduler,
+      slotScheduler: this.slotScheduler,
+      progressStore: this.progressStore,
+      modelGate: this.modelGate,
+      platformStagger: this.platformStagger,
+      activePlatformAccountCount: () => this.activePlatformAccountCount(account.platform),
+      onEmergencyTriggered: (code, source) => this.triggerGlobalEmergencyStop(code, source),
       ...this.webOptions,
     });
     this.registry.register(runtime.connector);
@@ -776,6 +860,7 @@ export class AccountController {
   close(): Promise<void> {
     if (this.closing) return this.closing;
     const task = (async () => {
+      if (this.ownsWorkScheduler) await this.workScheduler.close();
       await this.slotScheduler.close();
       await detachFleetBrowserResources(this.events.db, this.fleet, this.slotScheduler);
       const closing = [...this.temporary].map(([id, connector]) =>

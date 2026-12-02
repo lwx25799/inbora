@@ -1,16 +1,26 @@
 import type Database from 'better-sqlite3';
 import { dirname } from 'node:path';
+import type { ModelConcurrencyGate } from '../ai/model-concurrency-gate.js';
 import {
-  type AccountId, type AccountSummary,
+  WECHAT_KF_PLATFORM_ID, type AccountId, type AccountSummary,
 } from '../contracts/account.js';
 import { Blocked, requireSafe, type Channel } from '../core/contracts.js';
-import { SendCoordinator } from '../core/send-coordinator.js';
+import { shouldStopGlobally } from '../core/emergency-stop.js';
 import type { PlatformConnector } from '../platform/platform-connector.js';
 import type { WeChatKfCursorStore } from '../platform/wechat-kf/types.js';
+import type { AccountCollectionProgressStore } from '../storage/account-collection-progress.js';
 import { AutomationStore } from '../storage/automation-store.js';
 import { isEmergencyStopped } from '../storage/emergency-stop.js';
 import { ModelProviderStore } from '../storage/model-provider-store.js';
+import { readAccountCollectionConfig } from '../storage/resource-tier-store.js';
 import { EventStore } from '../storage/store.js';
+import {
+  AccountDialogLeaseTracker, DEFAULT_DIALOG_LEASE_RENEW_INTERVAL_MS, deliverAccountCommand,
+} from './account-runtime-primitives.js';
+import {
+  type AccountWorkScheduler, isAccountAutoReplyReady, observeSourceWithProgress,
+  resolveSharedModelState, runAccountAutoReplyTurn,
+} from './account-work-scheduler.js';
 import { WorkbenchAuthority } from './authority.js';
 import type { ClientCommand, SendParams } from './contracts.js';
 import { HumanFollowups } from './human-followup.js';
@@ -20,21 +30,35 @@ import { InboxSyncRunner } from './inbox-sync-runner.js';
 import type { SharedMockModels } from './mock-account-runtime.js';
 import { ModelProviderController } from './model-provider-controller.js';
 import { ModelRouteGuard } from './model-route-guard.js';
+import type { PlatformAutoSendStagger } from './reply-pipeline/platform-stagger.js';
+import type { RuntimeEventBus } from './runtime-event-bus.js';
 import {
   previewSendCommand, reconcileUncertainCommand, sendResultCommand, type DeliveryContext,
 } from './service-delivery.js';
 import {
-  clientError, dismissSuggestion, isReadOnlySidecarCommand,
-  readAccountAvatarPreview, readAnalyticsSummary, updateModelGrant,
+  clientError, dismissSuggestion, handleConfigWriteCommand, isReadOnlySidecarCommand,
+  readAccountAvatarPreview, readAnalyticsSummary, type ConfigWriteCommand,
 } from './service-guards.js';
-import { handleReplyPipelineCommand, assertPolicyCommandOutboundSafe } from './reply-pipeline-commands.js';
-import { handleAiRuntimeCommand, prepareSendMediaAttachment } from './ai-runtime-commands.js';
+import { handleReplyPipelineCommand } from './reply-pipeline-commands.js';
+import { handleAiRuntimeCommand } from './ai-runtime-commands.js';
 import { AccountAiFeaturesStore } from '../storage/account-ai-features.js';
 import { MediaAssetStore } from '../storage/media-asset-store.js';
 import { BUSINESS_TOOL_IDS } from '../contracts/ai-runtime.js';
-import type { SuggestionState } from './suggestion-eligibility.js';
 import { generateSuggestion } from './suggestion-generation.js';
 import { WorkbenchQueries } from './workbench-queries.js';
+
+export const DEFAULT_WECHAT_KF_POLL_INTERVAL_MS = 15_000;
+
+export interface OfficialAccountRuntimeOptions {
+  readonly parentStore?: EventStore | undefined;
+  readonly bus?: RuntimeEventBus | undefined;
+  readonly workScheduler?: AccountWorkScheduler | undefined;
+  readonly progressStore?: AccountCollectionProgressStore | undefined;
+  readonly modelGate?: ModelConcurrencyGate | undefined;
+  readonly platformStagger?: PlatformAutoSendStagger | undefined;
+  readonly activePlatformAccountCount?: (() => number) | undefined;
+  readonly onEmergencyTriggered?: ((code: string) => void) | undefined;
+}
 
 export type ParentOperator = ReturnType<WorkbenchAuthority['operator']>;
 
@@ -186,21 +210,23 @@ export class OfficialAccountRuntime {
   private readonly store: EventStore;
   private readonly authority: WorkbenchAuthority;
   private readonly automation: AutomationStore;
-  private readonly coordinator: SendCoordinator;
   private readonly queries: WorkbenchQueries;
   private readonly followups: HumanFollowups;
   private readonly humanReplies: HumanReplyWorkflow;
   private readonly sync: InboxSyncRunner;
   private readonly pending = new Set<Promise<unknown>>();
   private readonly modelPending = new Set<string>();
-  private readonly dialogs = new Map<string, { token: string; generation: number }>();
+  private readonly dialogs: AccountDialogLeaseTracker;
   private humanQueue: Promise<void> = Promise.resolve();
   private modelAbort = new AbortController();
+  private automaticAbort = new AbortController();
   private readonly stopAbort = new AbortController();
   private modelController?: { primary: ModelProviderController; scoped: ModelProviderController };
   private session?: { parentId: string; token: string; expiresAt: number };
   private closing = false;
   private inboxRevision = 0;
+  private lastLeaseRenewAt = 0;
+  private connectedAt = 0;
   private readonly runtimeRoot: string;
 
   constructor(
@@ -210,15 +236,18 @@ export class OfficialAccountRuntime {
     private readonly sharedModels: () => SharedMockModels,
     private readonly emit: (event: string) => void,
     private readonly readAudit: (store: EventStore, page: number) => unknown,
+    private readonly options: OfficialAccountRuntimeOptions = {},
   ) {
-    this.runtimeRoot = dirname(file);
-    const store = this.store = new EventStore(file, false, undefined, connector.accountId);
+    this.runtimeRoot = options.parentStore ? dirname(options.parentStore.db.name || file) : dirname(file);
+    const store = this.store = options.parentStore
+      ? EventStore.scopedView(options.parentStore, connector.accountId)
+      : new EventStore(file, false, undefined, connector.accountId);
     try {
       this.authority = new WorkbenchAuthority(store, now, connector.accountId);
       this.authority.recover();
       connector.bindStore(store);
-      this.automation = new AutomationStore(store, now);
-      this.coordinator = new SendCoordinator(store, connector.actor);
+      this.automation = new AutomationStore(store, now, connector.accountId);
+      this.dialogs = new AccountDialogLeaseTracker(this.authority);
       this.queries = new WorkbenchQueries(store, this.authority, connector);
       this.followups = new HumanFollowups(
         store, this.authority, connector, () => this.closing,
@@ -235,6 +264,7 @@ export class OfficialAccountRuntime {
         isClosing: () => this.closing, emit: event => this.updated(event),
         track: task => this.track(task), errorCode: clientError,
       });
+      this.registerWorkScheduler();
     } catch (error) {
       store.close();
       throw error;
@@ -252,20 +282,23 @@ export class OfficialAccountRuntime {
     for (const channel of this.connector.capabilities.channels) {
       await this.refreshCapability(channel);
     }
+    this.connectedAt = this.authority.now();
   }
 
   abortNow(reason = 'EMERGENCY_STOPPED'): void {
     if (!this.stopAbort.signal.aborted) {
       this.stopAbort.abort(new Blocked(reason));
     }
+    this.stopAutomaticReply(reason);
     this.sync.stop();
     this.modelAbort.abort(new Blocked(reason));
   }
 
   async close(): Promise<void> {
     this.closing = true;
+    this.options.workScheduler?.unregister(this.connector.accountId);
     this.abortNow('CLIENT_CLOSING');
-    this.dialogs.clear();
+    this.dialogs.close();
     this.modelController?.scoped.close();
     await Promise.allSettled([...this.pending]);
     try {
@@ -314,15 +347,6 @@ export class OfficialAccountRuntime {
     return task;
   }
 
-  private closeOtherDialogs(token: string, current: string | null): void {
-    for (const [id, dialog] of this.dialogs) {
-      if (id !== current && dialog.token === token) {
-        try { this.authority.release(token, id, dialog.generation); } catch { /* lease may have expired */ }
-        this.dialogs.delete(id);
-      }
-    }
-  }
-
   private updated(event: string): void {
     this.inboxRevision++;
     this.emit(event);
@@ -342,11 +366,178 @@ export class OfficialAccountRuntime {
     return this.modelController?.scoped ?? null;
   }
 
-  private modelState(shared = this.sharedModels()): SuggestionState {
-    return {
-      ...shared.state, recovering: false, modelBusy: this.modelPending.size > 0,
-      modelRoute: this.scopedModels(shared.models)?.guard ?? null,
-    };
+  private modelState(shared = this.sharedModels()) {
+    return resolveSharedModelState(shared, this.scopedModels(shared.models)?.guard ?? null, this.modelPending.size > 0, false);
+  }
+
+  private isConnected(allowDegraded = false): boolean {
+    const status = this.connector.transportStatus?.();
+    if (status?.transport === 'official_api') {
+      if (status.state === 'CONNECTED') return true;
+      if (!allowDegraded) return false;
+      return status.state === 'DEGRADED'
+        || (this.connector.platformId === WECHAT_KF_PLATFORM_ID && status.state === 'ERROR');
+    }
+    return this.connector.resourceIdentity().open;
+  }
+
+  private autoReplyReady(shared = this.sharedModels()): boolean {
+    return isAccountAutoReplyReady({
+      store: this.store,
+      automation: this.automation,
+      models: this.scopedModels(shared.models),
+      keyPresent: shared.state.keyPresent,
+      modelId: shared.state.settings.model,
+    });
+  }
+
+  private wechatKfIntervalMs(): number | null {
+    if (this.connector.platformId !== WECHAT_KF_PLATFORM_ID) return null;
+    try {
+      const cfg = readAccountCollectionConfig(this.store.db, this.connector.accountId);
+      if (cfg) return cfg.inbox ? Math.max(1_000, cfg.dmIntervalMs) : null;
+    } catch {
+      // Fallback to default official poll cadence if collection config cannot be read.
+    }
+    return DEFAULT_WECHAT_KF_POLL_INTERVAL_MS;
+  }
+
+  private wechatKfNextDueAt(): number | null {
+    const intervalMs = this.wechatKfIntervalMs();
+    if (intervalMs === null) return null;
+    const progress = this.options.progressStore?.get(this.connector.accountId, 'official_sync');
+    if (progress) return progress.nextAt;
+    return this.isConnected(true) && this.connectedAt > 0 ? this.connectedAt + intervalMs : null;
+  }
+
+  private registerWorkScheduler(): void {
+    const scheduler = this.options.workScheduler;
+    if (!scheduler) return;
+    const accountId = this.connector.accountId;
+    const isKf = this.connector.platformId === WECHAT_KF_PLATFORM_ID;
+    scheduler.register({
+      accountId,
+      platformId: this.connector.platformId,
+      transport: 'official_api',
+      effectiveTier: null,
+      configuredTier: null,
+      hibernating: false,
+      getPulseState: () => {
+        const progress = isKf ? this.options.progressStore?.get(accountId, 'official_sync') : null;
+        return {
+          effectiveTier: null,
+          configuredTier: null,
+          hibernating: false,
+          autoReplyReady: this.isConnected() && this.autoReplyReady(),
+          ...(isKf
+            ? {
+                ...(progress ? { lastSuccessAt: progress.lastSuccess, lastError: progress.lastError } : {}),
+                nextPollAt: progress ? progress.nextAt : null,
+              }
+            : { nextPollAt: null }),
+        };
+      },
+      works: {
+        leaseRenew: {
+          canRun: () => !this.closing && this.dialogs.hasAny(),
+          nextDueAt: () => (this.dialogs.hasAny() ? this.lastLeaseRenewAt + DEFAULT_DIALOG_LEASE_RENEW_INTERVAL_MS : null),
+          run: async () => {
+            this.dialogs.renewAll();
+            this.lastLeaseRenewAt = this.authority.now();
+          },
+        },
+        autoReply: {
+          canRun: () => !this.closing
+            && !isEmergencyStopped(this.store)
+            && this.isConnected()
+            && this.authority.mode() === 'LIMITED_AUTO'
+            && !this.authority.paused()
+            && !this.modelPending.size
+            && this.autoReplyReady(),
+          run: async () => {
+            const shared = this.sharedModels();
+            return await runAccountAutoReplyTurn({
+              store: this.store,
+              authority: this.authority,
+              automation: this.automation,
+              browser: this.connector,
+              models: this.scopedModels(shared.models),
+              provider: shared.provider,
+              humanReplies: this.humanReplies,
+              modelPending: this.modelPending,
+              automaticSignal: this.automaticAbort.signal,
+              modelSignal: AbortSignal.any([shared.signal, shared.models?.signal ?? shared.signal, this.modelAbort.signal]),
+              isClosing: () => this.closing,
+              keyPresent: shared.state.keyPresent,
+              settings: () => shared.state.settings,
+              knowledgeContext: (event, queryText) => (shared.knowledge.available()
+                ? shared.knowledge.context(event.accountId, event.channel, queryText ?? event.text)
+                : null),
+              updated: () => this.updated('inbox_updated'),
+              stop: code => {
+                this.stopAutomaticReply(code);
+                this.options.onEmergencyTriggered?.(code);
+              },
+              statusUpdated: () => this.emit('status_updated'),
+              modelGate: this.options.modelGate,
+              platformStagger: this.options.platformStagger,
+              activePlatformAccountCount: this.options.activePlatformAccountCount,
+            });
+          },
+        },
+        ...(isKf
+          ? {
+              collect: {
+                canRun: () => !this.closing
+                  && !isEmergencyStopped(this.store)
+                  && this.isConnected(true)
+                  && this.wechatKfIntervalMs() !== null,
+                nextDueAt: () => this.wechatKfNextDueAt(),
+                run: async signal => {
+                  const intervalMs = this.wechatKfIntervalMs();
+                  if (intervalMs === null) return;
+                  try {
+                    await observeSourceWithProgress({
+                      store: this.store,
+                      connector: this.connector,
+                      source: 'dm',
+                      intervalMs,
+                      signal,
+                      stopSignal: this.stopAbort.signal,
+                      now: this.authority.now,
+                      isClosing: () => this.closing,
+                      progressStore: this.options.progressStore,
+                      bus: this.options.bus,
+                      busSource: 'official_sync',
+                      onUpdated: () => this.updated('inbox_updated'),
+                    });
+                    return { nextWakeAtMs: this.authority.now() + intervalMs };
+                  } catch (error) {
+                    const code = clientError(error);
+                    if (!signal.aborted && !this.stopAbort.signal.aborted && !this.closing && !isEmergencyStopped(this.store) && shouldStopGlobally(code)) {
+                      this.options.onEmergencyTriggered?.(code);
+                    }
+                    throw error;
+                  }
+                },
+              },
+            }
+          : {}),
+      },
+    });
+  }
+
+  private stopAutomaticReply(reason = 'MANUAL_PAUSE'): void {
+    if (!this.automaticAbort.signal.aborted) {
+      this.automaticAbort.abort(new Blocked(reason));
+    }
+  }
+
+  private resetAutomaticAbort(force = false): void {
+    if (this.closing || isEmergencyStopped(this.store)) return;
+    if (force || this.automaticAbort.signal.aborted) {
+      this.automaticAbort = new AbortController();
+    }
   }
 
   private abortModel(): void {
@@ -400,10 +591,21 @@ export class OfficialAccountRuntime {
       case 'getStatus':
         for (const channel of connector.capabilities.channels) await this.refreshCapability(channel);
         return this.status(token);
-      case 'observe':
+      case 'observe': {
         requireSafe(!isEmergencyStopped(store), 'EMERGENCY_STOPPED');
+        const startedAt = authority.now();
         await this.sync.observe(token, c.source, this.stopAbort.signal);
+        const intervalMs = this.wechatKfIntervalMs();
+        if (c.source === 'dm' && intervalMs !== null) {
+          const finishedAt = authority.now();
+          this.options.progressStore?.recordSuccess(this.connector.accountId, 'official_sync', {
+            intervalMs,
+            elapsedMs: Math.max(0, finishedAt - startedAt),
+            now: finishedAt,
+          });
+        }
         return this.status(token);
+      }
       case 'syncInbox':
         requireSafe(!isEmergencyStopped(store), 'EMERGENCY_STOPPED');
         authority.operator(token, 'CONTROL');
@@ -422,7 +624,7 @@ export class OfficialAccountRuntime {
       case 'openHumanDialog': {
         authority.operator(token, 'EDIT');
         authority.select(token, c.eventId, c.selectionId);
-        this.closeOtherDialogs(token, c.eventId);
+        this.dialogs.closeOthers(token, c.eventId);
         const event = store.event(c.eventId);
         if (
           c.editing !== false &&
@@ -433,14 +635,13 @@ export class OfficialAccountRuntime {
           const owner = current.operator_id === authority.operator(token).id && current.lease_expires_at > authority.now()
             ? current
             : authority.claim(token, c.eventId, current.generation);
-          this.dialogs.set(c.eventId, { token, generation: owner.generation });
+          this.dialogs.track(c.eventId, token, owner.generation);
         }
         this.emit('takeover_updated');
         return this.thread(token, c.eventId);
       }
       case 'closeHumanDialog':
-        authority.release(token, c.eventId, c.generation);
-        this.dialogs.delete(c.eventId);
+        this.dialogs.release(token, c.eventId, c.generation);
         this.emit('takeover_updated');
         return this.thread(token, c.eventId);
       case 'sendHumanReply': {
@@ -465,7 +666,7 @@ export class OfficialAccountRuntime {
         return this.followups.result(token, c.commandId);
       }
       case 'selectTarget':
-        this.closeOtherDialogs(token, c.eventId);
+        this.dialogs.closeOthers(token, c.eventId);
         authority.select(token, c.eventId, c.selectionId);
         return { selected: true };
       case 'claimHuman': {
@@ -476,8 +677,7 @@ export class OfficialAccountRuntime {
       case 'renewHuman':
         return authority.renew(token, c.eventId, c.generation);
       case 'releaseHuman':
-        authority.release(token, c.eventId, c.generation);
-        this.dialogs.delete(c.eventId);
+        this.dialogs.release(token, c.eventId, c.generation);
         this.emit('takeover_updated');
         return { released: true };
       case 'saveDraft': {
@@ -490,6 +690,7 @@ export class OfficialAccountRuntime {
         const models = this.scopedModels(shared.models);
         return generateSuggestion({
           store, authority, automation: this.automation, models, provider: shared.provider, pending: this.modelPending,
+          ...(this.options.modelGate ? { modelGate: this.options.modelGate } : {}),
           state: () => { checkOperator(); return this.modelState(); },
           signal: () => AbortSignal.any([shared.signal, shared.models?.signal ?? shared.signal, this.modelAbort.signal]),
           knowledgeContext: event => shared.knowledge.available() ? shared.knowledge.context(event.accountId, event.channel, event.text) : null,
@@ -502,17 +703,57 @@ export class OfficialAccountRuntime {
         return result;
       }
       case 'setModelGrant':
-        updateModelGrant(token, c, {
-          authority, automation: this.automation,
-          models: this.scopedModels(this.sharedModels().models), abortModel: () => this.abortModel(),
+      case 'setReplyPolicy':
+      case 'enableReplyPolicy':
+      case 'setAutomaticReply':
+      case 'setMode': {
+        const enablesAuto = (c.command === 'setMode' && c.mode === 'LIMITED_AUTO')
+          || (c.command === 'setAutomaticReply' && c.enabled)
+          || c.command === 'enableReplyPolicy';
+        if (enablesAuto) {
+          requireSafe(this.isConnected(), 'OFFICIAL_CHANNEL_NOT_CONNECTED');
+        }
+        const shared = this.sharedModels();
+        const result = await handleConfigWriteCommand(token, c as ConfigWriteCommand, {
+          store,
+          authority,
+          automation: this.automation,
+          root: this.runtimeRoot,
+          isClosing: () => this.closing,
+          getSettings: () => shared.state.settings,
+          setSettings: () => {},
+          models: this.scopedModels(shared.models),
+          abortModel: () => this.abortModel(),
+          stopAutomaticReply: reason => this.stopAutomaticReply(reason),
+          resetAutomaticAbort: force => this.resetAutomaticAbort(force),
+          cancelCollector: () => {},
+          emit: event => this.emit(event),
+          status: t => this.status(t),
         });
+        this.options.bus?.emit({
+          type: 'account_config_changed',
+          accountId: this.connector.accountId,
+          scope: 'policy',
+          at: authority.now(),
+        });
+        if (enablesAuto) {
+          this.options.workScheduler?.wake(this.connector.accountId, 'autoReply', authority.now());
+        }
+        return result;
+      }
+      case 'configureCollection': {
+        authority.requireGuiControl(token);
+        this.automation.configureCollection(c.settings);
+        this.options.bus?.emit({
+          type: 'account_config_changed',
+          accountId: this.connector.accountId,
+          scope: 'collection',
+          at: authority.now(),
+        });
+        this.options.workScheduler?.wake(this.connector.accountId, 'collect', authority.now());
         this.emit('status_updated');
         return this.status(token);
-      case 'setMode':
-        requireSafe(c.mode !== 'LIMITED_AUTO', 'ACCOUNT_COMMAND_NOT_SUPPORTED');
-        authority.setMode(token, c.mode);
-        this.emit('status_updated');
-        return this.status(token);
+      }
       case 'previewSend':
         requireSafe(!isEmergencyStopped(store), 'EMERGENCY_STOPPED');
         authority.operator(token, 'SEND');
@@ -533,7 +774,16 @@ export class OfficialAccountRuntime {
       case 'resume':
         if (c.command === 'resume') requireSafe(!isEmergencyStopped(store), 'EMERGENCY_STOPPED');
         authority.pause(token, c.eventId, c.command === 'pause');
-        if (c.command === 'pause' && c.eventId === null) this.abortModel();
+        if (c.command === 'pause' && c.eventId === null) {
+          this.stopAutomaticReply('MANUAL_PAUSE');
+          this.abortModel();
+        }
+        if (c.command === 'resume' && c.eventId === null) {
+          if (authority.mode() === 'LIMITED_AUTO') {
+            this.resetAutomaticAbort(false);
+            this.options.workScheduler?.wake(this.connector.accountId, 'autoReply', authority.now());
+          }
+        }
         this.emit('takeover_updated');
         this.emit('send_status_updated');
         return this.status(token);
@@ -568,36 +818,20 @@ export class OfficialAccountRuntime {
   }
 
   private async deliver(token: string, id: string, p: SendParams, checkOperator?: () => void): Promise<void> {
-    const { store, authority, connector } = this;
-    const { payload } = store.event(p.eventId);
-    const epoch = connector.ownerEpoch;
-    let dispose: (() => void | Promise<void>) | undefined;
-    try {
-      const media = prepareSendMediaAttachment(store, this.runtimeRoot, p);
-      const handle = await connector.adapter(payload, store, this.stopAbort.signal);
-      dispose = handle.dispose;
-      const guard = authority.dispatchGuard(token, id, () => connector.identity(payload.channel));
-      const active = () => {
-        checkOperator?.();
-        requireSafe(!this.closing, 'CLIENT_CLOSING');
-        requireSafe(!isEmergencyStopped(store), 'EMERGENCY_STOPPED');
-        requireSafe(connector.ownerEpoch === epoch, 'BROWSER_CLOSED');
-      };
-      const outcome = await this.coordinator.send(p.draftId, handle.adapter, true, {
-        ...guard,
-        check: () => { active(); assertPolicyCommandOutboundSafe(store, id, store.event(p.eventId), p.text, authority.now); guard.check(); },
-        beforeSubmit: intentId => { active(); guard.beforeSubmit(intentId); },
-      }, media);
-      const receipt = store.receiptForEvent(p.eventId) as { proof_ref: string } | undefined;
-      authority.finish(id, outcome, outcome === 'UNCERTAIN' ? receipt?.proof_ref ?? null : null);
-    } catch (error) {
-      const intentId = authority.command(id).intent_id;
-      const receipt = store.receiptForEvent(p.eventId) as { result: string } | undefined;
-      authority.finish(id, intentId ? receipt?.result ?? 'UNCERTAIN' : 'FAILED_BEFORE_CLICK', clientError(error));
-      if (!intentId && store.draft(p.draftId).status === 'APPROVED') store.invalidateApproval(p.draftId);
-    } finally {
-      await dispose?.();
-      this.updated('send_status_updated');
-    }
+    const isAutomatic = Boolean(this.store.db.prepare('SELECT 1 FROM policy_commands WHERE command_id=?').get(id));
+    await deliverAccountCommand({
+      store: this.store,
+      authority: this.authority,
+      browser: this.connector,
+      mediaRoot: this.runtimeRoot,
+      isClosing: () => this.closing,
+      emit: this.emit,
+      errorCode: clientError,
+      signal: isAutomatic ? AbortSignal.any([this.stopAbort.signal, this.automaticAbort.signal]) : this.stopAbort.signal,
+      checkOperator,
+      refreshIdentity: false,
+      completeTrialOnConfirm: false,
+      onPerformance: false,
+    }, token, id, p);
   }
 }

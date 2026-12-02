@@ -4,6 +4,7 @@ import {digest,requireSafe,validText,type Channel} from '../core/contracts.js';
 import type {AiSettings} from '../app/contracts.js';
 import type {EventStore} from '../storage/store.js';
 import {callBusinessModel,modelCallFailureReason,type BoundModelCall} from '../ai/business-model-call.js';
+import type {ModelConcurrencyGate} from '../ai/model-concurrency-gate.js';
 import {buildReplySystemPrompt,classifyModelFailure} from '../ai/reply-style.js';
 import {ReplyKnowledgeStore} from './store.js';
 import type {OnnxEmbeddingManager} from './embedding-engine.js';
@@ -14,6 +15,7 @@ export type LearningPurpose='PERSONA_ANALYSIS'|'PERSONA_MERGE'|'SANDBOX_REPLY'|'
 export interface LearningModelContext {
   store:EventStore;settings:AiSettings;key:string;accountId:string;allowedChannels:readonly Channel[];signal?:AbortSignal;
   embeddingManager?:OnnxEmbeddingManager;
+  gate?:ModelConcurrencyGate|undefined;
   route?(purpose:LearningPurpose):BoundModelCall;
   check(requiredCalls?:number):void;reserve(callId:string,purpose:LearningPurpose):void;
 }
@@ -69,6 +71,7 @@ export class LearningModelService {
       return await callBusinessModel({
         store:context.store,purpose:input.purpose,model:context.settings.model,key:context.key,
         transport:this.transport,signal:context.signal,binding:context.route?.(input.purpose),taskId:input.taskId,
+        priority:'UTILITY',...(context.gate?{gate:context.gate}:{}),
         messages:[{role:'system',content:input.system},{role:'user',content:JSON.stringify(input.data)}],
         check:()=>context.check(0),reserve:id=>context.reserve(id,input.purpose),linkReservedCall:id=>{
           if(input.taskId&&input.batchIndex!==undefined)context.store.db.prepare('UPDATE k_learning_batches SET call_id=? WHERE task_id=? AND batch_index=?')
