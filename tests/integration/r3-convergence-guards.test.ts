@@ -233,9 +233,11 @@ test('R3 #2/#3/#4/#5: rotating web runtime prevents duplicate sync slot leak, ga
   await finishPromise;
   expect(slotScheduler.isBusy(secXhsId)).toBe(false);
 
-  // R3 #4: WebPlatformWorkerConnector.finishLoginRecovery checks assertNoUnsavedInput before closing headed browser
+  // R3 #4: WebPlatformWorkerConnector beginLoginRecovery & finishLoginRecovery check assertNoUnsavedInput before closing headed browser
   const host = (runtimeAny.connector as unknown as { host: BrowserWorkerHost }).host;
   await runtimeAny.connector.beginLoginRecovery(true);
+  vi.spyOn(host, 'assertNoUnsavedInput').mockRejectedValueOnce(new Blocked('BROWSER_HAS_HUMAN_INPUT'));
+  await expect(runtimeAny.connector.beginLoginRecovery(true)).rejects.toThrow('BROWSER_HAS_HUMAN_INPUT');
   vi.spyOn(host, 'assertNoUnsavedInput').mockRejectedValueOnce(new Blocked('BROWSER_HAS_HUMAN_INPUT'));
   await expect(runtimeAny.connector.finishLoginRecovery()).rejects.toThrow('BROWSER_HAS_HUMAN_INPUT');
   expect(runtimeAny.connector.loginRecovery).toBe(true);

@@ -312,7 +312,7 @@ export class WebPlatformWorkerConnector implements PlatformConnector {
     requireSafe(!this.closing, 'BROWSER_CLOSED');
     check?.();
     signal?.throwIfAborted();
-    if (this.resourceIdentity().open && this.activeBrowserMode !== 'headed') {
+    if (this.resourceIdentity().open) {
       await this.host.assertNoUnsavedInput();
       check?.();
       signal?.throwIfAborted();
