@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type { Page } from 'playwright';
 import type { DmReplyMapping } from '../config/site-mapping.js';
 import {DEFAULT_ACCOUNT_ID,type AccountId} from '../contracts/account.js';
-import { digest, dmClockToleranceMs, eventBinding, isStrong, isManualMediaCandidate, proofTimeValid, requireSafe, targetKey, validText,
+import { Blocked, digest, dmClockToleranceMs, eventBinding, isStrong, isManualMediaCandidate, proofTimeValid, requireSafe, targetKey, validText,
   type InboundEvent, type ReplyAdapter, type SendProof, type TargetSnapshot } from '../core/contracts.js';
 import { ObservedReader } from './observed-reader.js';
 import {SubmissionResponse,type SubmissionAck} from './submission-response.js';
@@ -639,7 +639,25 @@ export class ObservedDmReply implements ReplyAdapter {
     // A serverId can coexist with a temporary local createdAt. Require a fresh page model.
     this.readbackStage='EMPTY_EDITOR';requireSafe((await this.frame(event,'proofs')).editorText==='','NATIVE_REPLY_EXISTING_DRAFT');
     if(ack)requireSafe(this.submission!.expectRefresh(ack),'NATIVE_REPLY_ACK_REVOKED');
-    this.readbackStage='REFRESH';await Promise.all([this.page.waitForNavigation({waitUntil:'domcontentloaded',timeout:15_000}),this.frame(event,'refresh')]);
+    this.readbackStage='REFRESH';
+    const readonlySignal=!hasBaseline?this.options.readonlySignal:undefined;
+    if(readonlySignal){
+      requireSafe(!readonlySignal.aborted,'VERIFICATION_CANCELLED');
+      const nav=this.page.waitForNavigation({waitUntil:'domcontentloaded',timeout:15_000});
+      void nav.catch(()=>{});
+      await this.frame(event,'refresh');
+      await new Promise<unknown>((resolve,reject)=>{
+        if(readonlySignal.aborted){reject(new Blocked('VERIFICATION_CANCELLED'));return;}
+        const onAbort=()=>reject(new Blocked('VERIFICATION_CANCELLED'));
+        readonlySignal.addEventListener('abort',onAbort,{once:true});
+        nav.then(
+          value=>{readonlySignal.removeEventListener('abort',onAbort);resolve(value);},
+          error=>{readonlySignal.removeEventListener('abort',onAbort);reject(error);},
+        );
+      });
+    }else{
+      await Promise.all([this.page.waitForNavigation({waitUntil:'domcontentloaded',timeout:15_000}),this.frame(event,'refresh')]);
+    }
     const index=this.mapping.observation.peers.findIndex(p=>p.uid===event.actorId&&p.conversationId===event.conversationId);
     requireSafe(index>=0,'NATIVE_REPLY_SCOPE_REQUIRED');
     this.readbackStage='RESELECT';await new ObservedReader(this.page,this.mapping.observation,undefined,this.options.readonlySignal,this.accountId).dm(index,this.mapping.observation.peers[index],true);

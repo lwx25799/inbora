@@ -83,7 +83,7 @@ export class WorkerDouyinOps {
     if (source === 'notifications') {
       if (index > 0) return null;
       const mapping = await this.loaders.loadMapping(root);
-      const page = await lifecycle.pageFor('COMMENT_NOTIFICATION', mapping.origin);
+      const page = await lifecycle.pageFor('COMMENT_NOTIFICATION', mapping.origin, 'reply', readSignal);
       const adapter = new DomAdapter(page, 'COMMENT_NOTIFICATION', mapping, undefined, accountId);
       try { return { ...await adapter.observeNotifications(), scope: source, ownId: mapping.ownId }; }
       finally { adapter.dispose(); }
@@ -93,7 +93,7 @@ export class WorkerDouyinOps {
     requireSafe(mapping, 'OBSERVATION_MAPPING_REQUIRED');
     const item = source === 'dm' ? mapping.peers[index] : mapping.works[index];
     if (!item) return null;
-    const page = await lifecycle.pageFor(source === 'dm' ? 'DIRECT_MESSAGE' : 'COMMENT_NOTIFICATION', mapping.entryUrl);
+    const page = await lifecycle.pageFor(source === 'dm' ? 'DIRECT_MESSAGE' : 'COMMENT_NOTIFICATION', mapping.entryUrl, 'reply', readSignal);
     const reader = new ObservedReader(page, mapping, undefined, readSignal, accountId);
     const batch = source === 'dm' ? await reader.dm(index) : await reader.comments(index);
     const scope = 'conversationId' in item ? item.conversationId : `work:${item.id}`;
@@ -112,21 +112,21 @@ export class WorkerDouyinOps {
       : await this.loaders.loadCommentReplyMapping(root);
     if (replyMapping) {
       requireSafe(!ownId || ownId === replyMapping.observation.self.uid, 'ACCOUNT_CHANGED');
-      const page = await lifecycle.pageFor(channel, replyMapping.observation.entryUrl);
+      const page = await lifecycle.pageFor(channel, replyMapping.observation.entryUrl, 'reply', readSignal);
       await new ObservedReader(page, replyMapping.observation, undefined, readSignal).guard();
       return { ownId: replyMapping.observation.self.uid, mappingDigest: digest(replyMapping), browserVersion: lifecycle.browserVersion() };
     }
     const observation = await this.loaders.loadObservationMapping(root);
     if (observation) {
       requireSafe(!ownId || ownId === observation.self.uid, 'ACCOUNT_CHANGED');
-      const page = await lifecycle.pageFor(channel, observation.entryUrl);
+      const page = await lifecycle.pageFor(channel, observation.entryUrl, 'reply', readSignal);
       await new ObservedReader(page, observation, undefined, readSignal).guard();
       return { ownId: observation.self.uid, mappingDigest: digest(observation), browserVersion: lifecycle.browserVersion() };
     }
     const siteMapping = await this.ignoreMissingSiteMapping(root);
     if (!siteMapping) return null;
     requireSafe(!ownId || ownId === siteMapping.ownId, 'ACCOUNT_CHANGED');
-    const page = await lifecycle.pageFor(channel, siteMapping.origin);
+    const page = await lifecycle.pageFor(channel, siteMapping.origin, 'reply', readSignal);
     const adapter = new DomAdapter(page, channel, siteMapping);
     try {
       await adapter.guard();
@@ -201,7 +201,7 @@ export class WorkerDouyinOps {
     let page: Page | undefined;
     let adapter: (PlatformReplyAdapter & { dispose?: () => void | Promise<void> }) | undefined;
     try {
-      page = await lifecycle.pageFor(event.channel, entryUrl, 'verify');
+      page = await lifecycle.pageFor(event.channel, entryUrl, 'verify', readSignal);
       requireSafe(await hasNoUnsavedHumanInput(page), 'OBSERVATION_EXISTING_HUMAN_INPUT');
       adapter = buildAdapter(page);
       const proof = await readExistingReply(adapter, event, text, notBefore, contextDigest);
@@ -232,7 +232,7 @@ export class WorkerDouyinOps {
     const mapping = await this.loaders.loadObservationMapping(root);
     requireSafe(mapping, 'OBSERVATION_MAPPING_REQUIRED');
     requireSafe(mapping.self.uid === ownId, 'ACCOUNT_CHANGED');
-    const page = await lifecycle.pageFor('DIRECT_MESSAGE', mapping.entryUrl);
+    const page = await lifecycle.pageFor('DIRECT_MESSAGE', mapping.entryUrl, 'reply', readSignal);
     requireSafe(await hasNoUnsavedHumanInput(page), 'OBSERVATION_EXISTING_HUMAN_INPUT');
     const reader = new ObservedReader(page, mapping, undefined, readSignal, event.accountId);
     const matchesPeer = (peer: DiscoveredPeer) => peer.conversationId === event.conversationId

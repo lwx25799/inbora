@@ -13,6 +13,8 @@ export type PersistentLaunchOptions = NonNullable<Parameters<typeof chromium.lau
  */
 export const EDGE_DISABLE_WINDOW_TAB_MANAGER_FLAG = 'edge-window-tab-manager@2';
 const EDGE_WINDOW_TAB_MANAGER_PREFIX = 'edge-window-tab-manager@';
+const TRANSIENT_FS_RETRY_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
+const DEFAULT_FS_RETRY_DELAYS_MS = [40, 80, 160] as const;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -24,7 +26,6 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  * Best-effort: never blocks browser launch if the file is malformed or inaccessible.
  */
 export async function prepareEdgeProfileForLaunch(profileDir: string): Promise<void> {
-  let temporary: string | undefined;
   try {
     let dirStat;
     try {
@@ -37,54 +38,68 @@ export async function prepareEdgeProfileForLaunch(profileDir: string): Promise<v
     if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return;
 
     const localStatePath = join(profileDir, 'Local State');
-    let state: Record<string, unknown> = {};
-    try {
-      const fileStat = await lstat(localStatePath);
-      if (!fileStat.isFile() || fileStat.isSymbolicLink()) return;
-      const parsed: unknown = JSON.parse(await readFile(localStatePath, 'utf8'));
-      if (!isPlainObject(parsed)) return;
-      state = parsed;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return;
+    for (let attempt = 0; ; attempt++) {
+      let temporary: string | undefined;
+      try {
+        let state: Record<string, unknown> = {};
+        try {
+          const fileStat = await lstat(localStatePath);
+          if (!fileStat.isFile() || fileStat.isSymbolicLink()) return;
+          const parsed: unknown = JSON.parse(await readFile(localStatePath, 'utf8'));
+          if (!isPlainObject(parsed)) return;
+          state = parsed;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException | undefined)?.code;
+          if (code && TRANSIENT_FS_RETRY_CODES.has(code)) throw error;
+          if (code !== 'ENOENT') return;
+        }
+
+        let browser: Record<string, unknown>;
+        if (state.browser === undefined) {
+          browser = {};
+          state.browser = browser;
+        } else if (isPlainObject(state.browser)) {
+          browser = state.browser;
+        } else {
+          return;
+        }
+
+        let experiments: unknown[];
+        if (browser.enabled_labs_experiments === undefined) {
+          experiments = [];
+        } else if (Array.isArray(browser.enabled_labs_experiments)) {
+          experiments = browser.enabled_labs_experiments;
+        } else {
+          return;
+        }
+
+        const matching = experiments.filter(
+          (item): item is string => typeof item === 'string' && item.startsWith(EDGE_WINDOW_TAB_MANAGER_PREFIX),
+        );
+        if (matching.length === 1 && matching[0] === EDGE_DISABLE_WINDOW_TAB_MANAGER_FLAG) return;
+
+        browser.enabled_labs_experiments = [
+          ...experiments.filter(item => !(typeof item === 'string' && item.startsWith(EDGE_WINDOW_TAB_MANAGER_PREFIX))),
+          EDGE_DISABLE_WINDOW_TAB_MANAGER_FLAG,
+        ];
+
+        temporary = join(profileDir, `.Local State.${randomUUID()}.tmp`);
+        await writeFile(temporary, JSON.stringify(state), { flag: 'wx', mode: 0o600 });
+        await rename(temporary, localStatePath);
+        temporary = undefined;
+        return;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        if (!code || !TRANSIENT_FS_RETRY_CODES.has(code) || attempt >= DEFAULT_FS_RETRY_DELAYS_MS.length) {
+          return;
+        }
+        await new Promise(resolve => setTimeout(resolve, DEFAULT_FS_RETRY_DELAYS_MS[attempt]!));
+      } finally {
+        if (temporary) await unlink(temporary).catch(() => {});
+      }
     }
-
-    let browser: Record<string, unknown>;
-    if (state.browser === undefined) {
-      browser = {};
-      state.browser = browser;
-    } else if (isPlainObject(state.browser)) {
-      browser = state.browser;
-    } else {
-      return;
-    }
-
-    let experiments: unknown[];
-    if (browser.enabled_labs_experiments === undefined) {
-      experiments = [];
-    } else if (Array.isArray(browser.enabled_labs_experiments)) {
-      experiments = browser.enabled_labs_experiments;
-    } else {
-      return;
-    }
-
-    const matching = experiments.filter(
-      (item): item is string => typeof item === 'string' && item.startsWith(EDGE_WINDOW_TAB_MANAGER_PREFIX),
-    );
-    if (matching.length === 1 && matching[0] === EDGE_DISABLE_WINDOW_TAB_MANAGER_FLAG) return;
-
-    browser.enabled_labs_experiments = [
-      ...experiments.filter(item => !(typeof item === 'string' && item.startsWith(EDGE_WINDOW_TAB_MANAGER_PREFIX))),
-      EDGE_DISABLE_WINDOW_TAB_MANAGER_FLAG,
-    ];
-
-    temporary = join(profileDir, `.Local State.${randomUUID()}.tmp`);
-    await writeFile(temporary, JSON.stringify(state), { flag: 'wx', mode: 0o600 });
-    await rename(temporary, localStatePath);
-    temporary = undefined;
   } catch {
     /* Best-effort: never block browser launch if Local State cannot be preconfigured. */
-  } finally {
-    if (temporary) await unlink(temporary).catch(() => {});
   }
 }
 

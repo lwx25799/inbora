@@ -376,11 +376,19 @@ export class WebAccountRuntime {
     this.douyinBrowser?.clearAccountChangedOnResume();
   }
 
+  abortReads(): void {
+    this.verification.cancel();
+    if ('abortReads' in this.connector && typeof this.connector.abortReads === 'function') {
+      this.connector.abortReads();
+    }
+  }
+
   async close(): Promise<void> {
     this.closing = true;
     this.options.workScheduler?.unregister(this.store.accountId);
     this.releaseSyncSlotLease();
     this.abortInFlight('CLIENT_CLOSING');
+    this.abortReads();
     this.dialogs.close();
     this.modelController?.scoped.close();
     await this.verification.close();

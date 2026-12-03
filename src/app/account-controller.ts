@@ -433,6 +433,12 @@ export class AccountController {
     }
   }
 
+  abortWorkerReads(): void {
+    this.slotScheduler.abortActive();
+    if (this.primary instanceof IsolatedDouyinConnector) this.primary.abortReads();
+    for (const runtime of this.webRuntimes.values()) runtime.abortReads();
+  }
+
   recheckWorkerSend(): void {
     if (this.primary instanceof IsolatedDouyinConnector) this.primary.recheckInFlight();
     for (const runtime of this.webRuntimes.values()) runtime.recheckInFlight();
@@ -890,7 +896,9 @@ export class AccountController {
   close(): Promise<void> {
     if (this.closing) return this.closing;
     const task = (async () => {
-      if (this.ownsWorkScheduler) await this.workScheduler.close();
+      const workClosed = this.ownsWorkScheduler ? this.workScheduler.close() : Promise.resolve();
+      this.abortWorkerReads();
+      await workClosed;
       await this.slotScheduler.close();
       await detachFleetBrowserResources(this.events.db, this.fleet, this.slotScheduler);
       const closing = [...this.temporary].map(([id, connector]) =>

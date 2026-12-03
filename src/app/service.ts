@@ -913,7 +913,11 @@ export class ClientService {
     this.closing = true;
     unregisterSchedulerDiagnostics(this.store.db);
     while (this.unsubscribes.length > 0) this.unsubscribes.pop()!();
-    await this.workScheduler.close();
+    this.collector?.cancel();
+    this.verification?.cancel();
+    const workClosed = this.workScheduler.close();
+    this.accounts.abortWorkerReads();
+    await workClosed;
     this.modelGate.abortAll("CLIENT_CLOSING");
     this.accounts.abortWorkerSends();
     this.onlineKeeper.abort();

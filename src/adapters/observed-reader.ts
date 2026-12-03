@@ -210,7 +210,7 @@ export class ObservedReader {
       });
       requireSafe(empty,'OBSERVATION_EXISTING_HUMAN_INPUT');
       requireSafe(!this.signal?.aborted,'OBSERVATION_CANCELLED');
-      await this.page.goto(work.url,{waitUntil:'domcontentloaded'});
+      await this.wait(this.page.goto(work.url,{waitUntil:'domcontentloaded'}));
     }
     else await this.navigate(work.url);
     await this.guard();

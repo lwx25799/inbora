@@ -169,7 +169,7 @@ export class BrowserSlotScheduler {
   }
 
   private isStopped(): boolean { return this.emergencyStopped || Boolean(this.options.isEmergencyStopped?.()); }
-  private abortActive(): void { for (const entry of this.entries.values()) entry.abort?.abort(); }
+  abortActive(): void { for (const entry of this.entries.values()) entry.abort?.abort(); }
   private currentRotatingCap(): number {
     let underPressure = false;
     try { underPressure = Boolean(this.getMemoryPressure()); } catch { underPressure = false; }

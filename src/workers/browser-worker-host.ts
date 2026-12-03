@@ -44,6 +44,7 @@ interface WorkerSession {
   sendEpoch: number;
   activeSends: Map<string, WorkerSendBinding>;
   activeCaptures: number;
+  activeReads: number;
   failure?: Error;
   exited: Promise<void>;
   termination?: Promise<void>;
@@ -163,8 +164,8 @@ export class BrowserWorkerHost {
   }
   observe(): Promise<{ events: unknown[] }>;
   observe(input: Required<Omit<Extract<WorkerCommand, { action: 'observe' }>, 'action'>>): Promise<WorkerObservation | null>;
-  observe(input?: Omit<Extract<WorkerCommand, { action: 'observe' }>, 'action'>): Promise<unknown> {
-    return this.call({ action: 'observe', ...input });
+  async observe(input?: Omit<Extract<WorkerCommand, { action: 'observe' }>, 'action'>): Promise<unknown> {
+    return this.callRead({ action: 'observe', ...input });
   }
   identity(channel: Channel, ownId?: string): Promise<WorkerIdentity | null> {
     return this.call({ action: 'identity', channel, ownId });
@@ -221,6 +222,17 @@ export class BrowserWorkerHost {
     }
   }
 
+  async abortReads(): Promise<boolean> {
+    const worker = this.worker;
+    if (!worker?.ready || worker.failure || worker.activeReads === 0) return false;
+    try {
+      await this.request(worker, { action: 'abortReads' });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async assertNoUnsavedInput(): Promise<void> {
     if (!this.worker?.ready || this.worker.closing || this.worker.failure) return;
     await this.call({ action: 'assertNoUnsavedInput' });
@@ -264,7 +276,7 @@ export class BrowserWorkerHost {
           ...(kind !== undefined ? { kind } : {}),
           ...(contextDigest !== undefined ? { contextDigest } : {}),
         };
-    return this.call({ action: 'verifyExisting', ...input });
+    return this.callRead({ action: 'verifyExisting', ...input });
   }
 
   capturePreview(event: InboundEvent, ownId: string): Promise<{ captured: boolean; changed: boolean }>;
@@ -278,6 +290,7 @@ export class BrowserWorkerHost {
     const input = 'event' in eventOrInput ? eventOrInput : { event: eventOrInput, ownId: ownId! };
     const worker = this.activeWorker();
     worker.activeCaptures += 1;
+    worker.activeReads += 1;
     try {
       return await this.request(worker, { action: 'capturePreview', event: input.event, ownId: input.ownId }) as {
         captured: boolean;
@@ -285,6 +298,17 @@ export class BrowserWorkerHost {
       };
     } finally {
       worker.activeCaptures = Math.max(0, worker.activeCaptures - 1);
+      worker.activeReads = Math.max(0, worker.activeReads - 1);
+    }
+  }
+
+  private async callRead<T>(command: WorkerCommand): Promise<T> {
+    const worker = this.activeWorker();
+    worker.activeReads += 1;
+    try {
+      return await this.request(worker, command) as T;
+    } finally {
+      worker.activeReads = Math.max(0, worker.activeReads - 1);
     }
   }
 
@@ -334,7 +358,7 @@ export class BrowserWorkerHost {
     // Writes have a callback, and Node also emits 'error' on the pipe when it closes mid-write.
     child.stdin.on('error', () => {});
     const worker: WorkerSession = { child, sessionId, ownerEpoch, ready: false, closing: false, pending: new Map(),
-      mayOwnBrowser: false, shutdownAcknowledged: false, sendEpoch: 0, activeSends: new Map(), activeCaptures: 0,
+      mayOwnBrowser: false, shutdownAcknowledged: false, sendEpoch: 0, activeSends: new Map(), activeCaptures: 0, activeReads: 0,
       exited: new Promise(resolveExit => child.once('close', () => {
         const code = diagnostics.trim();
         const failure = worker.failure ?? spawnError ?? new Blocked(

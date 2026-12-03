@@ -197,13 +197,41 @@ export class WorkerBrowserLifecycle {
     for (const channel of Object.keys(this.verifyPages) as Channel[]) delete this.verifyPages[channel];
   }
 
-  async pageFor(channel: Channel, entry: string, purpose: 'observe' | 'reply' | 'verify' = 'reply'): Promise<Page> {
+  private abortError(signal: AbortSignal): Blocked {
+    return signal.reason instanceof Blocked ? signal.reason : new Blocked('OBSERVATION_CANCELLED');
+  }
+
+  private gotoWithAbort(page: Page, entry: string, signal?: AbortSignal): Promise<unknown> {
+    if (!signal) return page.goto(entry, { waitUntil: 'domcontentloaded' });
+    if (signal.aborted) return Promise.reject(this.abortError(signal));
+    const task = page.goto(entry, { waitUntil: 'domcontentloaded' });
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        void task.catch(() => {});
+        reject(this.abortError(signal));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      task.then(
+        value => { signal.removeEventListener('abort', onAbort); resolve(value); },
+        error => { signal.removeEventListener('abort', onAbort); reject(error); },
+      );
+    });
+  }
+
+  async pageFor(
+    channel: Channel,
+    entry: string,
+    purpose: 'observe' | 'reply' | 'verify' = 'reply',
+    signal?: AbortSignal,
+  ): Promise<Page> {
+    if (signal?.aborted) throw this.abortError(signal);
     if (!isWebBrowserPlatform(this.platformId) && purpose !== 'verify') {
       const page = this.pages?.[channel];
       requireSafe(page && !page.isClosed(), 'WORKER_BROWSER_CLOSED');
       if (page.url() === 'about:blank') {
         await installMediaPauseGuard(page, entry, true);
-        await page.goto(entry, { waitUntil: 'domcontentloaded' });
+        if (signal?.aborted) throw this.abortError(signal);
+        await this.gotoWithAbort(page, entry, signal);
       }
       return page;
     }
@@ -213,11 +241,13 @@ export class WorkerBrowserLifecycle {
     let page = pageMap?.[channel];
     if (purpose === 'observe' && page && this.observeReclaimer.isClosing(page)) {
       await this.observeReclaimer.waitIfClosing(page);
+      if (signal?.aborted) throw this.abortError(signal);
       requireSafe(this.context === context, 'WORKER_BROWSER_CLOSED');
       page = pageMap?.[channel];
     }
     let created = false;
     if (pageMap && (!page || page.isClosed())) {
+      if (signal?.aborted) throw this.abortError(signal);
       page = await context.newPage();
       this.knownPages.add(page);
       pageMap[channel] = page;
@@ -231,13 +261,16 @@ export class WorkerBrowserLifecycle {
       && new URL(current).origin === targetUrl.origin
       && current.split('#')[0] === entry.split('#')[0];
     if (!sameTarget) {
-      if (current !== 'about:blank') {
-        const empty = await page.evaluate(inspectEmptyHumanInputDocument);
-        requireSafe(empty, 'OBSERVATION_EXISTING_HUMAN_INPUT');
-      }
       try {
+        if (signal?.aborted) throw this.abortError(signal);
+        if (current !== 'about:blank') {
+          const empty = await page.evaluate(inspectEmptyHumanInputDocument);
+          requireSafe(empty, 'OBSERVATION_EXISTING_HUMAN_INPUT');
+        }
+        if (signal?.aborted) throw this.abortError(signal);
         await installMediaPauseGuard(page, entry, true);
-        await page.goto(entry, { waitUntil: 'domcontentloaded' });
+        if (signal?.aborted) throw this.abortError(signal);
+        await this.gotoWithAbort(page, entry, signal);
       } catch (error) {
         if (created && purpose === 'verify' && pageMap) await closeTemporaryPage(pageMap, channel, page);
         throw error;

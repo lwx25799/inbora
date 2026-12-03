@@ -260,6 +260,18 @@ export class WebPlatformWorkerConnector implements PlatformConnector {
     void this.host.abortInFlight();
   }
 
+  abortReads(): void {
+    void this.host.abortReads();
+  }
+
+  private async withReadAbort<T>(signal: AbortSignal | undefined, run: () => Promise<T>): Promise<T> {
+    if (!signal) return run();
+    const onAbort = () => { this.abortReads(); };
+    signal.addEventListener('abort', onAbort, { once: true });
+    try { return await run(); }
+    finally { signal.removeEventListener('abort', onAbort); }
+  }
+
   recheckInFlight(): void {
     try {
       this.activeSend?.validate();
@@ -434,6 +446,7 @@ export class WebPlatformWorkerConnector implements PlatformConnector {
   async close(): Promise<void> {
     this.closing = true;
     this.abortInFlight();
+    this.abortReads();
     try {
       await this.closeManualRecovery();
       await this.opening?.catch(() => {});
@@ -531,7 +544,7 @@ export class WebPlatformWorkerConnector implements PlatformConnector {
       for (let index = 0; ; index++) {
         signal?.throwIfAborted();
         assertSecurityChannelClear(store, channel);
-        const batch = await this.invoke(channel, () => this.host.observe({ accountId: this.accountId, source, index }));
+        const batch = await this.withReadAbort(signal, () => this.invoke(channel, () => this.host.observe({ accountId: this.accountId, source, index })));
         signal?.throwIfAborted();
         assertSecurityChannelClear(store, channel);
         if (!batch) break;
@@ -727,11 +740,11 @@ export class WebPlatformWorkerConnector implements PlatformConnector {
     const result = await this.actor.run(async () => {
       requireSafe(!options.signal?.aborted, 'COLLECTION_CANCELLED');
       requireSafe(this.resourceIdentity().open && this.ownerEpoch === epoch, 'BROWSER_CLOSED');
-      return this.invoke(event.payload.channel, () => this.host.verifyExisting({
+      return this.withReadAbort(options.signal, () => this.invoke(event.payload.channel, () => this.host.verifyExisting({
         target,
         text: current.text,
         notBefore,
-      }));
+      })));
     }, options.background ? 'background' : 'interactive');
     requireSafe(!options.signal?.aborted, 'VERIFICATION_CANCELLED');
     requireSafe(this.resourceIdentity().open && this.ownerEpoch === epoch, 'BROWSER_CLOSED');

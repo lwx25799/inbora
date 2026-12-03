@@ -75,7 +75,8 @@ class WorkerRuntime {
   private lastDispatch: DispatchedSend | undefined;
   private readonly observations = new Map<string, DispatchedSend>();
   private executedCount = 0;
-  private readonly readAbort = new AbortController();
+  private readAbort = new AbortController();
+  private readonly shutdownAbort = new AbortController();
   private captureAbort = new AbortController();
   readonly hello: WorkerHello;
 
@@ -145,7 +146,10 @@ class WorkerRuntime {
     });
   }
 
-  private async observe(command: Extract<WorkerCommand, { action: 'observe' }>): Promise<WorkerObservation | { events: [] } | null> {
+  private async observe(
+    command: Extract<WorkerCommand, { action: 'observe' }>,
+    readSignal = this.readAbort.signal,
+  ): Promise<WorkerObservation | { events: [] } | null> {
     this.lifecycle.requireHeadlessOpen();
     if (this.lifecycle.syntheticOpen) return command.source ? null : { events: [] };
     requireSafe(!this.prepared, 'WORKER_PREPARATION_IN_PROGRESS');
@@ -158,7 +162,7 @@ class WorkerRuntime {
       this.lifecycle.observeReclaimer.cancel(channel);
       let page: Page | undefined;
       try {
-        page = await this.lifecycle.pageFor(channel, mapping.entryUrl, 'observe');
+        page = await this.lifecycle.pageFor(channel, mapping.entryUrl, 'observe', readSignal);
         requireSafe(await hasNoUnsavedHumanInput(page), 'OBSERVATION_EXISTING_HUMAN_INPUT');
         return await new WebPlatformReader(page, mapping, accountId).observe(source, index);
       } finally {
@@ -170,10 +174,14 @@ class WorkerRuntime {
         }
       }
     }
-    return this.douyin.observe(this.lifecycle, this.readAbort.signal, this.root, command);
+    return this.douyin.observe(this.lifecycle, readSignal, this.root, command);
   }
 
-  private async identity(channel: Channel, ownId?: string): Promise<WorkerIdentity | null> {
+  private async identity(
+    channel: Channel,
+    ownId?: string,
+    readSignal = this.shutdownAbort.signal,
+  ): Promise<WorkerIdentity | null> {
     this.lifecycle.requireHeadlessOpen();
     if (this.lifecycle.syntheticOpen) {
       const seed = this.platformId === 'douyin' ? 'synthetic' : ['synthetic', this.platformId];
@@ -185,11 +193,11 @@ class WorkerRuntime {
       requireSafe(!ownId || ownId === mapping.selfId, 'ACCOUNT_CHANGED');
       const channelConfig = channel === 'DIRECT_MESSAGE' ? mapping.selectors.dm : mapping.selectors.comment;
       if (!channelConfig) return null;
-      const page = await this.lifecycle.pageFor(channel, mapping.entryUrl, 'reply');
+      const page = await this.lifecycle.pageFor(channel, mapping.entryUrl, 'reply', readSignal);
       await new WebPlatformReplyAdapter(page, mapping, DEFAULT_ACCOUNT_ID).guard();
       return { ownId: mapping.selfId, mappingDigest: digest(mapping), browserVersion: this.lifecycle.browserVersion() };
     }
-    return this.douyin.identity(this.lifecycle, this.readAbort.signal, this.root, channel, ownId);
+    return this.douyin.identity(this.lifecycle, readSignal, this.root, channel, ownId);
   }
 
   private async inspect(target?: WorkerTarget): Promise<TargetSnapshot | { targetAvailable: true }> {
@@ -374,12 +382,15 @@ class WorkerRuntime {
     return { verified: false, evidence: null };
   }
 
-  private async verifyExisting(command: Extract<WorkerCommand, { action: 'verifyExisting' }>): Promise<{ verified: boolean; proof: SendProof | null }> {
+  private async verifyExisting(
+    command: Extract<WorkerCommand, { action: 'verifyExisting' }>,
+    readSignal = this.readAbort.signal,
+  ): Promise<{ verified: boolean; proof: SendProof | null }> {
     this.lifecycle.requireHeadlessOpen();
     requireSafe(!this.prepared, 'WORKER_PREPARATION_IN_PROGRESS');
     if (this.lifecycle.syntheticOpen) return { verified: false, proof: null };
     if (!isWebBrowserPlatform(this.platformId)) {
-      return this.douyin.verifyExisting(this.lifecycle, this.readAbort.signal, this.root, command);
+      return this.douyin.verifyExisting(this.lifecycle, readSignal, this.root, command);
     }
     const { target, text, notBefore } = command;
     const mapping = await requireCalibratedWebReplyMapping(this.root, this.platformId, { allowFixture: this.allowFixture });
@@ -388,7 +399,7 @@ class WorkerRuntime {
     requireSafe(channelConfig, 'PLATFORM_MAPPING_UNCALIBRATED');
     let page: Page | undefined;
     try {
-      page = await this.lifecycle.pageFor(target.event.channel, mapping.entryUrl, 'verify');
+      page = await this.lifecycle.pageFor(target.event.channel, mapping.entryUrl, 'verify', readSignal);
       requireSafe(await hasNoUnsavedHumanInput(page), 'OBSERVATION_EXISTING_HUMAN_INPUT');
       const adapter = new WebPlatformReplyAdapter(page, mapping, target.event.accountId, 500);
       const proof = await adapter.verifyExisting(target.event, text, notBefore);
@@ -401,12 +412,13 @@ class WorkerRuntime {
   private async capturePreview(
     command: Extract<WorkerCommand, { action: 'capturePreview' }>,
     signal = this.captureAbort.signal,
+    readSignal = this.readAbort.signal,
   ): Promise<{ captured: boolean; changed: boolean }> {
     signal.throwIfAborted();
     this.lifecycle.requireHeadlessOpen();
     requireSafe(!this.prepared, 'WORKER_PREPARATION_IN_PROGRESS');
     if (this.lifecycle.syntheticOpen || isWebBrowserPlatform(this.platformId)) return { captured: false, changed: false };
-    const combined = AbortSignal.any([this.readAbort.signal, signal]);
+    const combined = AbortSignal.any([readSignal, signal]);
     return this.douyin.capturePreview(this.lifecycle, combined, this.root, command);
   }
 
@@ -422,7 +434,14 @@ class WorkerRuntime {
     }
     this.captureAbort = new AbortController();
   }
-  abortReads(): void { this.readAbort.abort(); }
+  abortReads(permanent = false): void {
+    if (!this.readAbort.signal.aborted) this.readAbort.abort();
+    if (permanent) {
+      if (!this.shutdownAbort.signal.aborted) this.shutdownAbort.abort();
+    } else {
+      this.readAbort = new AbortController();
+    }
+  }
 
   accept(request: WorkerRequestEnvelope): () => Promise<unknown> {
     const { sessionId, ownerEpoch, command } = request;
@@ -431,15 +450,32 @@ class WorkerRuntime {
       this.abortSend();
       return async () => null;
     }
+    if (command.action === 'abortReads') {
+      this.abortReads();
+      return async () => null;
+    }
+    if (command.action === 'observe') {
+      const readSignal = this.readAbort.signal;
+      return () => this.observe(command, readSignal);
+    }
+    if (command.action === 'identity') {
+      const shutdownSignal = this.shutdownAbort.signal;
+      return () => this.identity(command.channel, command.ownId, shutdownSignal);
+    }
+    if (command.action === 'verifyExisting') {
+      const readSignal = this.readAbort.signal;
+      return () => this.verifyExisting(command, readSignal);
+    }
     if (command.action === 'capturePreview') {
       const captureSignal = this.captureAbort.signal;
-      return () => this.capturePreview(command, captureSignal);
+      const readSignal = this.readAbort.signal;
+      return () => this.capturePreview(command, captureSignal, readSignal);
     }
-    if (command.action === 'shutdown') { this.abortSend(); this.abortReads(); }
+    if (command.action === 'shutdown') { this.abortSend(); this.abortReads(true); }
     return () => this.dispatch(command);
   }
 
-  private async dispatch(command: Exclude<WorkerCommand, { action: 'abortSend' }>): Promise<unknown> {
+  private async dispatch(command: Exclude<WorkerCommand, { action: 'abortSend' | 'abortReads' }>): Promise<unknown> {
     switch (command.action) {
       case 'hello': return this.hello;
       case 'status': return this.status();
@@ -497,7 +533,7 @@ async function main(): Promise<void> {
     if (closing) return;
     closing = true;
     runtime.abortSend();
-    runtime.abortReads();
+    runtime.abortReads(true);
     for (const pending of permitChecks.values()) pending.resolve('EMERGENCY_STOPPED');
     clearInterval(heartbeat);
     const watchdog = setTimeout(() => process.exit(1), 15_000);
@@ -556,7 +592,7 @@ async function main(): Promise<void> {
       } catch (error) {
         operation = async () => { throw error; };
       }
-      if (request.command.action === 'abortSend') {
+      if (request.command.action === 'abortSend' || request.command.action === 'abortReads') {
         await respond(request, operation);
         continue;
       }

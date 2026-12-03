@@ -65,6 +65,7 @@ export const WorkerCommandSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('baseline'), target: target }).strict(),
   z.object({ action: z.literal('executeSend'), binding: WorkerSendBindingSchema, text: z.string() }).strict(),
   z.object({ action: z.literal('abortSend') }).strict(),
+  z.object({ action: z.literal('abortReads') }).strict(),
   z.object({
     action: z.literal('readback'),
     intentId,

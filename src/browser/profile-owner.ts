@@ -2,7 +2,7 @@ import { mkdir } from 'node:fs/promises';
 import { chromium, type BrowserContext, type Page } from 'playwright';
 import { AccountActor } from './account-actor.js';
 import { OwnerLock } from './owner-lock.js';
-import { requireSafe } from '../core/contracts.js';
+import { Blocked, requireSafe } from '../core/contracts.js';
 import { buildPersistentLaunchOptions, prepareEdgeProfileForLaunch } from './launch-options.js';
 import { installMediaPauseGuard } from './media-pause.js';
 import { installHeadlessResourceFilter, type HeadlessResourcePolicy } from './resource-filter.js';
@@ -45,14 +45,27 @@ export class BrowserProfileOwner {
       await lock.close(); throw error;
     }
   }
+  private goto(page: Page, origin: string, signal?: AbortSignal): Promise<unknown> {
+    if (!signal) return page.goto(origin, { waitUntil: 'domcontentloaded' });
+    if (signal.aborted) return Promise.reject(new Blocked('COLLECTION_CANCELLED'));
+    const task = page.goto(origin, { waitUntil: 'domcontentloaded' });
+    return new Promise((resolve, reject) => {
+      const onAbort = () => { void task.catch(() => {}); reject(new Blocked('COLLECTION_CANCELLED')); };
+      signal.addEventListener('abort', onAbort, { once: true });
+      task.then(
+        value => { signal.removeEventListener('abort', onAbort); resolve(value); },
+        error => { signal.removeEventListener('abort', onAbort); reject(error); },
+      );
+    });
+  }
   async open(origin: string, signal?: AbortSignal): Promise<void> {
     await this.actor.run(async () => {
       requireSafe(!signal?.aborted,'COLLECTION_CANCELLED');
       for(const page of [this.notification,this.dm])await installMediaPauseGuard(page,origin,this.headless);
       requireSafe(!signal?.aborted,'COLLECTION_CANCELLED');
-      await this.notification.goto(origin, { waitUntil: 'domcontentloaded' });
+      await this.goto(this.notification, origin, signal);
       requireSafe(!signal?.aborted,'COLLECTION_CANCELLED');
-      await this.dm.goto(origin, { waitUntil: 'domcontentloaded' });
+      await this.goto(this.dm, origin, signal);
     });
   }
   version(): string { return this.context.browser()?.version() ?? 'unknown'; }
